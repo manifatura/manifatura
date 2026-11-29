@@ -62,7 +62,7 @@ impl App {
             Some((used, None)) => out.push(Line::styled(format!("{} used", tokens(used)), dim())),
             None => {}
         }
-        let view = &self.view;
+        let view = self.main_view_ref();
         let plan = view.plan();
         if !plan.is_empty() {
             let done = plan.iter().filter(|(_, s)| s == "completed").count();

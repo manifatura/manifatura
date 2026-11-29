@@ -135,9 +135,14 @@ and context, the plan, the files changed, the background commands and subagents,
 unless `sidebar = true`. `/theme <name>` switches the colours and saves the choice; lines already in the scrollback keep
 theirs.
 
-The background tasks are the commands left running and the subagents started. ↓ on an empty composer (or `/tasks`, or a click on
-"N in background" with `mouse = true`) lists them: Enter on a command shows its output as it runs, `k` stops it, and Enter on a subagent
-opens its work in the pane under the transcript, followed live, with each of its calls, so the scrollback stays as it is (↑↓,
-PgUp PgDn, Home End scroll; the wheel too with `mouse = true`; Tab or ← → the next subagent; Esc closes, and typing closes it for the composer). Running tasks come
-first, newest first, then finished ones, the last to finish first; past five finished, the rest wait behind an "earlier"
-row. ← or → on an empty composer opens the first of them, the newest running subagent or else the last to finish.
+While the session has subagents, the agents strip over the composer lists them under `main`, each with what it is doing
+now or how it ended: running ones first, newest first, then finished ones, the last to finish first. ← → on an empty
+composer step through main and the subagents: the screen switches to the one chosen, its conversation drawn again and
+followed live, with `‹ main` and the subagent in the footer. ↓ selects in the strip (↑↓, Enter shows the selected one).
+While a subagent is shown, what you type is sent to it before its next step; a finished one only reads. Esc, ← back to
+main, or Enter on its row in the strip goes back to the session, and any command does too.
+
+The background tasks are the commands left running and the subagents started. `/tasks` (or `t` in the strip, ↓ when
+there are no subagents, or a click on "N in background" with `mouse = true`) lists them: Enter on a command shows its
+output as it runs, `k` stops it, and Enter on a subagent shows it as ← → would. Past five finished tasks, the rest wait
+behind an "earlier" row.

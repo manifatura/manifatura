@@ -1,6 +1,7 @@
 //! The background tasks: the commands the agent left running and the subagents it started. A panel lists them
 //! (`/tasks`, ↓ on an empty composer, or a click on the footer); a command opens to its output as it runs, a
-//! subagent to its work in the pane, followed live. ← → open the subagents one after the other.
+//! subagent to its conversation, shown in place of the session's and followed live. ← → step through the
+//! session and its subagents, which the agents strip over the composer lists.
 //!
 //! Running tasks come first, newest first, then finished ones, the last to finish first; the panel shows the
 //! last few finished and keeps the rest behind a row of their own.
@@ -17,9 +18,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::inspector::Inspector;
-use super::view::{accent, clip, dim};
-use super::{App, Level};
+use super::view::{Verbosity, accent, clip, dim};
+use super::{App, Level, View};
 
 /// How much of a command's output the panel reads, from its end.
 const TAIL_BYTES: u64 = 64 * 1024;
@@ -31,6 +31,8 @@ pub(crate) struct Child {
     /// What it was asked, in short.
     pub(crate) label: String,
     pub(crate) started: Instant,
+    /// What it is doing now, in a line: its latest call.
+    pub(crate) doing: String,
     /// When it ended and how, once it has.
     pub(crate) finished: Option<(Instant, Outcome)>,
 }
@@ -444,67 +446,169 @@ impl App {
             && list.last().is_some_and(|t| self.task_finished(t))
     }
 
-    /// Opens subagent `i`'s work in the pane under the transcript, followed live while it runs.
-    pub(super) async fn inspect(&mut self, i: usize) {
+    /// Shows session `target` (`None` for this one, else one of its subagents) in place of the one shown: the
+    /// screen is wiped and its conversation drawn again, then followed live. This session's view keeps its events
+    /// meanwhile.
+    pub(super) async fn focus(&mut self, target: Option<usize>) {
+        self.strip = None;
+        if target == self.viewing {
+            return;
+        }
         let Some(ready) = &self.ready else { return };
-        let Some(child) = self.children.get(i) else {
-            return;
+        let session = match target {
+            None => ready.session.clone(),
+            Some(i) => ready
+                .runtime
+                .session(&ready.agent, self.children[i].id.clone()),
         };
-        let session = ready.runtime.session(&ready.agent, child.id.clone());
         // Not `history`, which would wait for the turn that is running.
-        match session.history_so_far().await {
-            Ok(history) => {
-                let running = child.finished.is_none();
-                self.inspector = Some(Inspector::new(i, self.view.verbosity, &history, running));
+        let history = match session.history_so_far().await {
+            Ok(history) => history,
+            Err(error) => {
+                self.view.notice(
+                    Level::Error,
+                    format!("could not read that conversation: {error}"),
+                );
+                return;
             }
-            Err(error) => self.view.notice(
-                Level::Error,
-                format!("could not read that conversation: {error}"),
-            ),
+        };
+        match target {
+            None => {
+                let mut main = self.stashed.take().unwrap_or_else(View::new);
+                main.clear();
+                main.replay(&history);
+                self.view = main;
+            }
+            Some(i) => {
+                let child = &self.children[i];
+                let mut view = View::new();
+                // A subagent's work shows each call, whatever the session's verbosity.
+                view.verbosity = match self.main_view_ref().verbosity {
+                    Verbosity::Minimal => Verbosity::Normal,
+                    other => other,
+                };
+                view.clear();
+                view.notice(
+                    Level::Info,
+                    format!("{} subagent · {}", child.agent, child.label),
+                );
+                view.replay(&history);
+                if child.finished.is_none() {
+                    view.follow(&history);
+                }
+                let main = std::mem::replace(&mut self.view, view);
+                if self.stashed.is_none() {
+                    self.stashed = Some(main);
+                }
+            }
         }
+        self.viewing = target;
     }
 
-    /// Opens the subagent after (`step` 1) or before (-1) the one open, in the order
-    /// [`subagent_order`](Self::subagent_order) has them, taken afresh so a subagent finishing moves it; with none
-    /// open, the first: the newest running one, else the last to finish.
-    pub(super) async fn inspect_step(&mut self, step: isize) {
-        let order = self.subagent_order();
-        if order.is_empty() {
+    /// The sessions ← → step through and the agents strip lists: this one, then its subagents as
+    /// [`subagent_order`](Self::subagent_order) has them, taken afresh so a subagent finishing moves it.
+    pub(super) fn agents(&self) -> Vec<Option<usize>> {
+        std::iter::once(None)
+            .chain(self.subagent_order().into_iter().map(Some))
+            .collect()
+    }
+
+    /// Shows the session after (`step` 1) or before (-1) the one shown, in [`agents`](Self::agents) order.
+    pub(super) async fn cycle(&mut self, step: isize) {
+        if self.children.is_empty() {
             return;
         }
-        let count = order.len() as isize;
-        let next = match self
-            .inspector
-            .as_ref()
-            .and_then(|ins| order.iter().position(|&i| i == ins.child))
-        {
-            Some(at) => (at as isize + step).rem_euclid(count),
-            None => 0,
-        };
-        self.inspect(order[next as usize]).await;
+        let order = self.agents();
+        let at = order.iter().position(|&o| o == self.viewing).unwrap_or(0) as isize;
+        let next = (at + step).rem_euclid(order.len() as isize);
+        self.focus(order[next as usize]).await;
     }
 
-    /// The inspector's title: the subagent, where it stands, and what it was asked.
-    pub(super) fn inspector_title(&self, width: usize) -> Line<'static> {
-        let Some(child) = self
-            .inspector
-            .as_ref()
-            .and_then(|ins| self.children.get(ins.child))
-        else {
-            return Line::default();
-        };
-        let head = format!("{} subagent", child.agent);
-        let rest = format!(
-            " · {} · {}",
-            child.state(),
-            child.label.lines().next().unwrap_or_default()
-        );
-        Line::from(vec![
-            Span::styled(head.clone(), accent()),
-            Span::styled(clip(&rest, width.saturating_sub(head.len())), dim()),
-        ])
+    /// How many rows the agents strip takes: none without subagents.
+    pub(super) fn strip_rows(&self) -> usize {
+        match self.children.len() {
+            0 => 0,
+            n => (n + 1).min(STRIP_ROWS),
+        }
+    }
+
+    /// The agents strip's rows: this session and its subagents, at most [`STRIP_ROWS`], the shown one and the
+    /// selected one among them; with what each is doing.
+    pub(super) fn strip_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let order = self.agents();
+        let selected = self.strip;
+        let shown = order.iter().position(|&o| o == self.viewing).unwrap_or(0);
+        // Keep the selected row, else the one shown, in view.
+        let keep = selected.unwrap_or(shown);
+        let first = (keep + 1).saturating_sub(STRIP_ROWS);
+        let mut rows = Vec::new();
+        for (i, target) in order.iter().enumerate().skip(first).take(STRIP_ROWS) {
+            let pointer = if selected == Some(i) { "› " } else { "  " };
+            let viewing = i == shown;
+            let (mark, mark_style, name, words) = match target {
+                None => {
+                    let busy = self.main_view_ref().is_busy();
+                    let words = if busy {
+                        "this session · working"
+                    } else {
+                        "this session"
+                    };
+                    ("●", accent(), "main".to_owned(), words.to_owned())
+                }
+                Some(c) => {
+                    let child = &self.children[*c];
+                    let (mark, style) = match child.finished {
+                        None => ("◐", super::theme::ok()),
+                        Some((_, Outcome::Completed)) => ("✓", super::theme::ok()),
+                        Some((_, Outcome::Aborted)) => ("○", dim()),
+                        Some(_) => ("✗", super::theme::error()),
+                    };
+                    let words = match (&child.finished, child.doing.is_empty()) {
+                        (None, false) => format!("{} · {}", child.state(), child.doing),
+                        _ => format!(
+                            "{} · {}",
+                            child.state(),
+                            child.label.lines().next().unwrap_or_default()
+                        ),
+                    };
+                    (mark, style, child.agent.clone(), words)
+                }
+            };
+            let name_style = if viewing {
+                accent()
+            } else {
+                Style::new().add_modifier(Modifier::BOLD)
+            };
+            // A subagent shown says so; main, the usual, does not.
+            let words = match (viewing, target) {
+                (true, Some(_)) => format!("viewing · {words}"),
+                _ => words,
+            };
+            let head = format!("{name:<12} ");
+            let room = width.saturating_sub(4 + head.chars().count());
+            let mut line = Line::from(vec![
+                Span::styled(pointer, accent()),
+                Span::styled(format!("{mark} "), mark_style),
+                Span::styled(head, name_style),
+                Span::styled(clip(&words, room), dim()),
+            ]);
+            if viewing {
+                line = line.style(Style::new().bg(super::theme::theme().select));
+            }
+            rows.push(line);
+        }
+        let hidden = order.len().saturating_sub(first + rows.len());
+        if hidden > 0
+            && let Some(last) = rows.last_mut()
+        {
+            *last = Line::styled(format!("    ⋯ {hidden} more · ↓ to see them"), dim());
+        }
+        rows
     }
 }
+
+/// The most rows the agents strip takes.
+pub(super) const STRIP_ROWS: usize = 4;
 
 #[cfg(test)]
 mod tests {

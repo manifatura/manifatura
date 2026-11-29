@@ -881,6 +881,12 @@ fn shown_name(name: &str, input: &Value) -> (String, bool) {
     }
 }
 
+/// A call in a line, as the agents strip says what a subagent is doing: `Search fn main`, `exa · web_search q`.
+pub(crate) fn call_line(name: &str, input: &Value) -> String {
+    let (shown, _) = shown_name(name, input);
+    format!("{} {}", named(&shown), tool_summary(name, input))
+}
+
 /// A subagent's calls, from its session's messages, as the transcript lists them under it.
 pub(crate) fn subagent_calls(messages: &[Message]) -> Vec<String> {
     messages

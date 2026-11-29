@@ -54,11 +54,6 @@ impl App {
         if let Some(rewind) = &self.rewind {
             return rewind.height(width, limit);
         }
-        if self.inspector.is_some() {
-            return (height * 3 / 5)
-                .clamp(limit, super::inspector::ROWS)
-                .min(height.saturating_sub(2).max(1));
-        }
         if let Some(tasks) = &self.tasks {
             return self.tasks_height(tasks, height, limit);
         }
@@ -77,7 +72,9 @@ impl App {
         } else {
             0
         };
-        let extras = logs + self.completions().len() + usize::from(self.files.hint().is_some());
+        let strip = self.strip_rows();
+        let extras =
+            logs + strip + self.completions().len() + usize::from(self.files.hint().is_some());
         // Leave a blank row between the transcript and the controls when space permits.
         let rows = (editor + 2 + extras.min(usize::from(limit)) as u16).min(limit);
         if self.sidebar_shown(width) {
@@ -140,15 +137,6 @@ impl App {
             pick.draw(f, rows);
             return;
         }
-        if self.inspector.is_some() {
-            self.log_button = None;
-            self.tasks_button = None;
-            let title = self.inspector_title(usize::from(rows.width));
-            if let Some(inspector) = &mut self.inspector {
-                inspector.draw(f, rows, title);
-            }
-            return;
-        }
         if self.tasks.is_some() {
             self.log_button = None;
             self.tasks_button = None;
@@ -188,6 +176,9 @@ impl App {
         let hint = self.files.hint();
         let menu = (completions.len() + usize::from(hint.is_some())).min(spare as usize) as u16;
         spare -= menu;
+        // The agents strip, right over the composer, while there are subagents.
+        let strip = (self.strip_rows() as u16).min(spare);
+        spare -= strip;
         let logs = if self.logs_open {
             (1 + self.log.len().clamp(1, LOG_PANEL)).min(spare as usize) as u16
         } else {
@@ -257,6 +248,11 @@ impl App {
                     Line::styled(clip(&line.text, width), style),
                     take(&mut rows, 1),
                 );
+            }
+        }
+        if strip > 0 {
+            for line in self.strip_lines(width).into_iter().take(strip.into()) {
+                f.render_widget(line, take(&mut rows, 1));
             }
         }
         self.draw_composer(f, take(&mut rows, editor));
@@ -332,10 +328,16 @@ impl App {
         if width == 0 {
             return;
         }
-        let placeholder = if self.view.is_busy() {
-            "Steer the agent…"
-        } else {
-            "Ask rho…"
+        let placeholder = match self.viewing.and_then(|i| self.children.get(i)) {
+            Some(child) if child.finished.is_none() => {
+                format!("Message {}… it reads it before its next step", child.agent)
+            }
+            Some(child) => format!(
+                "{} has finished · Esc goes back to the session",
+                child.agent
+            ),
+            None if self.view.is_busy() => "Steer the agent…".into(),
+            None => "Ask rho…".into(),
         };
         self.input.set_placeholder_text(placeholder);
         f.render_widget(
@@ -451,6 +453,15 @@ impl App {
         });
         // OpenAI asks apps on the plan to say so.
         parts.push("ChatGPT plan".into());
+        // A subagent shown: where you are, and how to get back.
+        let viewing = self.viewing.and_then(|i| self.children.get(i));
+        if let Some(child) = viewing {
+            parts = vec![
+                "‹ main".into(),
+                format!("{} subagent", child.agent),
+                child.state(),
+            ];
+        }
         let mut left = parts.join(" · ");
         let at = |parts: &[String], at: usize| {
             let before = parts[..at]
@@ -463,11 +474,19 @@ impl App {
                 ..body
             }
         };
-        let warn = warn.map(|(i, style)| (at(&parts, i), parts[i].clone(), style));
+        let warn = warn
+            .filter(|_| viewing.is_none())
+            .map(|(i, style)| (at(&parts, i), parts[i].clone(), style));
         // The tasks label answers clicks.
-        self.tasks_button = tasks_at.map(|i| at(&parts, i));
+        self.tasks_button = tasks_at
+            .filter(|_| viewing.is_none())
+            .map(|i| at(&parts, i));
         let tasks = self.tasks_button.is_some() || !self.children.is_empty();
-        let hint = if self.files.active() {
+        let hint = if self.strip.is_some() {
+            "↑↓ select · Enter show · t tasks · Esc back"
+        } else if viewing.is_some() {
+            "← → agents · ↓ list · Esc back to main"
+        } else if self.files.active() {
             "↑↓ select · Tab/Enter insert · Esc close"
         } else if self.view.is_busy() && body.width < 65 {
             "Esc interrupt"
@@ -476,7 +495,7 @@ impl App {
         } else if !self.completions().is_empty() {
             "↑↓ select · Tab complete · Esc close"
         } else if tasks && !self.children.is_empty() {
-            "↓ tasks · ← → subagents · / commands"
+            "← → agents · ↓ list · / commands"
         } else if tasks {
             "↓ tasks · @ files · / commands"
         } else {
