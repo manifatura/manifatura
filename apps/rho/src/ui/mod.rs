@@ -2669,6 +2669,7 @@ mod tests {
                 id: SessionId::from(format!("session-{i:02}").as_str()),
                 agent: None,
                 updated: 0,
+                label: None,
             })
             .collect();
         app.resume_pick = Some(0);
@@ -2699,6 +2700,7 @@ mod tests {
             id: SessionId::from(id),
             updated: 0,
             agent: None,
+            label: None,
         });
         let names = |line: &str| -> Vec<String> {
             let levels: Vec<(String, String)> = efforts(&[], "m")
