@@ -131,6 +131,7 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
         mouse: config.mouse.unwrap_or(false),
         themes: config.themes,
         sidebar: config.sidebar.unwrap_or(false),
+        verbosity: config.verbosity.unwrap_or_default(),
         context_window: config.context_window,
         rules: config.rules,
         compat: config.compat,

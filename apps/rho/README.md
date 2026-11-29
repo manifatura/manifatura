@@ -69,6 +69,7 @@ effort = "medium"         # and on this effort, when the model has it
 mouse = false             # clicks on the footer and task list; the scroll wheel then goes to rho
 theme = "dark"            # dark, light, terminal or one below; unset: dark or light for the terminal
 sidebar = false           # start with the sidebar open (Ctrl-B toggles it)
+verbosity = "minimal"     # minimal, normal or verbose: how much of each call shows (/verbosity)
 compat = ["claude"]       # also read .claude/skills and ~/.claude/skills
 
 [themes.mine]             # a theme of your own: a base and colours over it
@@ -109,16 +110,22 @@ The `rules.toml` and `mcp.toml` of earlier versions are moved into it on first s
 | `~/.config/manifatura/chatgpt/rho.json` | The ChatGPT sign-in, owner-only |
 
 In the chat, `/help` lists the commands: `/models` and `/effort`, `/tasks` and `/kill` for background commands
-and subagents, `/rules`, `/rewind`, `/resume`, `/theme`, `/sidebar` and more. Enter while the agent works steers it before
+and subagents, `/rules`, `/rewind`, `/resume`, `/theme`, `/verbosity`, `/sidebar` and more. Enter while the agent works steers it before
 its next step; Esc stops it.
 
-The transcript marks each thing in the left column: `›` you, `•` an update while rho works (dim), `◇` reads and searches
-(grouped while they run back to back), `✎` an edit with its first changed lines, `$` a command, `↳` a subagent, `☰` the
-plan, `◆` a skill, `⌁` another tool, an MCP one as `server · tool`. The answer is unmarked and brightest. Each call shows one
-line of what came of it, a command its last three lines of output too, and a subagent its last few calls; Ctrl-O (or
-`/transcript`) opens the conversation full screen with every tool's output and every call each subagent made, and Ctrl-O or Esc
-goes back to the
-scrollback as it was (↑↓, PgUp PgDn, Home End move; the wheel too with `mouse = true`). The footer shows the model, effort and a context meter that turns yellow at 80% and red at 95%.
+How much of the agent's work the transcript shows is `verbosity` in `config.toml`, switched with `/verbosity`, which saves
+it and draws the conversation again:
+
+| Level | Shows |
+| --- | --- |
+| `minimal` (default) | the replies, and a line for each turn's calls: `◦ 8 calls · edited 2 files +40 −5 · 1 subagent · 2m 10s` |
+| `normal` | a line for each call, with a command's last three lines of output, an edit's first changed lines, a subagent's last calls |
+| `verbose` | each call with its output, up to 200 lines, and every call each subagent made |
+
+The calls running show live under the transcript at every level. Each call is marked in the left column: `›` you, `•` an
+update while rho works (dim), `◇` reads and searches (grouped while they run back to back), `✎` an edit, `$` a command, `↳`
+a subagent, `☰` the plan, `◆` a skill, `⌁` another tool, an MCP one as `server · tool`. The answer is unmarked and
+brightest. The footer shows the model, effort and a context meter that turns yellow at 80% and red at 95%.
 
 `/models` is a grid of the plan's models and their efforts, with each model's default `◎` and the session's choice `●`: ↑↓
 move to a model at its default, ←→ change the effort, Enter uses them here and for new sessions.

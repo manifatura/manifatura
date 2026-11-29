@@ -87,6 +87,8 @@ pub(crate) struct ChatOptions {
     /// Your themes, to switch between with `/theme`, and whether the sidebar starts open.
     pub(crate) themes: crate::ui::theme::Themes,
     pub(crate) sidebar: bool,
+    /// How much of each call the scrollback shows.
+    pub(crate) verbosity: crate::ui::Verbosity,
     /// The context window compaction measures against, instead of the model's own.
     pub(crate) context_window: Option<u32>,
     /// Your rules, other agents' folders to read, and settings for subagents, from `config.toml`.

@@ -87,6 +87,8 @@ pub(crate) struct Config {
     pub(crate) themes: crate::ui::theme::Themes,
     /// Start with the sidebar open (Ctrl-B toggles it).
     pub(crate) sidebar: Option<bool>,
+    /// How much of each call the scrollback shows: `minimal` (the default), `normal` or `verbose`.
+    pub(crate) verbosity: Option<crate::ui::Verbosity>,
     /// Other agents' folders to read too: `claude` reads `.claude/skills` and `~/.claude/skills`.
     #[serde(default)]
     pub(crate) compat: Vec<Compat>,
@@ -188,11 +190,20 @@ pub(crate) fn save_skills(path: &Path, visibility: &BTreeMap<String, Visibility>
 
 /// Sets `theme` in `path`, keeping the rest of the file as it is.
 pub(crate) fn save_theme(path: &Path, theme: &str) -> Result<()> {
+    save_setting(path, "theme", theme)
+}
+
+/// Sets `verbosity` in `path`, keeping the rest of the file as it is.
+pub(crate) fn save_verbosity(path: &Path, verbosity: &str) -> Result<()> {
+    save_setting(path, "verbosity", verbosity)
+}
+
+fn save_setting(path: &Path, key: &str, value: &str) -> Result<()> {
     let mut doc: DocumentMut = read(path)?
         .unwrap_or_default()
         .parse()
         .with_context(|| format!("reading {}", path.display()))?;
-    doc.insert("theme", toml_edit::value(theme));
+    doc.insert(key, toml_edit::value(value));
     write(path, &doc.to_string())
 }
 

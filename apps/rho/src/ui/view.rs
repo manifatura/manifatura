@@ -43,6 +43,8 @@ pub(crate) enum Item {
     /// Reads and searches made back to back.
     Explored(Vec<Arc<ToolOutput>>),
     Notice(Level, String),
+    /// What a turn's calls came to, in a line, when minimal.
+    Summary(String),
 }
 
 impl Item {
@@ -87,8 +89,8 @@ pub(crate) struct ToolOutput {
     seconds: Option<u64>,
     /// Lines shown under the call: a patch's changes, a plan's steps.
     details: Vec<(String, Style)>,
-    /// Every one of a subagent's calls shows, not the last few: in the full transcript.
-    expanded: bool,
+    /// How much of it the scrollback shows.
+    verbosity: Verbosity,
 }
 
 /// Whether a call only looks: reads and searches, which the transcript groups.
@@ -102,11 +104,105 @@ const CHILD_LINES: usize = 4;
 /// How many changed lines of a patch show under it.
 const PATCH_LINES: usize = 12;
 
-/// How many lines of one call's output the full transcript shows; a read of a large file stops there.
-const FULL_LINES: usize = 2000;
+/// How many lines of one call's output show when verbose; a read of a large file stops there.
+const FULL_LINES: usize = 200;
+
+/// How much of each call the scrollback shows: `verbosity` in `config.toml`, `/verbosity`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Verbosity {
+    /// The replies, and a line for each turn's calls.
+    #[default]
+    Minimal,
+    /// A line for each call, with a command's last lines, an edit's first changes, a subagent's last calls.
+    Normal,
+    /// Each call with its output.
+    Verbose,
+}
+
+impl Verbosity {
+    /// The levels, by name, and what each shows.
+    pub(crate) const ALL: [(Verbosity, &'static str, &'static str); 3] = [
+        (
+            Verbosity::Minimal,
+            "minimal",
+            "the replies, and a line for each turn's calls",
+        ),
+        (
+            Verbosity::Normal,
+            "normal",
+            "a line for each call: a command's last lines, an edit's first changes",
+        ),
+        (
+            Verbosity::Verbose,
+            "verbose",
+            "each call with its output, up to 200 lines",
+        ),
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(level, _, _)| *level == self)
+            .map_or("minimal", |(_, name, _)| name)
+    }
+
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .find(|(_, n, _)| *n == name)
+            .map(|(level, _, _)| *level)
+    }
+}
+
+/// What a turn's calls came to, for its line when minimal.
+#[derive(Debug, Default)]
+struct Tally {
+    calls: usize,
+    failed: usize,
+    subagents: usize,
+    files: std::collections::BTreeSet<String>,
+    added: usize,
+    removed: usize,
+}
+
+impl Tally {
+    /// The line: `8 calls · edited 2 files +40 −5 · 1 subagent · 1 failed · 2m 10s`; `None` without calls.
+    fn line(&self, seconds: Option<u64>) -> Option<String> {
+        if self.calls == 0 {
+            return None;
+        }
+        let plural = |n: usize, one: &str| match n {
+            1 => format!("1 {one}"),
+            n => format!("{n} {one}s"),
+        };
+        let mut parts = vec![plural(self.calls - self.subagents, "call")];
+        if self.calls == self.subagents {
+            parts.clear();
+        }
+        if !self.files.is_empty() {
+            parts.push(format!(
+                "edited {} +{} −{}",
+                plural(self.files.len(), "file"),
+                self.added,
+                self.removed
+            ));
+        }
+        if self.subagents > 0 {
+            parts.push(plural(self.subagents, "subagent"));
+        }
+        if self.failed > 0 {
+            parts.push(format!("{} failed", self.failed));
+        }
+        if let Some(seconds) = seconds {
+            parts.push(duration(seconds));
+        }
+        Some(parts.join(" · "))
+    }
+}
 
 impl ToolOutput {
-    /// The call's whole output, under a rule, for the full transcript.
+    /// The call's output, under a rule, when verbose.
     fn full(&self, width: usize) -> Vec<Line<'static>> {
         let gutter = Span::styled("  │ ", dim());
         let text = self.output.replace('\t', "    ");
@@ -172,10 +268,9 @@ impl ToolOutput {
             _ => {
                 let mut out = head(self.mark(), self.label(), width);
                 let mut under: Vec<(String, Style)> = Vec::new();
-                let limit = if self.expanded {
-                    usize::MAX
-                } else {
-                    CHILD_LINES
+                let limit = match self.verbosity {
+                    Verbosity::Verbose => usize::MAX,
+                    _ => CHILD_LINES,
                 };
                 if self.children.len() > limit {
                     under.push((format!("⋯ {} earlier", self.children.len() - limit), dim()));
@@ -183,7 +278,11 @@ impl ToolOutput {
                 let shown = self.children.len().saturating_sub(limit);
                 under.extend(self.children[shown..].iter().map(|c| (c.clone(), dim())));
                 under.extend(self.details.iter().cloned());
-                if matches!(self.name.as_str(), "exec_command" | "write_stdin") && !self.is_error {
+                // Verbose shows the whole output below instead.
+                if matches!(self.name.as_str(), "exec_command" | "write_stdin")
+                    && !self.is_error
+                    && self.verbosity == Verbosity::Normal
+                {
                     under.extend(
                         exec_tail(&self.output)
                             .into_iter()
@@ -249,7 +348,7 @@ impl ToolOutput {
             let file = style.add_modifier.contains(Modifier::BOLD);
             if !file {
                 changed += 1;
-                if changed > PATCH_LINES {
+                if changed > PATCH_LINES && self.verbosity != Verbosity::Verbose {
                     hidden += 1;
                     continue;
                 }
@@ -271,7 +370,7 @@ impl ToolOutput {
         }
         if hidden > 0 {
             out.push(Line::styled(
-                format!("    ⋯ {hidden} more changed lines · ctrl-o shows them"),
+                format!("    ⋯ {hidden} more changed lines"),
                 dim(),
             ));
         }
@@ -441,12 +540,11 @@ fn mcp_result(lines: &[&str]) -> String {
 
 fn exec_result(report: &str) -> (String, Style) {
     let count = exec_lines(report).len();
-    // The last lines show above; the count says how many more there are.
+    // The output shows above, its last lines or all of it; the count says how much there was.
     let size = match count {
         0 => "no output".to_owned(),
         1 => "1 line".to_owned(),
-        n if n <= TAIL_LINES => format!("{n} lines"),
-        n => format!("{} more lines · ctrl-o shows them", n - TAIL_LINES),
+        n => format!("{n} lines"),
     };
     for line in report.lines() {
         if let Some(code) = line.strip_prefix("Process exited with code ") {
@@ -666,8 +764,30 @@ impl Item {
                     out.push(line);
                 }
             }
-            Item::Tool(tool) => out.extend(tool.tree(width)),
-            Item::Explored(calls) => out.extend(explored(calls, width, false)),
+            Item::Tool(tool) => {
+                out.extend(tool.tree(width));
+                let shown_above = matches!(tool.name.as_str(), "apply_patch" | "update_plan");
+                if tool.verbosity == Verbosity::Verbose && !shown_above {
+                    out.extend(tool.full(width));
+                }
+            }
+            Item::Explored(calls) => {
+                out.extend(explored(calls, width, false));
+                if calls
+                    .first()
+                    .is_some_and(|c| c.verbosity == Verbosity::Verbose)
+                {
+                    for call in calls {
+                        let verb = named(&call.name).to_lowercase();
+                        out.push(Line::styled(
+                            clip(&format!("  ◇ {verb} {}", call.summary), width),
+                            dim(),
+                        ));
+                        out.extend(call.full(width));
+                    }
+                }
+            }
+            Item::Summary(text) => out.push(Line::styled(clip(&format!("◦ {text}"), width), dim())),
             Item::Notice(level, text) => {
                 let style = match level {
                     Level::Info => dim(),
@@ -679,46 +799,6 @@ impl Item {
         }
         out
     }
-}
-
-/// The conversation in `messages` as the scrollback shows it, with each call followed by its whole output: what
-/// Ctrl-O opens.
-pub(crate) fn full_transcript(
-    messages: &[Message],
-    subagent_calls: &std::collections::HashMap<String, Vec<String>>,
-    width: usize,
-) -> Vec<Line<'static>> {
-    let mut view = View::new();
-    view.replay_with(messages, &mut subagent_calls.clone());
-    let mut out = Vec::new();
-    for item in view.take_committed() {
-        match &item {
-            // A subagent with every call it made.
-            Item::Tool(call) if call.subagent => {
-                let all = ToolOutput {
-                    expanded: true,
-                    ..(**call).clone()
-                };
-                out.extend(Item::Tool(Arc::new(all)).lines(width));
-            }
-            _ => out.extend(item.lines(width)),
-        }
-        match &item {
-            Item::Tool(call) => out.extend(call.full(width)),
-            Item::Explored(calls) => {
-                for call in calls {
-                    let verb = named(&call.name).to_lowercase();
-                    out.push(Line::styled(
-                        clip(&format!("  ◇ {verb} {}", call.summary), width),
-                        dim(),
-                    ));
-                    out.extend(call.full(width));
-                }
-            }
-            _ => {}
-        }
-    }
-    out
 }
 
 /// Clip to terminal cells, leaving room for an ellipsis.
@@ -936,6 +1016,9 @@ pub(crate) struct View {
     pub(crate) activity: Activity,
     /// When the turn started.
     pub(crate) since: Option<Instant>,
+    /// How much of each call the scrollback shows, and what the turn's calls came to so far.
+    pub(crate) verbosity: Verbosity,
+    tally: Tally,
 }
 
 impl View {
@@ -957,6 +1040,19 @@ impl View {
             cleared: false,
             activity: Activity::Idle,
             since: None,
+            // The app sets its own; a subagent's view shows each call.
+            verbosity: Verbosity::Normal,
+            tally: Tally::default(),
+        }
+    }
+
+    /// The turn's line when minimal, once it has had calls; the tally starts again.
+    fn sum_up(&mut self, seconds: Option<u64>) {
+        let tally = std::mem::take(&mut self.tally);
+        if self.verbosity == Verbosity::Minimal
+            && let Some(line) = tally.line(seconds)
+        {
+            self.push(Item::Summary(line));
         }
     }
 
@@ -1001,6 +1097,9 @@ impl View {
 
     fn count_changes(&mut self, changes: Vec<(String, usize, usize)>) {
         for (file, added, removed) in changes {
+            self.tally.files.insert(file.clone());
+            self.tally.added += added;
+            self.tally.removed += removed;
             let entry = self.changes.entry(file).or_default();
             entry.0 += added;
             entry.1 += removed;
@@ -1016,6 +1115,7 @@ impl View {
         self.committed.clear();
         self.tools.clear();
         self.exploring.clear();
+        self.tally = Tally::default();
         self.plan.clear();
         self.changes.clear();
         self.cleared = true;
@@ -1067,10 +1167,18 @@ impl View {
         std::mem::take(&mut self.committed)
     }
 
-    fn finish_tool(&mut self, tool: ToolOutput) {
+    fn finish_tool(&mut self, mut tool: ToolOutput) {
+        self.tally.calls += 1;
+        self.tally.failed += usize::from(tool.is_error);
+        self.tally.subagents += usize::from(tool.subagent);
+        tool.verbosity = self.verbosity;
         let looked = looks(&tool.name) && !tool.is_error && !tool.subagent;
         let tool = Arc::new(tool);
         self.tools.push(tool.clone());
+        // Minimal leaves calls out of the scrollback: the turn's line sums them up.
+        if self.verbosity == Verbosity::Minimal {
+            return;
+        }
         if looked {
             self.exploring.push(tool);
         } else {
@@ -1201,6 +1309,7 @@ impl View {
         for message in messages {
             if message.role == Role::User {
                 self.tools.clear();
+                self.sum_up(None);
             }
             for content in &message.content {
                 match (message.role, content) {
@@ -1270,6 +1379,7 @@ impl View {
             }
         }
         self.flush_explored();
+        self.sum_up(None);
     }
 
     pub(crate) fn apply(&mut self, event: &Event) {
@@ -1278,6 +1388,7 @@ impl View {
                 self.activity = Activity::Thinking;
                 self.since = Some(Instant::now());
                 self.tools.clear();
+                self.tally = Tally::default();
             }
             Event::StepStarted { .. } => {
                 self.activity = Activity::Thinking;
@@ -1394,6 +1505,7 @@ impl View {
                 // What an interrupted reply got to stays on the screen.
                 self.finish_reply();
                 self.flush_explored();
+                self.sum_up(self.since.map(|since| since.elapsed().as_secs()));
                 self.running.clear();
                 self.activity = Activity::Idle;
                 self.since = None;
@@ -1708,7 +1820,7 @@ mod tests {
             ["Search fn main", "linear · list_issues bug"]
         );
 
-        // The full transcript lists them under the subagent, then its report.
+        // Verbose lists them all under the subagent, then its report.
         let parent = [
             Message::user("look"),
             Message::new(
@@ -1728,9 +1840,14 @@ mod tests {
                 }],
             ),
         ];
-        let calls = [("t1".to_owned(), subagent_calls(&child))].into();
-        let full: Vec<String> = full_transcript(&parent, &calls, 80)
+        let mut calls = [("t1".to_owned(), subagent_calls(&child))].into();
+        let mut view = View::new();
+        view.verbosity = Verbosity::Verbose;
+        view.replay_with(&parent, &mut calls);
+        let full: Vec<String> = view
+            .take_committed()
             .iter()
+            .flat_map(|item| item.lines(80))
             .map(|line| line.to_string())
             .collect();
         let at = |text: &str| {
@@ -2043,7 +2160,30 @@ mod tests {
     }
 
     #[test]
-    fn the_full_transcript_shows_each_output_the_scrollback_sums_up() {
+    fn a_turns_line_counts_its_calls_edits_and_subagents() {
+        let mut tally = Tally::default();
+        assert_eq!(tally.line(Some(3)), None);
+        tally.calls = 8;
+        tally.subagents = 1;
+        tally.failed = 1;
+        tally.files = ["a.rs".to_owned(), "b.rs".to_owned()].into();
+        (tally.added, tally.removed) = (40, 5);
+        assert_eq!(
+            tally.line(Some(130)).as_deref(),
+            Some("7 calls · edited 2 files +40 −5 · 1 subagent · 1 failed · 2m 10s")
+        );
+        let only_a_subagent = Tally {
+            calls: 1,
+            subagents: 1,
+            ..Tally::default()
+        };
+        assert_eq!(only_a_subagent.line(None).as_deref(), Some("1 subagent"));
+        assert_eq!(Verbosity::parse("verbose"), Some(Verbosity::Verbose));
+        assert_eq!(Verbosity::Minimal.name(), "minimal");
+    }
+
+    #[test]
+    fn each_verbosity_shows_its_share_of_the_calls() {
         let call = |id: &str, name: &str, input: Value| {
             Message::new(
                 Role::Assistant,
@@ -2078,31 +2218,41 @@ mod tests {
             result("c2", "src/main.rs:1:fn main() {}"),
             Message::assistant("All pass."),
         ];
-        // The scrollback shows the command's last lines, and how many more there are.
-        let mut view = View::new();
-        view.replay(&messages);
-        let compact: Vec<String> = view
-            .take_committed()
-            .iter()
-            .flat_map(|item| item.lines(80))
-            .map(|line| line.to_string())
-            .collect();
+        let shown = |verbosity| {
+            let mut view = View::new();
+            view.verbosity = verbosity;
+            view.replay(&messages);
+            view.take_committed()
+                .iter()
+                .flat_map(|item| item.lines(80))
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+        };
+        // Minimal: the reply, and a line for the turn's calls.
+        let minimal = shown(Verbosity::Minimal);
         assert!(
-            !compact.iter().any(|l| l.contains("test a ... ok")),
-            "{compact:?}"
+            !minimal.iter().any(|l| l.contains("cargo test")),
+            "{minimal:?}"
+        );
+        assert!(minimal.iter().any(|l| l == "◦ 2 calls"), "{minimal:?}");
+        assert!(
+            minimal.iter().any(|l| l.contains("All pass.")),
+            "{minimal:?}"
+        );
+        // Normal: each call, a command with its last lines and how many there were.
+        let normal = shown(Verbosity::Normal);
+        assert!(
+            !normal.iter().any(|l| l.contains("test a ... ok")),
+            "{normal:?}"
         );
         assert!(
-            compact.iter().any(|l| l == "    test result: ok")
-                && compact
-                    .iter()
-                    .any(|l| l == "    ✓ 2 more lines · ctrl-o shows them"),
-            "{compact:?}"
+            normal.iter().any(|l| l == "    test result: ok")
+                && normal.iter().any(|l| l == "    ✓ 5 lines"),
+            "{normal:?}"
         );
-        // The transcript has it whole, and the search's too.
-        let full: Vec<String> = full_transcript(&messages, &Default::default(), 80)
-            .iter()
-            .map(|line| line.to_string())
-            .collect();
+        assert!(!normal.iter().any(|l| l.starts_with('◦')), "{normal:?}");
+        // Verbose: each call's output whole, the search's too.
+        let full = shown(Verbosity::Verbose);
         assert!(full.iter().any(|l| l == "  │ test a ... ok"), "{full:?}");
         assert!(
             full.iter().any(|l| l.contains("◇ search fn main")),

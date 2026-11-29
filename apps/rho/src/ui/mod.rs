@@ -15,10 +15,9 @@ mod skills;
 mod tasks;
 mod text;
 pub(crate) mod theme;
-mod transcript;
 mod view;
 
-pub(crate) use view::clip;
+pub(crate) use view::{Verbosity, clip};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -51,7 +50,6 @@ use self::rewind::{Outcome, Point, Restore, Rewind};
 use self::screen::ChatScreen;
 use self::skills::SkillsPicker;
 use self::tasks::{Action, Child, Tasks};
-use self::transcript::TranscriptView;
 use self::view::{Activity, Item, Level, View, agent_message, dim, tokens, typed};
 use crate::agent::{
     ChatOptions, Prepared, ago, default_effort, effort_label, efforts, fit_effort, parse_effort,
@@ -89,11 +87,6 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("/rules", "", "the approval rules and where they are kept"),
     ("/status", "", "model, session, sandbox and plan"),
     (
-        "/transcript",
-        "",
-        "the conversation with every tool's output, full screen (Ctrl-O)",
-    ),
-    (
         "/mcp",
         "",
         "the MCP servers: where each stands, sign in, reconnect, turn on or off",
@@ -113,6 +106,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "/sidebar",
         "",
         "show or hide the sidebar: plan, changes, tasks, servers (Ctrl-B)",
+    ),
+    (
+        "/verbosity",
+        "[level]",
+        "how much of each call shows: minimal, normal or verbose",
     ),
     ("/exit", "", "quit rho"),
     ("/quit", "", "quit rho"),
@@ -193,8 +191,6 @@ struct App {
     skills_pick: Option<SkillsPicker>,
     /// The `/mcp` list, while it is open.
     mcp_pick: Option<McpPicker>,
-    /// The full transcript (Ctrl-O), while it is open on the alternate screen.
-    transcript_view: Option<TranscriptView>,
     /// What servers started from `/mcp` report back.
     mcp_events: (
         mpsc::UnboundedSender<McpEvent>,
@@ -512,6 +508,14 @@ async fn subagent_calls(ready: &Prepared, parent: &SessionId) -> HashMap<String,
     calls
 }
 
+/// What `/verbosity` completes to.
+fn verbosity_choices() -> Vec<(String, String)> {
+    Verbosity::ALL
+        .iter()
+        .map(|(_, name, about)| ((*name).to_owned(), (*about).to_owned()))
+        .collect()
+}
+
 /// What a subagent started with `/name task` sends the screen: the lines it logs, then its report.
 enum Explored {
     Line(String),
@@ -559,8 +563,10 @@ fn composer() -> TextArea<'static> {
 
 impl App {
     fn new(cwd: PathBuf, options: &ChatOptions) -> Self {
+        let mut view = View::new();
+        view.verbosity = options.verbosity;
         Self {
-            view: View::new(),
+            view,
             input: composer(),
             files: files::FilePicker::new(cwd),
             history: Vec::new(),
@@ -586,7 +592,6 @@ impl App {
             exploring: None,
             skills_pick: None,
             mcp_pick: None,
-            transcript_view: None,
             mcp_events: mpsc::unbounded_channel(),
             mcp_paste: None,
             model_pick: None,
@@ -817,11 +822,7 @@ impl App {
 
     fn approval(&mut self, event: ApprovalEvent) {
         match event {
-            ApprovalEvent::Requested(request) => {
-                // A question needs the chat in view.
-                self.transcript_view = None;
-                self.asks.push_back(Ask::new(request));
-            }
+            ApprovalEvent::Requested(request) => self.asks.push_back(Ask::new(request)),
             ApprovalEvent::Answered { id, .. } | ApprovalEvent::Cancelled { id, .. } => {
                 self.asks.retain(|ask| ask.id() != id);
             }
@@ -874,21 +875,6 @@ impl App {
     }
 
     async fn input(&mut self, input: Input) {
-        if let Some(view) = &mut self.transcript_view {
-            match input {
-                Input::Key(key) if key.kind != KeyEventKind::Release => {
-                    if view.key(key) {
-                        self.transcript_view = None;
-                    }
-                }
-                Input::Mouse(MouseEvent {
-                    kind: kind @ (MouseEventKind::ScrollDown | MouseEventKind::ScrollUp),
-                    ..
-                }) => view.wheel(kind == MouseEventKind::ScrollDown),
-                _ => {}
-            }
-            return;
-        }
         match input {
             Input::Key(key) if key.kind != KeyEventKind::Release => self.key(key).await,
             Input::Mouse(MouseEvent {
@@ -1047,7 +1033,6 @@ impl App {
             }
             (KeyCode::Char('l'), true) if self.logs => self.logs_open = !self.logs_open,
             (KeyCode::Char('b'), true) => self.sidebar = !self.sidebar,
-            (KeyCode::Char('o'), true) => self.open_transcript().await,
             (KeyCode::Esc, _) if self.view.is_busy() => self.interrupt(),
             (KeyCode::Enter, _) => {
                 let newline = key
@@ -1139,35 +1124,6 @@ impl App {
                 crate::paths::PROJECT_CONFIG
             ),
         );
-    }
-
-    /// Opens the transcript of the session shown, every tool's output in full, on the alternate screen.
-    async fn open_transcript(&mut self) {
-        let Some(ready) = &self.ready else {
-            self.view.notice(Level::Info, "still connecting");
-            return;
-        };
-        let (session, title) = match self.viewing.and_then(|i| self.children.get(i)) {
-            Some(child) => (
-                ready.runtime.session(&ready.agent, child.id.clone()),
-                format!("{} subagent", child.agent),
-            ),
-            None => (ready.session.clone(), "this session".to_owned()),
-        };
-        // Not `history`, which would wait for the turn that is running.
-        match session.history_so_far().await {
-            Ok(history) if history.is_empty() => {
-                self.view.notice(Level::Info, "nothing in this session yet")
-            }
-            Ok(history) => {
-                let calls = subagent_calls(ready, session.id()).await;
-                self.transcript_view = Some(TranscriptView::new(history, calls, title));
-            }
-            Err(error) => self.view.notice(
-                Level::Error,
-                format!("could not read the conversation: {error}"),
-            ),
-        }
     }
 
     /// Does what the `/mcp` list asked.
@@ -1455,6 +1411,7 @@ impl App {
                     &[
                         ("/effort", self.effort_choices()),
                         ("/theme", self.theme_choices()),
+                        ("/verbosity", verbosity_choices()),
                     ],
                 )
             }
@@ -1588,13 +1545,9 @@ impl App {
                 "Enter sends (while the agent works, before its next step) · Shift+Enter inserts a line · @ picks a file · \
                  Tab completes · Esc or Ctrl-C stops the agent · Ctrl-D or Ctrl-C twice quits · Up and Down recall what \
                  you sent · on an empty composer, ↓ lists the background tasks and ← → move between the session and its subagents · \
-                 Ctrl-O opens the transcript with every tool's output · Ctrl-B shows or hides the sidebar · \
+                 Ctrl-B shows or hides the sidebar · \
                  with --logs, click logs (or Ctrl-L) for the log",
             );
-            return;
-        }
-        if matches!(command, "/transcript" | "/tools") {
-            self.open_transcript().await;
             return;
         }
         if command == "/sidebar" {
@@ -1603,6 +1556,10 @@ impl App {
         }
         if command == "/theme" {
             self.switch_theme(argument);
+            return;
+        }
+        if command == "/verbosity" {
+            self.set_verbosity(argument).await;
             return;
         }
         if command == "/status" {
@@ -2112,6 +2069,61 @@ impl App {
             .collect()
     }
 
+    /// `/verbosity`: lists the levels, or switches to one, saves it as yours, and draws the conversation again at
+    /// it.
+    async fn set_verbosity(&mut self, name: &str) {
+        let current = self.main_view_ref().verbosity;
+        if name.is_empty() {
+            for (level, name, about) in Verbosity::ALL {
+                let mark = if level == current { "● " } else { "  " };
+                self.view
+                    .notice(Level::Info, format!("{mark}{name:<10}{about}"));
+            }
+            return;
+        }
+        let Some(level) = Verbosity::parse(name) else {
+            self.view.notice(
+                Level::Warn,
+                format!("no verbosity {name}: minimal, normal or verbose"),
+            );
+            return;
+        };
+        self.main_view().verbosity = level;
+        let saved = self
+            .ready
+            .as_ref()
+            .map(|ready| crate::paths::save_verbosity(&ready.config_path, level.name()));
+        // A turn under way is left as it is drawn; what comes next shows at the new level.
+        let redrawn = !self.main_view_ref().is_busy() && self.redraw().await;
+        let when = if redrawn { "" } else { " from here on" };
+        self.main_view().notice(
+            Level::Info,
+            format!("verbosity {}{when}, and in new sessions", level.name()),
+        );
+        if let Some(Err(error)) = saved {
+            self.main_view().notice(
+                Level::Warn,
+                format!("could not save it to your config: {error:#}"),
+            );
+        }
+    }
+
+    /// Draws this session's conversation again, the scrollback wiped first; `false` when it could not be read.
+    async fn redraw(&mut self) -> bool {
+        let Some(ready) = &self.ready else {
+            return false;
+        };
+        let history = match ready.session.history_so_far().await {
+            Ok(history) => history,
+            Err(_) => return false,
+        };
+        let mut calls = subagent_calls(ready, ready.session.id()).await;
+        let view = self.main_view();
+        view.clear();
+        view.replay_with(&history, &mut calls);
+        true
+    }
+
     /// `/theme`: lists the themes, or switches to one and saves it as yours.
     fn switch_theme(&mut self, name: &str) {
         if name.is_empty() {
@@ -2229,6 +2241,7 @@ mod tests {
             effort: Some(Effort::High),
             default_model: None,
             default_effort: None,
+            verbosity: Default::default(),
             rules: Default::default(),
             compat: Vec::new(),
             agents: Default::default(),
