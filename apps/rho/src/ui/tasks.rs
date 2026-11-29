@@ -1,6 +1,6 @@
 //! The background tasks: the commands the agent left running and the subagents it started. A panel lists them
 //! (`/tasks`, ↓ on an empty composer, or a click on the footer); a command opens to its output as it runs, a
-//! subagent to its own transcript, followed live. ← → move between the session and its subagents.
+//! subagent to its work in the pane, followed live. ← → open the subagents one after the other.
 //!
 //! Running tasks come first, newest first, then finished ones, the last to finish first; the panel shows the
 //! last few finished and keeps the rest behind a row of their own.
@@ -17,8 +17,9 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::inspector::Inspector;
 use super::view::{accent, clip, dim};
-use super::{App, Level, View};
+use super::{App, Level};
 
 /// How much of a command's output the panel reads, from its end.
 const TAIL_BYTES: u64 = 64 * 1024;
@@ -437,76 +438,72 @@ impl App {
         }
     }
 
-    /// Shows session `target` (`None` for this one, else one of its subagents): the screen is wiped and its
-    /// conversation drawn again, then followed live.
-    pub(super) async fn focus(&mut self, target: Option<usize>) {
-        if target == self.viewing {
-            return;
-        }
-        let Some(ready) = &self.ready else { return };
-        let session = match target {
-            None => ready.session.clone(),
-            Some(i) => ready
-                .runtime
-                .session(&ready.agent, self.children[i].id.clone()),
-        };
-        // Not `history`, which would wait for the turn that is running.
-        let history = match session.history_so_far().await {
-            Ok(history) => history,
-            Err(error) => {
-                self.view.notice(
-                    Level::Error,
-                    format!("could not read that conversation: {error}"),
-                );
-                return;
-            }
-        };
-        match target {
-            None => {
-                let mut main = self.stashed.take().unwrap_or_else(View::new);
-                main.clear();
-                main.replay(&history);
-                self.view = main;
-            }
-            Some(i) => {
-                let child = &self.children[i];
-                let mut view = View::new();
-                view.clear();
-                view.notice(
-                    Level::Info,
-                    format!("{} subagent · {}", child.agent, child.label),
-                );
-                view.replay(&history);
-                if child.finished.is_none() {
-                    view.follow(&history);
-                }
-                let main = std::mem::replace(&mut self.view, view);
-                if self.stashed.is_none() {
-                    self.stashed = Some(main);
-                }
-            }
-        }
-        self.viewing = target;
-    }
-
     /// Whether the panel's list has running and finished tasks both, so a line parts them.
     fn has_divider(&self, list: &[Task]) -> bool {
         list.first().is_some_and(|t| !self.task_finished(t))
             && list.last().is_some_and(|t| self.task_finished(t))
     }
 
-    /// The session after (`step` 1) or before (-1) the one shown, in the order: this session, then its subagents
-    /// as [`subagent_order`](Self::subagent_order) has them, taken afresh so a subagent finishing moves it.
-    pub(super) async fn cycle(&mut self, step: isize) {
-        if self.children.is_empty() {
+    /// Opens subagent `i`'s work in the pane under the transcript, followed live while it runs.
+    pub(super) async fn inspect(&mut self, i: usize) {
+        let Some(ready) = &self.ready else { return };
+        let Some(child) = self.children.get(i) else {
+            return;
+        };
+        let session = ready.runtime.session(&ready.agent, child.id.clone());
+        // Not `history`, which would wait for the turn that is running.
+        match session.history_so_far().await {
+            Ok(history) => {
+                let running = child.finished.is_none();
+                self.inspector = Some(Inspector::new(i, self.view.verbosity, &history, running));
+            }
+            Err(error) => self.view.notice(
+                Level::Error,
+                format!("could not read that conversation: {error}"),
+            ),
+        }
+    }
+
+    /// Opens the subagent after (`step` 1) or before (-1) the one open, in the order
+    /// [`subagent_order`](Self::subagent_order) has them, taken afresh so a subagent finishing moves it; with none
+    /// open, the first or the last.
+    pub(super) async fn inspect_step(&mut self, step: isize) {
+        let order = self.subagent_order();
+        if order.is_empty() {
             return;
         }
-        let order: Vec<Option<usize>> = std::iter::once(None)
-            .chain(self.subagent_order().into_iter().map(Some))
-            .collect();
-        let at = order.iter().position(|&o| o == self.viewing).unwrap_or(0) as isize;
-        let next = (at + step).rem_euclid(order.len() as isize);
-        self.focus(order[next as usize]).await;
+        let count = order.len() as isize;
+        let next = match self
+            .inspector
+            .as_ref()
+            .and_then(|ins| order.iter().position(|&i| i == ins.child))
+        {
+            Some(at) => (at as isize + step).rem_euclid(count),
+            None if step > 0 => 0,
+            None => count - 1,
+        };
+        self.inspect(order[next as usize]).await;
+    }
+
+    /// The inspector's title: the subagent, where it stands, and what it was asked.
+    pub(super) fn inspector_title(&self, width: usize) -> Line<'static> {
+        let Some(child) = self
+            .inspector
+            .as_ref()
+            .and_then(|ins| self.children.get(ins.child))
+        else {
+            return Line::default();
+        };
+        let head = format!("{} subagent", child.agent);
+        let rest = format!(
+            " · {} · {}",
+            child.state(),
+            child.label.lines().next().unwrap_or_default()
+        );
+        Line::from(vec![
+            Span::styled(head.clone(), accent()),
+            Span::styled(clip(&rest, width.saturating_sub(head.len())), dim()),
+        ])
     }
 }
 

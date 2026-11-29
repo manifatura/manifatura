@@ -137,6 +137,7 @@ theirs.
 
 The background tasks are the commands left running and the subagents started. ↓ on an empty composer (or `/tasks`, or a click on
 "N in background" with `mouse = true`) lists them: Enter on a command shows its output as it runs, `k` stops it, and Enter on a subagent
-shows its transcript, followed live. Running tasks come first, newest first, then finished ones, the last to finish first; past
-five finished, the rest wait behind an "earlier" row. ← → on an empty composer move between the session and its subagents in the
-same order; Esc goes back.
+opens its work in the pane under the transcript, followed live, with each of its calls, so the scrollback stays as it is (↑↓,
+PgUp PgDn, Home End scroll; the wheel too with `mouse = true`; Tab or ← → the next subagent; Esc closes). Running tasks come
+first, newest first, then finished ones, the last to finish first; past five finished, the rest wait behind an "earlier"
+row. ← → on an empty composer open the subagents in the same order.

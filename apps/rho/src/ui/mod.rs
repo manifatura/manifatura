@@ -4,6 +4,7 @@
 
 mod approval;
 mod files;
+mod inspector;
 mod layout;
 pub(crate) mod logs;
 mod mcp;
@@ -43,6 +44,7 @@ use ratatui_textarea::{TextArea, WrapMode};
 use tokio::sync::{broadcast, mpsc};
 
 use self::approval::Ask;
+use self::inspector::{Inspector, Move};
 use self::logs::{LogLine, Logs};
 use self::mcp::McpPicker;
 use self::models::ModelPicker;
@@ -209,9 +211,8 @@ struct App {
     progress: Option<mpsc::UnboundedReceiver<Progress>>,
     /// What each task call asked, by call id, until its subagent shows up.
     asked: HashMap<String, String>,
-    /// The subagent shown instead of this session, and this session's screen meanwhile.
-    viewing: Option<usize>,
-    stashed: Option<View>,
+    /// A subagent's work, open in the pane under the transcript.
+    inspector: Option<Inspector>,
     /// The task panel, while it is open; its rows' screen lines, and the footer's tasks label, for clicks.
     tasks: Option<Tasks>,
     task_rows: Vec<(u16, usize)>,
@@ -606,8 +607,7 @@ impl App {
             children: Vec::new(),
             progress: None,
             asked: HashMap::new(),
-            viewing: None,
-            stashed: None,
+            inspector: None,
             tasks: None,
             task_rows: Vec::new(),
             tasks_button: None,
@@ -661,7 +661,7 @@ impl App {
 
     /// A session event: to the transcript, and the context meter.
     async fn event(&mut self, event: Event) {
-        self.main_view().apply(&event);
+        self.view.apply(&event);
         match &event {
             // What a task call asks names its subagent in the task list.
             Event::ActionStarted {
@@ -721,18 +721,9 @@ impl App {
         }
     }
 
-    /// This session's screen, whether it is shown or a subagent's is.
-    fn main_view(&mut self) -> &mut View {
-        self.stashed.as_mut().unwrap_or(&mut self.view)
-    }
-
-    fn main_view_ref(&self) -> &View {
-        self.stashed.as_ref().unwrap_or(&self.view)
-    }
-
     /// Whether anything on the screen moves with time: a spinner, or a task's clock and output.
     fn ticking(&self) -> bool {
-        self.view.is_busy() || self.main_view_ref().is_busy() || self.tasks.is_some()
+        self.view.is_busy() || self.tasks.is_some() || self.inspector.is_some()
     }
 
     /// A subagent's event: a new one joins the task list, and the one shown follows it.
@@ -763,8 +754,10 @@ impl App {
             let child = &mut self.children[at];
             child.finished = Some((std::time::Instant::now(), *outcome));
         }
-        if self.viewing == Some(at) {
-            self.view.apply(&progress.event);
+        if let Some(inspector) = &mut self.inspector
+            && inspector.child == at
+        {
+            inspector.apply(&progress.event);
         }
     }
 
@@ -772,8 +765,7 @@ impl App {
     fn forget_children(&mut self) {
         self.children.clear();
         self.asked.clear();
-        self.viewing = None;
-        self.stashed = None;
+        self.inspector = None;
         self.tasks = None;
     }
 
@@ -797,12 +789,10 @@ impl App {
             .ok()
             .and_then(|points| points.into_iter().next());
         // Not over a draft, a subagent's screen, or a wake-up nobody typed.
-        if let Some(point) = last
-            .filter(|p| self.viewing.is_none() && self.text().is_empty() && p.text != typed(WAKE))
-        {
+        if let Some(point) = last.filter(|p| self.text().is_empty() && p.text != typed(WAKE)) {
             self.rewind_to(point, Restore::Conversation).await;
         }
-        self.main_view().notice(
+        self.view.notice(
             Level::Warn,
             "the conversation no longer fits the model's window: /new, or /rewind to an earlier message",
         );
@@ -856,7 +846,7 @@ impl App {
             return;
         }
         let level = if code == 0 { Level::Info } else { Level::Warn };
-        self.main_view().notice(
+        self.view.notice(
             level,
             format!("background command {id} exited with code {code}"),
         );
@@ -868,7 +858,7 @@ impl App {
     /// Whether an exit in the background starts a turn: only when nothing runs and nobody is being asked.
     fn wakes(&self) -> bool {
         self.ready.is_some()
-            && !self.main_view_ref().is_busy()
+            && !self.view.is_busy()
             && self.asks.is_empty()
             && self.abort.is_none()
             && self.exploring.is_none()
@@ -877,6 +867,14 @@ impl App {
     async fn input(&mut self, input: Input) {
         match input {
             Input::Key(key) if key.kind != KeyEventKind::Release => self.key(key).await,
+            Input::Mouse(MouseEvent {
+                kind: kind @ (MouseEventKind::ScrollDown | MouseEventKind::ScrollUp),
+                ..
+            }) if self.inspector.is_some() => {
+                if let Some(inspector) = &mut self.inspector {
+                    inspector.wheel(kind == MouseEventKind::ScrollDown);
+                }
+            }
             Input::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column,
@@ -904,7 +902,7 @@ impl App {
                     && self.skills_pick.is_none()
                     && self.mcp_pick.is_none()
                     && self.model_pick.is_none()
-                    && self.viewing.is_none() =>
+                    && self.inspector.is_none() =>
             {
                 self.picked = 0;
                 self.completions_hidden = false;
@@ -980,16 +978,12 @@ impl App {
             self.act(action).await;
             return;
         }
-        // A subagent's transcript is only to read: the keys move between sessions.
-        if self.viewing.is_some() {
-            match key.code {
-                KeyCode::Left => self.cycle(-1).await,
-                KeyCode::Right => self.cycle(1).await,
-                KeyCode::Down => self.open_tasks(),
-                KeyCode::Char('c') if ctrl && self.main_view_ref().is_busy() => self.interrupt(),
-                KeyCode::Char('c') if ctrl => self.focus(None).await,
-                KeyCode::Esc => self.focus(None).await,
-                _ => {}
+        // A subagent's work is only to read: the keys scroll it and move between subagents.
+        if let Some(inspector) = &mut self.inspector {
+            match inspector.key(key) {
+                Move::Nothing => {}
+                Move::Close => self.inspector = None,
+                Move::Step(step) => self.inspect_step(step).await,
             }
             return;
         }
@@ -1063,10 +1057,10 @@ impl App {
             }
             // On an empty composer, ← → move between this session and its subagents, and ↓ opens the tasks.
             (KeyCode::Left, false) if self.text().is_empty() && !self.children.is_empty() => {
-                self.cycle(-1).await
+                self.inspect_step(-1).await
             }
             (KeyCode::Right, false) if self.text().is_empty() && !self.children.is_empty() => {
-                self.cycle(1).await
+                self.inspect_step(1).await
             }
             (KeyCode::Down, false)
                 if self.text().is_empty()
@@ -1314,13 +1308,13 @@ impl App {
                     .is_some_and(|ready| ready.exec.kill(ready.session.id(), id));
                 if stopped {
                     self.background.remove(&id);
-                    self.main_view()
+                    self.view
                         .notice(Level::Info, format!("stopped command {id}"));
                 }
             }
             Action::Focus(i) => {
                 self.tasks = None;
-                self.focus(Some(i)).await;
+                self.inspect(i).await;
             }
         }
     }
@@ -1544,7 +1538,7 @@ impl App {
                 Level::Info,
                 "Enter sends (while the agent works, before its next step) · Shift+Enter inserts a line · @ picks a file · \
                  Tab completes · Esc or Ctrl-C stops the agent · Ctrl-D or Ctrl-C twice quits · Up and Down recall what \
-                 you sent · on an empty composer, ↓ lists the background tasks and ← → move between the session and its subagents · \
+                 you sent · on an empty composer, ↓ lists the background tasks and ← → open its subagents' work below · \
                  Ctrl-B shows or hides the sidebar · \
                  with --logs, click logs (or Ctrl-L) for the log",
             );
@@ -1783,11 +1777,11 @@ impl App {
         if self.ready.is_none() {
             return;
         }
-        self.main_view().push(Item::User(line.to_owned()));
-        self.main_view().apply(&Event::TurnStarted {
+        self.view.push(Item::User(line.to_owned()));
+        self.view.apply(&Event::TurnStarted {
             turn: DELEGATED.into(),
         });
-        self.main_view().apply(&Event::ActionStarted {
+        self.view.apply(&Event::ActionStarted {
             turn: DELEGATED.into(),
             call_id: DELEGATED.into(),
             name: manifatura::subagents::TASK_TOOL.into(),
@@ -1817,7 +1811,7 @@ impl App {
     async fn explored(&mut self, explored: Explored) {
         let report = match explored {
             Explored::Line(text) => {
-                return self.main_view().apply(&Event::ActionLog {
+                return self.view.apply(&Event::ActionLog {
                     turn: DELEGATED.into(),
                     call_id: DELEGATED.into(),
                     text,
@@ -1829,7 +1823,7 @@ impl App {
             return;
         };
         let aborted = self.abort.take().is_some_and(|abort| abort.is_aborted());
-        self.main_view().apply(&Event::ActionResult {
+        self.view.apply(&Event::ActionResult {
             turn: DELEGATED.into(),
             call_id: DELEGATED.into(),
             name: manifatura::subagents::TASK_TOOL.into(),
@@ -1841,7 +1835,7 @@ impl App {
         } else {
             manifatura::Outcome::Completed
         };
-        self.main_view().apply(&Event::TurnCompleted {
+        self.view.apply(&Event::TurnCompleted {
             turn: DELEGATED.into(),
             outcome,
             error: None,
@@ -2072,7 +2066,7 @@ impl App {
     /// `/verbosity`: lists the levels, or switches to one, saves it as yours, and draws the conversation again at
     /// it.
     async fn set_verbosity(&mut self, name: &str) {
-        let current = self.main_view_ref().verbosity;
+        let current = self.view.verbosity;
         if name.is_empty() {
             for (level, name, about) in Verbosity::ALL {
                 let mark = if level == current { "● " } else { "  " };
@@ -2088,20 +2082,20 @@ impl App {
             );
             return;
         };
-        self.main_view().verbosity = level;
+        self.view.verbosity = level;
         let saved = self
             .ready
             .as_ref()
             .map(|ready| crate::paths::save_verbosity(&ready.config_path, level.name()));
         // A turn under way is left as it is drawn; what comes next shows at the new level.
-        let redrawn = !self.main_view_ref().is_busy() && self.redraw().await;
+        let redrawn = !self.view.is_busy() && self.redraw().await;
         let when = if redrawn { "" } else { " from here on" };
-        self.main_view().notice(
+        self.view.notice(
             Level::Info,
             format!("verbosity {}{when}, and in new sessions", level.name()),
         );
         if let Some(Err(error)) = saved {
-            self.main_view().notice(
+            self.view.notice(
                 Level::Warn,
                 format!("could not save it to your config: {error:#}"),
             );
@@ -2118,7 +2112,7 @@ impl App {
             Err(_) => return false,
         };
         let mut calls = subagent_calls(ready, ready.session.id()).await;
-        let view = self.main_view();
+        let view = &mut self.view;
         view.clear();
         view.replay_with(&history, &mut calls);
         true

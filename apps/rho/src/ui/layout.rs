@@ -54,6 +54,11 @@ impl App {
         if let Some(rewind) = &self.rewind {
             return rewind.height(width, limit);
         }
+        if self.inspector.is_some() {
+            return (height * 3 / 5)
+                .clamp(limit, super::inspector::ROWS)
+                .min(height.saturating_sub(2).max(1));
+        }
         if let Some(tasks) = &self.tasks {
             return self.tasks_height(tasks, height, limit);
         }
@@ -133,6 +138,15 @@ impl App {
             self.log_button = None;
             self.tasks_button = None;
             pick.draw(f, rows);
+            return;
+        }
+        if self.inspector.is_some() {
+            self.log_button = None;
+            self.tasks_button = None;
+            let title = self.inspector_title(usize::from(rows.width));
+            if let Some(inspector) = &mut self.inspector {
+                inspector.draw(f, rows, title);
+            }
             return;
         }
         if self.tasks.is_some() {
@@ -301,13 +315,10 @@ impl App {
         if width == 0 {
             return;
         }
-        let placeholder = match self.viewing.and_then(|i| self.children.get(i)) {
-            Some(child) => format!(
-                "Viewing the {} subagent · ← → switch · Esc back",
-                child.agent
-            ),
-            None if self.view.is_busy() => "Steer the agent…".into(),
-            None => "Ask rho…".into(),
+        let placeholder = if self.view.is_busy() {
+            "Steer the agent…"
+        } else {
+            "Ask rho…"
         };
         self.input.set_placeholder_text(placeholder);
         f.render_widget(
@@ -423,10 +434,6 @@ impl App {
         });
         // OpenAI asks apps on the plan to say so.
         parts.push("ChatGPT plan".into());
-        let viewing = self.viewing.and_then(|i| self.children.get(i));
-        if let Some(child) = viewing {
-            parts = vec![format!("{} subagent", child.agent), child.state()];
-        }
         let mut left = parts.join(" · ");
         let at = |parts: &[String], at: usize| {
             let before = parts[..at]
@@ -439,17 +446,11 @@ impl App {
                 ..body
             }
         };
-        let warn = warn
-            .filter(|_| viewing.is_none())
-            .map(|(i, style)| (at(&parts, i), parts[i].clone(), style));
+        let warn = warn.map(|(i, style)| (at(&parts, i), parts[i].clone(), style));
         // The tasks label answers clicks.
-        self.tasks_button = tasks_at
-            .filter(|_| viewing.is_none())
-            .map(|i| at(&parts, i));
+        self.tasks_button = tasks_at.map(|i| at(&parts, i));
         let tasks = self.tasks_button.is_some() || !self.children.is_empty();
-        let hint = if viewing.is_some() {
-            "← → switch · ↓ tasks · Esc back"
-        } else if self.files.active() {
+        let hint = if self.files.active() {
             "↑↓ select · Tab/Enter insert · Esc close"
         } else if self.view.is_busy() && body.width < 65 {
             "Esc interrupt"
