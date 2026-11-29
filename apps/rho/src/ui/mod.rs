@@ -478,6 +478,40 @@ async fn rewind_points(session: &Session) -> Result<Vec<Point>> {
     Ok(points)
 }
 
+/// The calls of each subagent `parent` started, by the id of the task call that started it, read from their
+/// sessions: a child's id is its parent's, a dot, and its own part.
+async fn subagent_calls(ready: &Prepared, parent: &SessionId) -> HashMap<String, Vec<String>> {
+    let prefix = format!("{}.", parent.as_str());
+    let Ok(sessions) = ready.runtime.store().list().await else {
+        return HashMap::new();
+    };
+    let mut calls = HashMap::new();
+    for meta in sessions {
+        let Some(rest) = meta.id.as_str().strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.contains('.') {
+            continue;
+        }
+        let child = ready.runtime.session(&ready.agent, meta.id.clone());
+        let Ok(entries) = child.entries().await else {
+            continue;
+        };
+        let call_id = entries.iter().find_map(|e| match &e.record {
+            manifatura::Record::Custom { kind, data }
+                if kind == manifatura::subagents::CUSTOM_KIND =>
+            {
+                data["call_id"].as_str().map(str::to_owned)
+            }
+            _ => None,
+        });
+        if let (Some(call_id), Ok(history)) = (call_id, child.history_so_far().await) {
+            calls.insert(call_id, view::subagent_calls(history.as_ref()));
+        }
+    }
+    calls
+}
+
 /// What a subagent started with `/name task` sends the screen: the lines it logs, then its report.
 enum Explored {
     Line(String),
@@ -1125,7 +1159,10 @@ impl App {
             Ok(history) if history.is_empty() => {
                 self.view.notice(Level::Info, "nothing in this session yet")
             }
-            Ok(history) => self.transcript_view = Some(TranscriptView::new(history, title)),
+            Ok(history) => {
+                let calls = subagent_calls(ready, session.id()).await;
+                self.transcript_view = Some(TranscriptView::new(history, calls, title));
+            }
             Err(error) => self.view.notice(
                 Level::Error,
                 format!("could not read the conversation: {error}"),
@@ -2181,8 +2218,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::tasks::Task;
+    use super::*;
 
     pub(super) fn loading_app() -> App {
         let options = ChatOptions {

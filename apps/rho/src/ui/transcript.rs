@@ -2,6 +2,8 @@
 //! scrollback keeps its one line per call and comes back as it was. It opens at the end; ↑↓ (or j k), PgUp PgDn
 //! (or Space, b), Home End (g G) move; Ctrl-O, Esc or q close.
 
+use std::collections::HashMap;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use manifatura::Message;
 use ratatui::Frame;
@@ -12,6 +14,8 @@ use super::view::{accent, dim, full_transcript};
 
 pub(crate) struct TranscriptView {
     messages: Vec<Message>,
+    /// Each subagent's calls, by the id of the task call that started it.
+    subagent_calls: HashMap<String, Vec<String>>,
     /// What it is a transcript of: this session, or a subagent's.
     title: String,
     /// The lines for the width they were made for.
@@ -23,9 +27,14 @@ pub(crate) struct TranscriptView {
 }
 
 impl TranscriptView {
-    pub(crate) fn new(messages: Vec<Message>, title: String) -> Self {
+    pub(crate) fn new(
+        messages: Vec<Message>,
+        subagent_calls: HashMap<String, Vec<String>>,
+        title: String,
+    ) -> Self {
         Self {
             messages,
+            subagent_calls,
             title,
             lines: None,
             top: None,
@@ -35,7 +44,10 @@ impl TranscriptView {
 
     fn lines(&mut self, width: usize) -> &[Line<'static>] {
         if self.lines.as_ref().is_none_or(|(w, _)| *w != width) {
-            self.lines = Some((width, full_transcript(&self.messages, width)));
+            self.lines = Some((
+                width,
+                full_transcript(&self.messages, &self.subagent_calls, width),
+            ));
         }
         &self.lines.as_ref().expect("made").1
     }
@@ -161,7 +173,7 @@ mod tests {
         let messages: Vec<Message> = (0..30)
             .map(|i| Message::user(format!("question {i}")))
             .collect();
-        let mut view = TranscriptView::new(messages, "this session".into());
+        let mut view = TranscriptView::new(messages, HashMap::new(), "this session".into());
         let mut term = Terminal::new(TestBackend::new(60, 8)).unwrap();
         let key = |code| KeyEvent::from(code);
         term.draw(|f| view.draw(f)).unwrap();

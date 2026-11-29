@@ -74,7 +74,7 @@ pub(super) fn prompt_text_width(width: usize) -> usize {
     width.saturating_sub(3).max(1)
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ToolOutput {
     /// The tool, or for a task the subagent.
     name: String,
@@ -87,6 +87,8 @@ pub(crate) struct ToolOutput {
     seconds: Option<u64>,
     /// Lines shown under the call: a patch's changes, a plan's steps.
     details: Vec<(String, Style)>,
+    /// Every one of a subagent's calls shows, not the last few: in the full transcript.
+    expanded: bool,
 }
 
 /// Whether a call only looks: reads and searches, which the transcript groups.
@@ -110,6 +112,7 @@ impl ToolOutput {
         let text = self.output.replace('\t', "    ");
         let lines: Vec<&str> = text.trim_end().lines().collect();
         let mut out = Vec::new();
+
         for line in lines.iter().take(FULL_LINES) {
             let style = if self.is_error { error() } else { Style::new() };
             out.extend(wrap(
@@ -169,15 +172,24 @@ impl ToolOutput {
             _ => {
                 let mut out = head(self.mark(), self.label(), width);
                 let mut under: Vec<(String, Style)> = Vec::new();
-                if self.children.len() > CHILD_LINES {
-                    under.push((
-                        format!("⋯ {} earlier", self.children.len() - CHILD_LINES),
-                        dim(),
-                    ));
+                let limit = if self.expanded {
+                    usize::MAX
+                } else {
+                    CHILD_LINES
+                };
+                if self.children.len() > limit {
+                    under.push((format!("⋯ {} earlier", self.children.len() - limit), dim()));
                 }
-                let shown = self.children.len().saturating_sub(CHILD_LINES);
+                let shown = self.children.len().saturating_sub(limit);
                 under.extend(self.children[shown..].iter().map(|c| (c.clone(), dim())));
                 under.extend(self.details.iter().cloned());
+                if matches!(self.name.as_str(), "exec_command" | "write_stdin") && !self.is_error {
+                    under.extend(
+                        exec_tail(&self.output)
+                            .into_iter()
+                            .map(|line| (line, dim())),
+                    );
+                }
                 under.push(self.result());
                 out.extend(branches(&under, width));
                 out
@@ -193,13 +205,21 @@ impl ToolOutput {
                 Span::styled(self.name.clone(), Style::new().add_modifier(Modifier::BOLD)),
                 Span::styled(format!(" {}", self.summary), dim()),
             ],
-            (name, false) => vec![
-                Span::styled(
-                    title(name).to_owned(),
-                    Style::new().add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(format!(" {}", self.summary)),
-            ],
+            (name, false) => match mcp_name(name) {
+                Some((server, tool)) => vec![
+                    Span::styled(server.to_owned(), Style::new().add_modifier(Modifier::BOLD)),
+                    Span::styled(" · ", dim()),
+                    Span::styled(tool.to_owned(), Style::new().add_modifier(Modifier::BOLD)),
+                    Span::raw(format!(" {}", self.summary)),
+                ],
+                None => vec![
+                    Span::styled(
+                        title(name).to_owned(),
+                        Style::new().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(format!(" {}", self.summary)),
+                ],
+            },
         }
     }
 
@@ -302,6 +322,9 @@ impl ToolOutput {
             "update_plan" => return ("Plan updated".to_owned(), dim()),
             _ => {}
         }
+        if mcp_name(&self.name).is_some() {
+            return (mcp_result(&lines), dim());
+        }
         let text = match (lines.len(), self.name.as_str()) {
             (0, _) => "No output".to_owned(),
             (1, _) => lines[0].trim().to_owned(),
@@ -370,34 +393,84 @@ fn explored(calls: &[Arc<ToolOutput>], width: usize, live: bool) -> Vec<Line<'st
 
 /// What a command's report (`exec_command`, `write_stdin`) says: its exit code and output size, or
 /// that it keeps running.
+/// How many of a command's last lines of output show under it.
+const TAIL_LINES: usize = 3;
+
+/// A command's output lines that are not blank, as the terminal last left each.
+fn exec_lines(report: &str) -> Vec<String> {
+    report
+        .split_once("Output:\n")
+        .map_or("", |(_, o)| o)
+        .lines()
+        .map(|l| strip_ansi_escapes::strip_str(l.rsplit('\r').next().unwrap_or_default()))
+        .map(|l| l.trim_end().replace('\t', "    "))
+        .filter(|l| !l.trim().is_empty())
+        .collect()
+}
+
+/// The last lines of a command's output, shown under it.
+fn exec_tail(report: &str) -> Vec<String> {
+    let mut lines = exec_lines(report);
+    lines.split_off(lines.len().saturating_sub(TAIL_LINES))
+}
+
+/// What an MCP tool returned, in a line: its one line, or how many, with the images and resources among them.
+fn mcp_result(lines: &[&str]) -> String {
+    let images = lines.iter().filter(|l| l.starts_with("[image ")).count();
+    let resources = lines.iter().filter(|l| l.starts_with("[resource ")).count();
+    let text = lines.len() - images - resources;
+    let mut parts = Vec::new();
+    match text {
+        0 => {}
+        1 if images + resources == 0 => return lines[0].trim().to_owned(),
+        1 => parts.push("1 line".to_owned()),
+        n => parts.push(format!("{n} lines")),
+    }
+    let count = |n: usize, one: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {one}s")),
+    };
+    parts.extend(count(images, "image"));
+    parts.extend(count(resources, "resource"));
+    if parts.is_empty() {
+        return "No output".to_owned();
+    }
+    parts.join(" · ")
+}
+
 fn exec_result(report: &str) -> (String, Style) {
-    let output = report.split_once("Output:\n").map_or("", |(_, o)| o);
-    let count = output.lines().filter(|l| !l.trim().is_empty()).count();
+    let count = exec_lines(report).len();
+    // The last lines show above; the count says how many more there are.
     let size = match count {
         0 => "no output".to_owned(),
-        1 => output
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
-        n => format!("{n} lines of output"),
+        1 => "1 line".to_owned(),
+        n if n <= TAIL_LINES => format!("{n} lines"),
+        n => format!("{} more lines · ctrl-o shows them", n - TAIL_LINES),
     };
     for line in report.lines() {
         if let Some(code) = line.strip_prefix("Process exited with code ") {
             if code.trim() == "0" {
-                return (format!("✓ {size}"), dim());
+                return (format!("✓ {size}").trim_end().to_owned(), dim());
             }
-            return (format!("Exit {} · {size}", code.trim()), error());
+            return (join(format!("Exit {}", code.trim()), &size), error());
         }
         if let Some(id) = line.strip_prefix("Process running with session ID ") {
             return (
-                format!("Running in the background as {} · {size}", id.trim()),
+                join(format!("Running in the background as {}", id.trim()), &size),
                 dim(),
             );
         }
     }
     (size, dim())
+}
+
+/// `head · tail`, or `head` alone.
+fn join(head: String, tail: &str) -> String {
+    match tail {
+        "" => head,
+        tail => format!("{head} · {tail}"),
+    }
 }
 
 /// Lines to show under a call, from its input: a patch's changed lines, a plan's steps.
@@ -610,17 +683,31 @@ impl Item {
 
 /// The conversation in `messages` as the scrollback shows it, with each call followed by its whole output: what
 /// Ctrl-O opens.
-pub(crate) fn full_transcript(messages: &[Message], width: usize) -> Vec<Line<'static>> {
+pub(crate) fn full_transcript(
+    messages: &[Message],
+    subagent_calls: &std::collections::HashMap<String, Vec<String>>,
+    width: usize,
+) -> Vec<Line<'static>> {
     let mut view = View::new();
-    view.replay(messages);
+    view.replay_with(messages, &mut subagent_calls.clone());
     let mut out = Vec::new();
     for item in view.take_committed() {
-        out.extend(item.lines(width));
+        match &item {
+            // A subagent with every call it made.
+            Item::Tool(call) if call.subagent => {
+                let all = ToolOutput {
+                    expanded: true,
+                    ..(**call).clone()
+                };
+                out.extend(Item::Tool(Arc::new(all)).lines(width));
+            }
+            _ => out.extend(item.lines(width)),
+        }
         match &item {
             Item::Tool(call) => out.extend(call.full(width)),
             Item::Explored(calls) => {
                 for call in calls {
-                    let verb = title(&call.name).to_lowercase();
+                    let verb = named(&call.name).to_lowercase();
                     out.push(Line::styled(
                         clip(&format!("  ◇ {verb} {}", call.summary), width),
                         dim(),
@@ -673,12 +760,61 @@ fn title(name: &str) -> &str {
     }
 }
 
-/// The name a call is shown under, and whether it is a subagent's: a task is shown as its subagent.
+/// How a call is named in a line of its own: an MCP tool as `server · tool`, the others by [`title`].
+fn named(name: &str) -> String {
+    match mcp_name(name) {
+        Some((server, tool)) => format!("{server} · {tool}"),
+        None => title(name).to_owned(),
+    }
+}
+
+/// An MCP tool's server and tool, from its `<server>__<tool>` name.
+fn mcp_name(name: &str) -> Option<(&str, &str)> {
+    name.split_once("__")
+        .filter(|(server, tool)| !server.is_empty() && !tool.is_empty())
+}
+
+/// A call through `run_tool` (the catalog's way to a deferred tool): the tool it names and that tool's input.
+fn through_catalog(name: &str, input: &Value) -> Option<(String, Value)> {
+    if name != "run_tool" {
+        return None;
+    }
+    let tool = input["name"].as_str()?.to_owned();
+    let inner = match &input["input"] {
+        Value::String(text) => {
+            serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.clone()))
+        }
+        other => other.clone(),
+    };
+    Some((tool, inner))
+}
+
+/// The name a call is shown under, and whether it is a subagent's: a task is shown as its subagent, a call through
+/// `run_tool` as the tool it runs.
 fn shown_name(name: &str, input: &Value) -> (String, bool) {
+    if let Some((tool, _)) = through_catalog(name, input) {
+        return (tool, false);
+    }
     match (name, input["agent"].as_str()) {
         ("task", Some(agent)) => (agent.to_owned(), true),
         _ => (name.to_owned(), false),
     }
+}
+
+/// A subagent's calls, from its session's messages, as the transcript lists them under it.
+pub(crate) fn subagent_calls(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .filter(|m| m.role == Role::Assistant)
+        .flat_map(|m| &m.content)
+        .filter_map(|c| match c {
+            Content::ToolCall { name, input, .. } => {
+                let (shown, _) = shown_name(name, input);
+                Some(format!("{} {}", named(&shown), tool_summary(name, input)))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// A subagent's tool call, from the line the task tool logs for it (`grep {"pattern":…}`), as the transcript
@@ -686,7 +822,7 @@ fn shown_name(name: &str, input: &Value) -> (String, bool) {
 fn subagent_call(line: &str) -> String {
     let (name, input) = line.split_once(' ').unwrap_or((line, ""));
     match serde_json::from_str::<Value>(input) {
-        Ok(input) => format!("{} {}", title(name), tool_summary(name, &input)),
+        Ok(input) => format!("{} {}", named(name), tool_summary(name, &input)),
         Err(_) => clip(line, 160),
     }
 }
@@ -731,9 +867,7 @@ pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
             .as_str()
             .map(str::to_owned)
             .or_else(|| Some(String::new())),
-        "run_tool" => input["name"]
-            .as_str()
-            .map(|name| format!("{name} {}", input["input"])),
+        "run_tool" => through_catalog(name, input).map(|(tool, inner)| tool_summary(&tool, &inner)),
         // An MCP tool: what it searches for or opens, when it says.
         _ => ["query", "url", "urls", "path", "name", "text"]
             .iter()
@@ -1050,6 +1184,16 @@ impl View {
 
     /// A stored conversation as items, when a session is resumed.
     pub(crate) fn replay(&mut self, messages: &[Message]) {
+        self.replay_with(messages, &mut std::collections::HashMap::new());
+    }
+
+    /// [`replay`](Self::replay), with each subagent's own calls, by the id of the task call that started it, to
+    /// show under it.
+    pub(crate) fn replay_with(
+        &mut self,
+        messages: &[Message],
+        subagent_calls: &mut std::collections::HashMap<String, Vec<String>>,
+    ) {
         self.tools.clear();
         self.exploring.clear();
         let mut calls = std::collections::HashMap::new();
@@ -1104,13 +1248,18 @@ impl View {
                         let ((name, subagent), summary, details) = calls
                             .remove(call_id)
                             .unwrap_or_else(|| (("tool".into(), false), String::new(), Vec::new()));
-                        // A subagent's own calls are in its session, not this one.
+                        // A subagent's own calls are in its session, not this one: they show when given.
+                        let children = match subagent {
+                            true => subagent_calls.remove(call_id).unwrap_or_default(),
+                            false => Vec::new(),
+                        };
                         let tool = ToolOutput {
                             name,
                             summary,
                             output: output.clone(),
                             is_error: *is_error,
                             subagent,
+                            children,
                             details,
                             ..Default::default()
                         };
@@ -1499,18 +1648,98 @@ mod tests {
         let report =
             "Chunk ID: a\nWall time: 0.1 seconds\nProcess exited with code 2\nOutput:\nerror: no\n";
         let lines = finished("exec_command", json!({"cmd": "cargo test"}), report);
-        assert_eq!(lines, ["", "$ cargo test", "  └ Exit 2 · error: no"]);
+        assert_eq!(
+            lines,
+            ["", "$ cargo test", "  └ error: no", "    Exit 2 · 1 line"]
+        );
         let report = "Chunk ID: a\nWall time: 10 seconds\nProcess running with session ID 3\nOutput:\nready\n";
         let input = json!({"cmd": "npm run dev", "sandbox_permissions": "require_escalated"});
         let lines = finished("exec_command", input, report);
         assert_eq!(lines[1], "$ npm run dev  (outside the sandbox)");
-        assert_eq!(lines[2], "  └ Running in the background as 3 · ready");
+        assert_eq!(lines[2], "  └ ready");
+        assert_eq!(lines[3], "    Running in the background as 3 · 1 line");
         let lines = finished(
             "write_stdin",
             json!({"session_id": 3, "chars": "\u{3}"}),
             "Process exited with code 130\nOutput:\n",
         );
         assert_eq!(lines[1], "$ Input interrupt 3");
+    }
+
+    #[test]
+    fn an_mcp_tool_shows_its_server_and_what_it_returned() {
+        let lines = finished(
+            "exa__web_search",
+            json!({"query": "ratatui"}),
+            "first\n[image image/png]\nsecond",
+        );
+        assert_eq!(
+            lines,
+            ["", "⌁ exa · web_search ratatui", "  └ 2 lines · 1 image"]
+        );
+        // Through the catalog it shows as the tool it runs.
+        let input = json!({"name": "exa__web_search", "input": {"query": "ratatui"}});
+        let lines = finished("run_tool", input, "one result");
+        assert_eq!(lines, ["", "⌁ exa · web_search ratatui", "  └ one result"]);
+    }
+
+    #[test]
+    fn a_subagents_calls_come_from_its_session() {
+        let child = [
+            Message::user("find it"),
+            Message::new(
+                Role::Assistant,
+                vec![
+                    Content::ToolCall {
+                        id: "x".into(),
+                        name: "grep".into(),
+                        input: json!({"pattern": "fn main"}),
+                    },
+                    Content::ToolCall {
+                        id: "y".into(),
+                        name: "linear__list_issues".into(),
+                        input: json!({"query": "bug"}),
+                    },
+                ],
+            ),
+        ];
+        assert_eq!(
+            subagent_calls(&child),
+            ["Search fn main", "linear · list_issues bug"]
+        );
+
+        // The full transcript lists them under the subagent, then its report.
+        let parent = [
+            Message::user("look"),
+            Message::new(
+                Role::Assistant,
+                vec![Content::ToolCall {
+                    id: "t1".into(),
+                    name: "task".into(),
+                    input: json!({"agent": "explore", "description": "find main", "prompt": "find main"}),
+                }],
+            ),
+            Message::new(
+                Role::Tool,
+                vec![Content::ToolResult {
+                    call_id: "t1".into(),
+                    output: "It is in src/main.rs.".into(),
+                    is_error: false,
+                }],
+            ),
+        ];
+        let calls = [("t1".to_owned(), subagent_calls(&child))].into();
+        let full: Vec<String> = full_transcript(&parent, &calls, 80)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        let at = |text: &str| {
+            full.iter()
+                .position(|l| l == text)
+                .unwrap_or_else(|| panic!("{text}: {full:?}"))
+        };
+        assert!(at("  └ Search fn main") < at("    linear · list_issues bug"));
+        assert!(at("    linear · list_issues bug") < at("  │ It is in src/main.rs."));
     }
 
     #[test]
@@ -1835,8 +2064,8 @@ mod tests {
                 }],
             )
         };
-        let output =
-            "Process exited with code 0\nOutput:\nrunning 3 tests\ntest a ... ok\ntest result: ok";
+        let output = "Process exited with code 0\nOutput:\nrunning 3 tests\ntest a ... ok\ntest b ... ok\n\
+                      test c ... ok\ntest result: ok";
         let messages = [
             Message::user("run the tests"),
             call(
@@ -1849,7 +2078,7 @@ mod tests {
             result("c2", "src/main.rs:1:fn main() {}"),
             Message::assistant("All pass."),
         ];
-        // The scrollback sums the command up in a line.
+        // The scrollback shows the command's last lines, and how many more there are.
         let mut view = View::new();
         view.replay(&messages);
         let compact: Vec<String> = view
@@ -1862,8 +2091,15 @@ mod tests {
             !compact.iter().any(|l| l.contains("test a ... ok")),
             "{compact:?}"
         );
+        assert!(
+            compact.iter().any(|l| l == "    test result: ok")
+                && compact
+                    .iter()
+                    .any(|l| l == "    ✓ 2 more lines · ctrl-o shows them"),
+            "{compact:?}"
+        );
         // The transcript has it whole, and the search's too.
-        let full: Vec<String> = full_transcript(&messages, 80)
+        let full: Vec<String> = full_transcript(&messages, &Default::default(), 80)
             .iter()
             .map(|line| line.to_string())
             .collect();

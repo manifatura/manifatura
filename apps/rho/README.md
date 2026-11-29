@@ -114,8 +114,10 @@ its next step; Esc stops it.
 
 The transcript marks each thing in the left column: `›` you, `•` an update while rho works (dim), `◇` reads and searches
 (grouped while they run back to back), `✎` an edit with its first changed lines, `$` a command, `↳` a subagent, `☰` the
-plan, `◆` a skill, `⌁` another tool. The answer is unmarked and brightest. Each call shows one line of what came of it; Ctrl-O
-(or `/transcript`) opens the conversation full screen with every tool's output, and Ctrl-O or Esc goes back to the
+plan, `◆` a skill, `⌁` another tool, an MCP one as `server · tool`. The answer is unmarked and brightest. Each call shows one
+line of what came of it, a command its last three lines of output too, and a subagent its last few calls; Ctrl-O (or
+`/transcript`) opens the conversation full screen with every tool's output and every call each subagent made, and Ctrl-O or Esc
+goes back to the
 scrollback as it was (↑↓, PgUp PgDn, Home End move; the wheel too with `mouse = true`). The footer shows the model, effort and a context meter that turns yellow at 80% and red at 95%.
 
 `/models` is a grid of the plan's models and their efforts, with each model's default `◎` and the session's choice `●`: ↑↓
