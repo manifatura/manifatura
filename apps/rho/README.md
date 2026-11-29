@@ -4,12 +4,32 @@ A coding agent in the terminal, on your ChatGPT plan, built on manifatura. It li
 manifatura grows the pieces it needs; it is not published.
 
 ```sh
-cargo run -p rho -- login            # sign in with ChatGPT, in the browser
+cargo run -p rho -- auth login       # sign in with ChatGPT, in the browser
 cargo run -p rho                     # a new session in this directory
 cargo run -p rho -- --continue       # the latest session here
 cargo run -p rho -- --resume [ID]    # one of them, or the list
 cargo run -p rho -- models           # the models your plan offers
 ```
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `rho auth login` | Signs in with ChatGPT in the browser. On a machine whose browser cannot reach it (over SSH), sign in on another machine and paste the address the browser ends on |
+| `rho auth logout` | Signs out |
+| `rho auth status` | Who is signed in; exits 1 when no one is |
+| `rho mcp add <name> --url <url>` | Adds a server reached at a URL; `--header NAME=VALUE` and `--env-header NAME=VAR` (the value from the environment) for keys, `--eager` to offer its tools directly. When it asks for a sign-in, it signs in |
+| `rho mcp add <name> -- <command> [args]` | Adds a program; `--env KEY=VALUE` for its environment |
+| `rho mcp list` | Starts every server and says where each stands: `✓` connected with its tools, `!` asks for a sign-in, `✗` failed, `○` disabled |
+| `rho mcp get <name>` | A server's settings, and whether it is signed in |
+| `rho mcp login <name>` / `logout <name>` | Signs in to a server that asks (OAuth), with the same paste fallback, or forgets its tokens |
+| `rho mcp enable <name>` / `disable <name>` | Starts a server with the others again, or keeps it in the config without starting it |
+| `rho mcp remove <name>` | Removes a server and its sign-in |
+
+`add`, `remove`, `enable` and `disable` edit `[mcp]` in your config and keep the rest of the file as it is. In a
+session, `/mcp` lists the servers the same way: Enter does what the selected one needs (lists a connected server's
+tools, opens the sign-in for one that asks, retries a failed one, turns on a disabled one), Space turns it off or
+on, `r` reconnects. A server that comes back while rho is idle is usable at once.
 
 ## How it works
 
@@ -63,6 +83,10 @@ deny = ["exec_command(git push)"]
 url = "https://mcp.exa.ai/mcp"
 eager = true              # its tools offered directly, not through find_tools
 
+[mcp.linear]              # a server that asks for OAuth: `rho mcp login linear`
+url = "https://mcp.linear.app/mcp"
+disabled = true           # kept, not started (`rho mcp enable linear`)
+
 [agents.explore]          # over what an agent's file says: tools, mcp, model, effort
 effort = "low"
 mcp = ["exa"]
@@ -81,6 +105,8 @@ The `rules.toml` and `mcp.toml` of earlier versions are moved into it on first s
 | `~/.config/rho/AGENTS.md`, `AGENTS.md` | Instructions, with the project's from its root down |
 | `~/.local/share/rho/sessions/<directory>` | Sessions, one JSON-lines file each |
 | `~/.local/share/rho/snapshots/<directory>.git` | The workspace as each turn found it |
+| `~/.local/share/rho/mcp-tokens.json` | The tokens of MCP servers signed in to, owner-only |
+| `~/.config/manifatura/chatgpt/rho.json` | The ChatGPT sign-in, owner-only |
 
 In the chat, `/help` lists the commands: `/models` and `/effort`, `/tasks` and `/kill` for background commands
 and subagents, `/rules`, `/rewind`, `/resume`, `/theme`, `/sidebar` and more. Enter while the agent works steers it before

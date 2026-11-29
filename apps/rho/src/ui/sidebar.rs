@@ -136,11 +136,18 @@ impl App {
             if !ready.servers.is_empty() {
                 out.push(Line::default());
                 out.push(heading("MCP".into()));
-                for (name, tools, _) in ready.servers.iter().take(LIST) {
+                for server in ready.servers.iter().take(LIST) {
+                    let (mark, style, words) = super::mcp::state(server);
+                    let words = match &server.status {
+                        crate::mcp::Status::Connected(started) => {
+                            format!("{} tools", started.tools.len())
+                        }
+                        _ => words,
+                    };
                     out.push(Line::from(vec![
-                        Span::styled("● ", ok()),
-                        Span::raw(clip(name, width / 2)),
-                        Span::styled(format!(" · {} tools", tools.len()), dim()),
+                        Span::styled(format!("{mark} "), style),
+                        Span::raw(clip(&server.name, width / 2)),
+                        Span::styled(format!(" · {}", clip(&words, width / 2)), dim()),
                     ]));
                 }
                 if ready.servers.len() > LIST {

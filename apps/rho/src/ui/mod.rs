@@ -6,6 +6,7 @@ mod approval;
 mod files;
 mod layout;
 pub(crate) mod logs;
+mod mcp;
 mod models;
 mod rewind;
 mod screen;
@@ -15,6 +16,8 @@ mod tasks;
 mod text;
 pub(crate) mod theme;
 mod view;
+
+pub(crate) use view::clip;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -41,6 +44,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use self::approval::Ask;
 use self::logs::{LogLine, Logs};
+use self::mcp::McpPicker;
 use self::models::ModelPicker;
 use self::rewind::{Outcome, Point, Restore, Rewind};
 use self::screen::ChatScreen;
@@ -87,7 +91,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "",
         "show tool output from the current or last turn",
     ),
-    ("/mcp", "", "the MCP servers and their tools"),
+    (
+        "/mcp",
+        "",
+        "the MCP servers: where each stands, sign in, reconnect, turn on or off",
+    ),
     (
         "/skills",
         "",
@@ -108,6 +116,12 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("/quit", "", "quit rho"),
 ];
 const MAX_COMPLETIONS: usize = 8;
+/// What a server started or signed in to from `/mcp` reports.
+enum McpEvent {
+    Started(String, crate::mcp::Status),
+    SignedIn(String, Result<(), String>),
+}
+
 /// The prompt that wakes the agent when a command it left in the background exits; the exec hook's note before
 /// its first step says which command and how it ended.
 const WAKE: &str = "A command you left running in the background has exited; the note says which. If the task \
@@ -175,6 +189,15 @@ struct App {
     exploring: Option<(String, String, mpsc::UnboundedReceiver<Explored>)>,
     /// The `/skills` list, while it is open.
     skills_pick: Option<SkillsPicker>,
+    /// The `/mcp` list, while it is open.
+    mcp_pick: Option<McpPicker>,
+    /// What servers started from `/mcp` report back.
+    mcp_events: (
+        mpsc::UnboundedSender<McpEvent>,
+        mpsc::UnboundedReceiver<McpEvent>,
+    ),
+    /// A sign-in to an MCP server under way: its name, and where a pasted address goes.
+    mcp_paste: Option<(String, manifatura::mcp::oauth::Paste)>,
     /// The `/models` grid, or `/effort`'s row of it, while it is open.
     model_pick: Option<ModelPicker>,
     /// The model and effort `/new` starts on: the last chosen, else the config's.
@@ -409,6 +432,7 @@ async fn screen(
                 },
                 Some(explored) = recv_explored(&mut app.exploring) => app.explored(explored).await,
                 Some(progress) = recv(&mut app.progress) => app.progress(progress),
+                Some(event) = app.mcp_events.1.recv() => app.mcp_event(event).await,
                 () = app.files.receive() => {}
                 Some(line) = logs.0.recv() => app.log_line(line),
                 loaded = async { loading.as_mut().expect("checked").await }, if connecting => {
@@ -523,6 +547,9 @@ impl App {
             commands: None,
             exploring: None,
             skills_pick: None,
+            mcp_pick: None,
+            mcp_events: mpsc::unbounded_channel(),
+            mcp_paste: None,
             model_pick: None,
             start_with: (
                 options
@@ -831,6 +858,7 @@ impl App {
                     && self.rewind.is_none()
                     && self.tasks.is_none()
                     && self.skills_pick.is_none()
+                    && self.mcp_pick.is_none()
                     && self.model_pick.is_none()
                     && self.viewing.is_none() =>
             {
@@ -883,6 +911,12 @@ impl App {
                     self.use_model(model, effort).await;
                 }
                 None => {}
+            }
+            return;
+        }
+        if let (Some(pick), Some(ready)) = (&mut self.mcp_pick, &self.ready) {
+            if let Some(outcome) = pick.key(key, &ready.servers) {
+                self.mcp_outcome(outcome).await;
             }
             return;
         }
@@ -1049,6 +1083,182 @@ impl App {
         );
     }
 
+    /// Does what the `/mcp` list asked.
+    async fn mcp_outcome(&mut self, outcome: mcp::Outcome) {
+        match outcome {
+            mcp::Outcome::Close => self.mcp_pick = None,
+            mcp::Outcome::Tools(name) => {
+                self.mcp_pick = None;
+                let Some(server) = self.server(&name) else {
+                    return;
+                };
+                let tools = server.tool_names();
+                let listed = if tools.is_empty() {
+                    "no tools".to_owned()
+                } else {
+                    tools.join(", ")
+                };
+                self.view.notice(Level::Info, format!("{name}: {listed}"));
+            }
+            mcp::Outcome::Reconnect(name) => self.reconnect(&name),
+            mcp::Outcome::SignIn(name) => self.mcp_sign_in(&name).await,
+            mcp::Outcome::Disable(name, off) => {
+                let path = match &self.ready {
+                    Some(ready) => ready.config_path.clone(),
+                    None => return,
+                };
+                if let Err(error) = crate::paths::set_mcp_disabled(&path, &name, off) {
+                    self.view.notice(Level::Error, format!("{error:#}"));
+                    return;
+                }
+                if off {
+                    self.set_status(&name, crate::mcp::Status::Disabled);
+                    self.view.notice(
+                        Level::Info,
+                        format!("Turned {name} off; rho starts without it until it is turned on"),
+                    );
+                } else {
+                    if let Some(server) = self.server_mut(&name) {
+                        server.config.disabled = false;
+                    }
+                    self.reconnect(&name);
+                }
+            }
+        }
+    }
+
+    fn server(&self, name: &str) -> Option<&crate::mcp::Server> {
+        self.ready
+            .as_ref()?
+            .servers
+            .iter()
+            .find(|server| server.name == name)
+    }
+
+    fn server_mut(&mut self, name: &str) -> Option<&mut crate::mcp::Server> {
+        self.ready
+            .as_mut()?
+            .servers
+            .iter_mut()
+            .find(|server| server.name == name)
+    }
+
+    /// Starts `name` again, in the background; [`McpEvent::Started`] reports where it stands.
+    fn reconnect(&mut self, name: &str) {
+        let Some(server) = self.server_mut(name) else {
+            return;
+        };
+        let config = server.config.clone();
+        server.status = crate::mcp::Status::Starting;
+        let (send, name) = (self.mcp_events.0.clone(), name.to_owned());
+        tokio::spawn(async move {
+            let status = crate::mcp::connect(&name, config, &crate::mcp::tokens()).await;
+            let _ = send.send(McpEvent::Started(name, status));
+        });
+    }
+
+    /// Opens the sign-in to `name` in the browser; the address it ends on may also be pasted in the composer.
+    async fn mcp_sign_in(&mut self, name: &str) {
+        let Some(server) = self.server(name) else {
+            return;
+        };
+        let config = server.config.clone();
+        let login = match crate::mcp::login(name, &config).await {
+            Ok(login) => login,
+            Err(error) => {
+                self.view.notice(Level::Error, format!("{error:#}"));
+                return;
+            }
+        };
+        self.mcp_pick = None;
+        self.view.notice(
+            Level::Info,
+            format!(
+                "Sign in to {name} in your browser: {}\nOn another machine, sign in there and paste the address it ends on here.",
+                login.url()
+            ),
+        );
+        crate::cli::open_browser(login.url());
+        self.mcp_paste = Some((name.to_owned(), login.paste()));
+        let (send, name) = (self.mcp_events.0.clone(), name.to_owned());
+        tokio::spawn(async move {
+            let done = login.finish().await;
+            let _ = send.send(McpEvent::SignedIn(name, done));
+        });
+    }
+
+    /// Sets where `name` stands, and gives the agent its tools, or takes them away.
+    fn set_status(&mut self, name: &str, status: crate::mcp::Status) {
+        let Some(ready) = &mut self.ready else { return };
+        let Some(server) = ready.servers.iter_mut().find(|s| s.name == name) else {
+            return;
+        };
+        if matches!(status, crate::mcp::Status::Disabled) {
+            server.config.disabled = true;
+        }
+        server.status = status;
+        let tools = match &server.status {
+            crate::mcp::Status::Connected(started) => started.tools.clone(),
+            _ => Vec::new(),
+        };
+        ready.agent = crate::agent::with_server_tools(
+            ready.agent.clone(),
+            name,
+            &tools,
+            &ready.context,
+            &ready.skills,
+            &ready.cwd,
+        );
+        // An idle session continues on the agent with the server's tools; a working one gets them next session.
+        if !self.view.is_busy() && self.abort.is_none() {
+            let session = ready
+                .runtime
+                .session(&ready.agent, ready.session.id().clone());
+            self.events = Some(session.subscribe());
+            ready.session = session;
+        }
+    }
+
+    async fn mcp_event(&mut self, event: McpEvent) {
+        match event {
+            McpEvent::Started(name, status) => {
+                // A server turned off while it was starting stays off.
+                if self
+                    .server(&name)
+                    .is_some_and(|server| server.config.disabled)
+                {
+                    return;
+                }
+                let (level, words) = match &status {
+                    crate::mcp::Status::Connected(started) => (
+                        Level::Info,
+                        format!("{name} connected: {} tools", started.tools.len()),
+                    ),
+                    crate::mcp::Status::NeedsSignIn => {
+                        (Level::Warn, format!("{name} asks you to sign in: /mcp"))
+                    }
+                    crate::mcp::Status::Failed(problem) => (Level::Error, problem.clone()),
+                    _ => return,
+                };
+                self.set_status(&name, status);
+                self.view.notice(level, words);
+            }
+            McpEvent::SignedIn(name, done) => {
+                if self.mcp_paste.as_ref().is_some_and(|(n, _)| *n == name) {
+                    self.mcp_paste = None;
+                }
+                match done {
+                    Ok(()) => {
+                        self.view
+                            .notice(Level::Info, format!("Signed in to {name}; connecting"));
+                        self.reconnect(&name);
+                    }
+                    Err(problem) => self.view.notice(Level::Error, problem),
+                }
+            }
+        }
+    }
+
     /// Does what the task panel asked.
     async fn act(&mut self, action: Action) {
         match action {
@@ -1210,6 +1420,17 @@ impl App {
         }
         if text.starts_with('/') {
             return self.command(&text).await;
+        }
+        if crate::mcp::is_callback(&text)
+            && let Some((name, paste)) = &self.mcp_paste
+        {
+            match paste.submit(&text) {
+                Ok(()) => self
+                    .view
+                    .notice(Level::Info, format!("Finishing the sign-in to {name}…")),
+                Err(problem) => self.view.notice(Level::Warn, problem),
+            }
+            return;
         }
         self.send(text.clone(), text).await;
     }
@@ -1471,21 +1692,13 @@ impl App {
                     self.view.notice(
                         Level::Info,
                         format!(
-                            "no MCP servers; add them under [mcp] in {}",
+                            "no MCP servers yet: rho mcp add <name> --url <url>, or rho mcp add <name> -- <command>; \
+                             they are kept under [mcp] in {}",
                             ready.config_path.display()
                         ),
                     );
-                }
-                for (name, tools, eager) in &ready.servers {
-                    let offered = if *eager {
-                        "offered"
-                    } else {
-                        "found with find_tools"
-                    };
-                    self.view.notice(
-                        Level::Info,
-                        format!("{name} ({offered}): {}", tools.join(", ")),
-                    );
+                } else {
+                    self.mcp_pick = Some(McpPicker::default());
                 }
             }
             "/skills" => {

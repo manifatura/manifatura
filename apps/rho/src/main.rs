@@ -2,6 +2,7 @@
 //! and it asks before a command leaves it.
 
 mod agent;
+mod cli;
 mod mcp;
 mod paths;
 mod plan;
@@ -43,12 +44,24 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Sign in with ChatGPT, so rho runs on your plan.
-    Login,
-    /// Sign out.
-    Logout,
+    /// Sign in with ChatGPT, sign out, or see who is signed in.
+    Auth {
+        #[command(subcommand)]
+        command: cli::Auth,
+    },
+    /// The MCP servers in your config: add, list and remove them, sign in to those that ask.
+    Mcp {
+        #[command(subcommand)]
+        command: cli::Mcp,
+    },
     /// The models your plan offers.
     Models,
+    /// `rho auth login`, as it was called before.
+    #[command(hide = true)]
+    Login,
+    /// `rho auth logout`, as it was called before.
+    #[command(hide = true)]
+    Logout,
 }
 
 fn main() -> Result<()> {
@@ -58,12 +71,10 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     match cli.command {
-        Some(Command::Login) => runtime.block_on(login()),
-        Some(Command::Logout) => runtime.block_on(async {
-            agent::sign_in().logout(false).await?;
-            println!("Signed out.");
-            Ok(())
-        }),
+        Some(Command::Auth { command }) => runtime.block_on(cli::auth(command)),
+        Some(Command::Mcp { command }) => runtime.block_on(cli::mcp(command)),
+        Some(Command::Login) => runtime.block_on(cli::auth(cli::Auth::Login)),
+        Some(Command::Logout) => runtime.block_on(cli::auth(cli::Auth::Logout)),
         Some(Command::Models) => runtime.block_on(async {
             for m in agent::sign_in().models().await? {
                 println!("{:<24}{}", m.slug, m.display_name);
@@ -72,39 +83,6 @@ fn main() -> Result<()> {
         }),
         None => chat(cli, runtime),
     }
-}
-
-/// Signs in through the browser.
-async fn login() -> Result<()> {
-    let sign_in = agent::sign_in();
-    let login = sign_in.login().await?;
-    println!(
-        "Sign in with ChatGPT in your browser:\n\n  {}\n",
-        login.url()
-    );
-    open_browser(login.url());
-    let account = login.finish().await?;
-    println!(
-        "Signed in as {}.",
-        account.email.as_deref().unwrap_or(&account.subject)
-    );
-    if !account.plan_usage {
-        println!("rho may not use your plan yet: sign in again and allow it.");
-    }
-    Ok(())
-}
-
-fn open_browser(url: &str) {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(opener)
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
 }
 
 fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
@@ -126,7 +104,8 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
     );
     if agent::sign_in().account().is_none() {
         println!("rho runs on your ChatGPT plan; sign in first.");
-        runtime.block_on(login())?;
+        // No pasting here: a thread left reading the terminal would take the chat's keys. `rho auth login` can.
+        runtime.block_on(cli::login(false))?;
     }
     let notices = paths::migrate(&cwd);
     let config = paths::config()?;

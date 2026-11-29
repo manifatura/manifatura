@@ -60,6 +60,9 @@ impl App {
         if let Some(pick) = &self.skills_pick {
             return pick.height(width, limit);
         }
+        if let (Some(pick), Some(ready)) = (&self.mcp_pick, &self.ready) {
+            return pick.height(&ready.servers, width, limit);
+        }
         if let Some(pick) = &self.model_pick {
             return pick.height(width, limit);
         }
@@ -118,6 +121,12 @@ impl App {
             self.log_button = None;
             self.tasks_button = None;
             pick.draw(f, rows);
+            return;
+        }
+        if let (Some(pick), Some(ready)) = (&self.mcp_pick, &self.ready) {
+            self.log_button = None;
+            self.tasks_button = None;
+            pick.draw(&ready.servers, f, rows);
             return;
         }
         if let Some(pick) = &self.model_pick {

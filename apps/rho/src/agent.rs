@@ -124,8 +124,8 @@ pub(crate) struct Prepared {
     pub(crate) env: Arc<Sandbox<Local>>,
     /// The sandbox, described.
     pub(crate) sandbox: String,
-    /// The MCP servers that started, with their tools' names and whether those are offered directly.
-    pub(crate) servers: Vec<(String, Vec<String>, bool)>,
+    /// The MCP servers in the config, and where each stands.
+    pub(crate) servers: Vec<crate::mcp::Server>,
     /// What went wrong along the way, to show.
     pub(crate) problems: Vec<String>,
     pub(crate) approvals: Approvals,
@@ -156,7 +156,7 @@ pub(crate) async fn prepare(
 ) -> Result<Prepared> {
     let sign_in = sign_in();
     let Some(account) = sign_in.account() else {
-        bail!("not signed in: run `rho login`");
+        bail!("not signed in: run `rho auth login`");
     };
     let mut problems = options.notices.clone();
     let servers_starting = tokio::spawn(crate::mcp::start(mcp));
@@ -264,22 +264,20 @@ pub(crate) async fn prepare(
 
     // MCP tools come after the built-ins. A server's tools are deferred unless it is `eager`: the model finds them
     // with find_tools, so their schemas stay out of the prompt until it needs them.
-    let mut servers = Vec::new();
-    for started in servers_starting.await? {
-        match started {
-            Ok(started) => {
-                let names: Vec<String> = started
-                    .tools
-                    .iter()
-                    .map(|tool| tool.name().to_owned())
-                    .collect();
-                servers.push((started.name, names, started.server.config().eager));
-                tools.extend(started.tools);
-            }
-            Err(problem) => problems.push(problem),
+    let servers = servers_starting.await?;
+    for server in &servers {
+        match &server.status {
+            crate::mcp::Status::Connected(started) => tools.extend(started.tools.iter().cloned()),
+            crate::mcp::Status::NeedsSignIn => problems.push(format!(
+                "mcp {0} asks you to sign in: /mcp, or `rho mcp login {0}`",
+                server.name
+            )),
+            crate::mcp::Status::Failed(problem) => problems.push(problem.clone()),
+            crate::mcp::Status::Starting | crate::mcp::Status::Disabled => {}
         }
     }
-    let deferred = tools.iter().any(|tool| tool.is_deferred());
+    // With any server configured the catalog is there, for a server /mcp starts later.
+    let deferred = tools.iter().any(|tool| tool.is_deferred()) || !servers.is_empty();
 
     let home = std::env::var_os("HOME");
     let mut files = ContextFiles::new()
@@ -420,6 +418,33 @@ pub(crate) fn with_skills(
         Some(tool) => agent.with_tool(tool),
         None => agent.without_tool(manifatura::skills::SKILL_TOOL),
     };
+    let text = instructions(agent.tool_list(), files, skills, cwd);
+    agent.with_instructions(text)
+}
+
+/// The agent again once an MCP server's tools changed: `tools` in place of the server's old ones (none when it
+/// stopped), and the prompt that lists them. Sessions opened from now get it; rho reopens an idle one on it.
+pub(crate) fn with_server_tools(
+    agent: Agent,
+    server: &str,
+    tools: &[Tool],
+    files: &[ContextFile],
+    skills: &SkillSet,
+    cwd: &Path,
+) -> Agent {
+    let prefix = format!("{server}__");
+    let old: Vec<String> = agent
+        .tool_list()
+        .iter()
+        .map(|tool| tool.name().to_owned())
+        .filter(|name| name.starts_with(&prefix))
+        .collect();
+    let agent = old
+        .iter()
+        .fold(agent, |agent, name| agent.without_tool(name));
+    let agent = tools
+        .iter()
+        .fold(agent, |agent, tool| agent.with_tool(tool));
     let text = instructions(agent.tool_list(), files, skills, cwd);
     agent.with_instructions(text)
 }
