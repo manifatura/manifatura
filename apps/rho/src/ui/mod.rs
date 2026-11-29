@@ -178,6 +178,8 @@ struct App {
     named: BTreeSet<SessionId>,
     /// Selected row while the session picker is open.
     resume_pick: Option<usize>,
+    /// Whether the picker asks to make sure the selected session is to be deleted.
+    resume_delete: bool,
     /// The rewind picker, while it is open.
     rewind: Option<Rewind>,
     /// The approvals waiting, oldest first.
@@ -571,6 +573,7 @@ impl App {
             sessions: Vec::new(),
             named: BTreeSet::new(),
             resume_pick: None,
+            resume_delete: false,
             rewind: None,
             asks: VecDeque::new(),
             armed: false,
@@ -979,8 +982,26 @@ impl App {
             return;
         }
         if let Some(selected) = self.resume_pick {
+            // Ctrl-D asked to delete it: Enter or y does, any other key keeps it.
+            if std::mem::take(&mut self.resume_delete) {
+                if matches!(key.code, KeyCode::Enter | KeyCode::Char('y' | 'Y')) {
+                    self.delete_session(selected).await;
+                }
+                return;
+            }
             let last = self.sessions.len().saturating_sub(1);
             match (key.code, ctrl) {
+                (KeyCode::Char('d'), true) => {
+                    let current = self.ready.as_ref().map(|ready| ready.session.id());
+                    match self.sessions.get(selected) {
+                        Some(session) if Some(&session.id) == current => self.view.notice(
+                            Level::Info,
+                            "that is the session you are in; /new first to delete it",
+                        ),
+                        Some(_) => self.resume_delete = true,
+                        None => {}
+                    }
+                }
                 (KeyCode::Up, _) => self.resume_pick = Some(selected.saturating_sub(1)),
                 (KeyCode::Down, _) => self.resume_pick = Some((selected + 1).min(last)),
                 (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => self.resume_pick = None,
@@ -1493,6 +1514,48 @@ impl App {
         self.view.push(Item::User(shown));
         self.name_session(&text);
         self.prompt(text).await;
+    }
+
+    /// Deletes the picker's session `at`, with the subagents it started, and takes it off the list.
+    async fn delete_session(&mut self, at: usize) {
+        use manifatura::Store;
+        let (Some(ready), Some(session)) = (&self.ready, self.sessions.get(at)) else {
+            return;
+        };
+        let id = session.id.clone();
+        let name = session
+            .label
+            .clone()
+            .unwrap_or_else(|| id.as_str().to_owned());
+        // A subagent's session is named after its parent's: `<parent>.<agent>-<id>`.
+        let prefix = format!("{}.", id.as_str());
+        let children: Vec<SessionId> = match ready.store.list().await {
+            Ok(all) => all
+                .into_iter()
+                .filter(|s| s.id.as_str().starts_with(&prefix))
+                .map(|s| s.id)
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        let mut failed = None;
+        for each in children.iter().chain([&id]) {
+            if let Err(error) = ready.store.delete(each).await {
+                failed = Some(error);
+            }
+        }
+        match failed {
+            Some(error) => self
+                .view
+                .notice(Level::Error, format!("could not delete {name}: {error}")),
+            None => {
+                self.sessions.remove(at);
+                self.view.notice(Level::Info, format!("deleted {name}"));
+            }
+        }
+        self.resume_pick = match self.sessions.len() {
+            0 => None,
+            n => Some(at.min(n - 1)),
+        };
     }
 
     /// Names a session that has no name yet after `request`, in the background: the plan's small model writes a
@@ -2686,6 +2749,16 @@ mod tests {
         );
         app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
             .await;
+        assert_eq!(app.resume_pick, Some(10));
+        // Ctrl-D asks first, and any key but Enter or y keeps the session.
+        app.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
+            .await;
+        term.draw(|f| app.draw(f)).unwrap();
+        let rendered = term.backend().to_string();
+        assert!(rendered.contains("Delete session-10?"), "{rendered}");
+        app.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
+            .await;
+        assert!(!app.resume_delete && app.sessions.len() == 12);
         assert_eq!(app.resume_pick, Some(10));
         app.input(Input::Paste("ignored in picker".into())).await;
         app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))

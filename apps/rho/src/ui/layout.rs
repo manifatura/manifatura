@@ -304,10 +304,20 @@ impl App {
             ]);
             f.render_widget(row, take(&mut rows, 1));
         }
-        f.render_widget(
-            Line::styled("↑↓ select · Enter resume · Esc cancel", dim()),
-            take(&mut rows, 1),
-        );
+        let hint = match self.sessions.get(selected).filter(|_| self.resume_delete) {
+            Some(session) => Line::styled(
+                format!(
+                    "Delete {}? Enter or y deletes it, with its subagents · any other key keeps it",
+                    session.label.as_deref().unwrap_or(session.id.as_str())
+                ),
+                super::theme::warn(),
+            ),
+            None => Line::styled(
+                "↑↓ select · Enter resume · Ctrl-D delete · Esc cancel",
+                dim(),
+            ),
+        };
+        f.render_widget(hint, take(&mut rows, 1));
     }
 
     fn draw_composer(&mut self, f: &mut Frame, area: Rect) {
