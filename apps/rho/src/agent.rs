@@ -864,7 +864,7 @@ mod tests {
         assert_eq!(tool.name(), "task");
         let about = &tool.spec().description;
         assert!(
-            about.contains("- explore: Answers one question")
+            about.contains("- explore: Read-only. Answers one question")
                 && about.contains("- reviewer: Reviews a diff."),
             "{about}"
         );
