@@ -292,7 +292,14 @@ impl App {
             let available = (rows.width as usize).saturating_sub(2 + age.len());
             let row = Line::from(vec![
                 Span::styled(mark, style),
-                Span::styled(clip(session.id.as_str(), available), style),
+                // Its title, or for a session never named, its id.
+                Span::styled(
+                    clip(
+                        session.label.as_deref().unwrap_or(session.id.as_str()),
+                        available,
+                    ),
+                    style,
+                ),
                 Span::styled(age, dim()),
             ]);
             f.render_widget(row, take(&mut rows, 1));

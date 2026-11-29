@@ -680,6 +680,24 @@ pub(crate) fn fit_effort(
 }
 
 /// The effort `model` uses when none is chosen, from the plan's catalog.
+/// The model Codex names sessions with on the plan.
+const TITLE_MODEL: &str = "gpt-5.6-luna";
+
+/// What names a session: Codex's model at low effort when the plan has it, else the session's own model and
+/// effort.
+pub(crate) fn titler(models: &[Model], model: &str, effort: Option<Effort>) -> kit::Titler {
+    match models.iter().any(|m| m.slug == TITLE_MODEL) {
+        true => kit::Titler::new().model(TITLE_MODEL).effort(Effort::Low),
+        false => {
+            let titler = kit::Titler::new().model(model);
+            match effort {
+                Some(effort) => titler.effort(effort),
+                None => titler,
+            }
+        }
+    }
+}
+
 pub(crate) fn default_effort(models: &[Model], model: &str) -> Option<Effort> {
     models
         .iter()

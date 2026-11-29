@@ -63,8 +63,11 @@ const KEPT_LOG_LINES: usize = 200;
 /// The commands, their argument and what they do, for completion and `/help`.
 const COMMANDS: &[(&str, &str, &str)] = &[
     ("/new", "", "start a new session"),
-    ("/resume", "[ID]", "pick a session or open it by ID"),
-    ("/sessions", "", "list this directory's sessions"),
+    (
+        "/resume",
+        "",
+        "pick one of this directory's sessions to go back to",
+    ),
     (
         "/rewind",
         "",
@@ -169,8 +172,10 @@ struct App {
     /// The highlighted completion, while the input is a command being typed.
     picked: usize,
     completions_hidden: bool,
-    /// This directory's sessions, for completing `/resume`.
+    /// This directory's sessions, for the `/resume` picker.
     sessions: Vec<SessionMeta>,
+    /// The sessions named, or being named, in this run.
+    named: BTreeSet<SessionId>,
     /// Selected row while the session picker is open.
     resume_pick: Option<usize>,
     /// The rewind picker, while it is open.
@@ -226,10 +231,9 @@ struct App {
     themes: theme::Themes,
 }
 
-/// What a one-line input could complete to: the commands and skills it begins, or after `/resume `, the sessions.
+/// What a one-line input could complete to: the commands, agents and skills it begins, or a command's argument.
 fn completions(
     line: &str,
-    sessions: &[SessionMeta],
     agents: &[(String, String)],
     skills: &[Skill],
     choices: &[(&str, Vec<(String, String)>)],
@@ -256,20 +260,6 @@ fn completions(
                 .collect();
         }
     }
-    if let Some(partial) = line.strip_prefix("/resume ") {
-        let partial = partial.trim();
-        return sessions
-            .iter()
-            .filter(|s| s.id.as_str().starts_with(partial) && s.id.as_str() != partial)
-            .take(MAX_COMPLETIONS)
-            .map(|s| Completion {
-                text: format!("/resume {}", s.id.as_str()),
-                label: s.id.as_str().into(),
-                about: ago(s.updated),
-                runs: true,
-            })
-            .collect();
-    }
     if line.contains(' ') {
         return Vec::new();
     }
@@ -283,7 +273,7 @@ fn completions(
             },
             label: format!("{name} {argument}").trim_end().to_owned(),
             about: (*about).to_owned(),
-            runs: argument.is_empty() || *name == "/resume",
+            runs: argument.is_empty(),
         })
         .chain(
             agents
@@ -579,6 +569,7 @@ impl App {
             picked: 0,
             completions_hidden: false,
             sessions: Vec::new(),
+            named: BTreeSet::new(),
             resume_pick: None,
             rewind: None,
             asks: VecDeque::new(),
@@ -1399,7 +1390,6 @@ impl App {
                 };
                 completions(
                     line,
-                    &self.sessions,
                     &agents,
                     &skills,
                     &[
@@ -1501,7 +1491,25 @@ impl App {
             return;
         }
         self.view.push(Item::User(shown));
+        self.name_session(&text);
         self.prompt(text).await;
+    }
+
+    /// Names a session that has no name yet after `request`, in the background: the plan's small model writes a
+    /// title, kept as the session's label for `/resume`. Once a session, whether or not it works.
+    fn name_session(&mut self, request: &str) {
+        let Some(ready) = &self.ready else { return };
+        let session = ready.session.clone();
+        if session.status().label.is_some() || !self.named.insert(session.id().clone()) {
+            return;
+        }
+        let titler = crate::agent::titler(&ready.models, &self.model, self.effort);
+        let request = request.to_owned();
+        tokio::spawn(async move {
+            if let Err(problem) = titler.label(&session, &request).await {
+                tracing::debug!("could not name session {}: {problem}", session.id());
+            }
+        });
     }
 
     /// Starts a turn for `text`, which the transcript already shows.
@@ -1655,8 +1663,7 @@ impl App {
                 );
                 self.switch(session);
             }
-            "/resume" if !argument.is_empty() => self.resume(SessionId::from(argument)).await,
-            "/resume" | "/sessions" => match recent_sessions(ready.store.as_ref()).await {
+            "/resume" => match recent_sessions(ready.store.as_ref()).await {
                 Err(error) => self
                     .view
                     .notice(Level::Error, format!("Could not list sessions: {error}")),
@@ -1665,17 +1672,8 @@ impl App {
                     if self.sessions.is_empty() {
                         self.view
                             .notice(Level::Info, "No sessions in this directory yet");
-                    } else if command == "/resume" {
-                        self.resume_pick = Some(0);
                     } else {
-                        let current = ready.session.id();
-                        for row in &self.sessions {
-                            let mark = if &row.id == current { "● " } else { "  " };
-                            self.view.notice(
-                                Level::Info,
-                                format!("{mark}{}  {}", row.id.as_str(), ago(row.updated)),
-                            );
-                        }
+                        self.resume_pick = Some(0);
                     }
                 }
             },
@@ -1937,13 +1935,13 @@ impl App {
                 self.forget_children();
                 self.view.clear();
                 self.view.replay(&history);
+                let name = session
+                    .status()
+                    .label
+                    .unwrap_or_else(|| session.id().as_str().to_owned());
                 self.view.notice(
                     Level::Info,
-                    format!(
-                        "Resumed session {} ({} messages)",
-                        session.id().as_str(),
-                        history.len()
-                    ),
+                    format!("Resumed {name} ({} messages)", history.len()),
                 );
                 self.adopt_choice(&session);
                 self.switch(session);
@@ -2669,7 +2667,7 @@ mod tests {
                 id: SessionId::from(format!("session-{i:02}").as_str()),
                 agent: None,
                 updated: 0,
-                label: None,
+                label: (i == 11).then(|| "Fix the login redirect".into()),
             })
             .collect();
         app.resume_pick = Some(0);
@@ -2681,7 +2679,9 @@ mod tests {
         term.draw(|f| app.draw(f)).unwrap();
         let rendered = term.backend().to_string();
         assert!(
-            rendered.contains("› session-11") && !rendered.contains("session-00"),
+            rendered.contains("› Fix the login redirect")
+                && rendered.contains("session-10")
+                && !rendered.contains("session-00"),
             "{rendered}"
         );
         app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
@@ -2696,12 +2696,6 @@ mod tests {
 
     #[test]
     fn commands_and_sessions_complete() {
-        let sessions = ["01a2-aaaa", "01b3-bbbb"].map(|id| SessionMeta {
-            id: SessionId::from(id),
-            updated: 0,
-            agent: None,
-            label: None,
-        });
         let names = |line: &str| -> Vec<String> {
             let levels: Vec<(String, String)> = efforts(&[], "m")
                 .into_iter()
@@ -2714,7 +2708,6 @@ mod tests {
                 .collect();
             completions(
                 line,
-                &sessions,
                 &[],
                 &[],
                 &[("/effort", levels.clone()), ("/theme", themes)],
@@ -2723,8 +2716,8 @@ mod tests {
             .map(|c| c.text)
             .collect()
         };
-        assert_eq!(names("/re"), ["/resume ", "/rewind"]);
-        assert_eq!(names("/s"), ["/sessions", "/status", "/skills", "/sidebar"]);
+        assert_eq!(names("/re"), ["/resume", "/rewind"]);
+        assert_eq!(names("/s"), ["/status", "/skills", "/sidebar"]);
         assert_eq!(names("/theme l"), ["/theme light"]);
         assert_eq!(
             names("/"),
@@ -2737,16 +2730,11 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         );
-        assert_eq!(names("/resume 01b"), ["/resume 01b3-bbbb"]);
-        assert_eq!(
-            names("/resume 01a2-aaaa"),
-            Vec::<String>::new(),
-            "a complete id needs no completing"
-        );
+        assert!(names("/resume 01b").is_empty(), "it takes no id");
         assert!(names("hello").is_empty() && names("/kill 3").is_empty());
         assert!(
-            completions("/new", &sessions, &[], &[], &[])[0].runs
-                && !completions("/kill", &sessions, &[], &[], &[])[0].runs
+            completions("/new", &[], &[], &[])[0].runs
+                && !completions("/kill", &[], &[], &[])[0].runs
         );
         assert_eq!(names("/effort o"), ["/effort off"]);
         assert_eq!(names("/effort m"), ["/effort medium"]);
@@ -2766,7 +2754,7 @@ mod tests {
             ("status".to_string(), "Shadowed by the command.".to_string()),
         ];
         let texts = |line: &str| -> Vec<String> {
-            completions(line, &[], &agents, &skills, &[])
+            completions(line, &agents, &skills, &[])
                 .into_iter()
                 .map(|c| c.text)
                 .collect()
@@ -2782,10 +2770,10 @@ mod tests {
             ["/status"],
             "the command wins over an agent"
         );
-        let found = completions("/skill:c", &[], &agents, &skills, &[]);
+        let found = completions("/skill:c", &agents, &skills, &[]);
         assert!(!found[0].runs && found[0].about == "About codebase-tour.");
         assert_eq!(
-            completions("/explore", &[], &agents, &skills, &[])[0].label,
+            completions("/explore", &agents, &skills, &[])[0].label,
             "/explore <task>"
         );
     }
