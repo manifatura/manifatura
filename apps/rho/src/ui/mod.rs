@@ -722,7 +722,7 @@ impl App {
         };
         if let Event::TurnCompleted { outcome, .. } = &progress.event {
             let child = &mut self.children[at];
-            child.finished = Some((child.started.elapsed().as_secs(), *outcome));
+            child.finished = Some((std::time::Instant::now(), *outcome));
         }
         if self.viewing == Some(at) {
             self.view.apply(&progress.event);
@@ -2182,6 +2182,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::tasks::Task;
 
     pub(super) fn loading_app() -> App {
         let options = ChatOptions {
@@ -2413,7 +2414,10 @@ mod tests {
             "{screen}"
         );
         assert_eq!(app.task_rows.len(), 1);
-        app.children[0].finished = Some((40, manifatura::Outcome::Completed));
+        app.children[0].finished = Some((
+            app.children[0].started + std::time::Duration::from_secs(40),
+            manifatura::Outcome::Completed,
+        ));
         term.draw(|f| app.draw(f)).unwrap();
         assert!(term.backend().to_string().contains("done in 40s"));
         app.input(Input::Key(KeyEvent::from(KeyCode::Esc))).await;
@@ -2480,15 +2484,17 @@ mod tests {
     #[test]
     fn enter_on_a_subagent_asks_to_show_it() {
         let mut app = loading_app();
-        for agent in ["explore", "review"] {
+        let now = std::time::Instant::now();
+        for (agent, ago) in [("explore", 10), ("review", 0)] {
             app.children.push(Child {
                 id: SessionId::from(format!("s.{agent}")),
                 agent: agent.into(),
                 label: String::new(),
-                started: std::time::Instant::now(),
+                started: now - std::time::Duration::from_secs(ago),
                 finished: None,
             });
         }
+        // The newest first: review, then explore.
         app.tasks = Some(Tasks::default());
         assert_eq!(
             app.tasks_key(KeyEvent::from(KeyCode::Down)),
@@ -2496,10 +2502,67 @@ mod tests {
         );
         assert_eq!(
             app.tasks_key(KeyEvent::from(KeyCode::Enter)),
-            Action::Focus(1)
+            Action::Focus(0)
         );
-        assert_eq!(app.tasks_click(0), Action::Focus(0));
+        assert_eq!(app.tasks_click(0), Action::Focus(1));
         assert_eq!(app.tasks_key(KeyEvent::from(KeyCode::Esc)), Action::Close);
+    }
+
+    #[test]
+    fn running_subagents_come_first_then_the_last_to_finish() {
+        use std::time::Duration;
+
+        let mut app = loading_app();
+        let now = std::time::Instant::now();
+        let secs = Duration::from_secs;
+        // Eight subagents, started a minute apart; the even ones have finished, the later started the sooner.
+        for i in 0..8u64 {
+            let started = now - secs(600 - i * 60);
+            app.children.push(Child {
+                id: SessionId::from(format!("s.{i}")),
+                agent: format!("a{i}"),
+                label: String::new(),
+                started,
+                finished: (i % 2 == 0)
+                    .then(|| (now - secs(10 + i * 10), manifatura::Outcome::Completed)),
+            });
+        }
+        app.children.push(Child {
+            id: SessionId::from("s.8"),
+            agent: "a8".into(),
+            label: String::new(),
+            started: now - secs(700),
+            finished: Some((now - secs(1), manifatura::Outcome::Aborted)),
+        });
+        // Running, newest first: 7 5 3 1; finished, the last to end first: 8 0 2 4 6.
+        assert_eq!(app.subagent_order(), [7, 5, 3, 1, 8, 0, 2, 4, 6]);
+
+        // Five finished all show; one more would not be worth a row of its own either.
+        assert_eq!(app.panel_list(false).len(), 9);
+        for i in 9..11 {
+            app.children.push(Child {
+                id: SessionId::from(format!("s.{i}")),
+                agent: format!("a{i}"),
+                label: String::new(),
+                started: now,
+                finished: Some((now, manifatura::Outcome::Completed)),
+            });
+        }
+        let shown = app.panel_list(false);
+        assert_eq!(shown.len(), 4 + 5 + 1, "{shown:?}");
+        assert_eq!(shown[9], Task::Earlier(2));
+        assert_eq!(app.panel_list(true).len(), 11);
+
+        // Enter on the row shows the rest.
+        app.tasks = Some(Tasks {
+            selected: 9,
+            ..Tasks::default()
+        });
+        assert_eq!(
+            app.tasks_key(KeyEvent::from(KeyCode::Enter)),
+            Action::Nothing
+        );
+        assert!(app.tasks.as_ref().unwrap().earlier);
     }
 
     #[tokio::test]

@@ -98,7 +98,7 @@ impl App {
         if !tasks.is_empty() {
             out.push(Line::default());
             out.push(heading("TASKS".into()));
-            for task in tasks.iter().rev().take(LIST) {
+            for task in tasks.iter().take(LIST) {
                 let line = match task {
                     Task::Command(p) => {
                         let (mark, style) = match p.exit {
@@ -112,6 +112,7 @@ impl App {
                             Span::styled(format!(" · {}", p.id), dim()),
                         ])
                     }
+                    Task::Earlier(_) => continue,
                     Task::Subagent(i) => {
                         let child = &self.children[*i];
                         let mark = if child.finished.is_none() {

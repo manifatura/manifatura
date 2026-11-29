@@ -1,6 +1,9 @@
 //! The background tasks: the commands the agent left running and the subagents it started. A panel lists them
 //! (`/tasks`, ↓ on an empty composer, or a click on the footer); a command opens to its output as it runs, a
 //! subagent to its own transcript, followed live. ← → move between the session and its subagents.
+//!
+//! Running tasks come first, newest first, then finished ones, the last to finish first; the panel shows the
+//! last few finished and keeps the rest behind a row of their own.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -27,15 +30,20 @@ pub(crate) struct Child {
     /// What it was asked, in short.
     pub(crate) label: String,
     pub(crate) started: Instant,
-    /// How long it ran and how it ended, once it has.
-    pub(crate) finished: Option<(u64, Outcome)>,
+    /// When it ended and how, once it has.
+    pub(crate) finished: Option<(Instant, Outcome)>,
 }
 
 impl Child {
     pub(crate) fn state(&self) -> String {
         match self.finished {
             None => format!("running {}", duration(self.started.elapsed().as_secs())),
-            Some((secs, Outcome::Completed)) => format!("done in {}", duration(secs)),
+            Some((ended, Outcome::Completed)) => {
+                format!(
+                    "done in {}",
+                    duration(ended.duration_since(self.started).as_secs())
+                )
+            }
             Some((_, Outcome::Aborted)) => "stopped".into(),
             Some(_) => "failed".into(),
         }
@@ -48,13 +56,20 @@ pub(crate) enum Task {
     Command(ProcessInfo),
     /// An index into the session's subagents.
     Subagent(usize),
+    /// The panel's row for the finished tasks it leaves out, this many.
+    Earlier(usize),
 }
 
-/// The panel, while it is open: the row selected, and the command opened, if one is.
+/// How many finished tasks the panel shows before its "earlier" row.
+const FINISHED_SHOWN: usize = 5;
+
+/// The panel, while it is open: the row selected, the command opened, if one is, and whether every finished task
+/// shows.
 #[derive(Debug, Default)]
 pub(crate) struct Tasks {
     pub(crate) selected: usize,
     pub(crate) open: Option<u32>,
+    pub(crate) earlier: bool,
 }
 
 /// What a key or a click in the panel does.
@@ -111,19 +126,77 @@ fn command_state(p: &ProcessInfo) -> String {
     }
 }
 
+/// When `instant` was, by the clock.
+fn wall(instant: Instant) -> SystemTime {
+    SystemTime::now() - instant.elapsed()
+}
+
 impl App {
-    /// The commands, then the subagents, newest last.
+    /// The subagents in the order ← → and the panel take them: the running ones, newest first, then the finished
+    /// ones, the last to finish first.
+    pub(super) fn subagent_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.children.len()).collect();
+        order.sort_by_key(|&i| {
+            let child = &self.children[i];
+            match child.finished {
+                None => (false, std::cmp::Reverse(child.started)),
+                Some((ended, _)) => (true, std::cmp::Reverse(ended)),
+            }
+        });
+        order
+    }
+
+    /// Every task: the running commands and subagents, newest first, then the finished ones, the subagents by
+    /// when they ended and the commands by when they started, newest first.
     pub(super) fn task_list(&self) -> Vec<Task> {
-        let commands = self
+        let mut commands = self
             .ready
             .as_ref()
             .map(|ready| ready.exec.processes(ready.session.id()))
             .unwrap_or_default();
-        commands
+        commands.sort_by_key(|p| std::cmp::Reverse(p.started));
+        let (running, exited): (Vec<_>, Vec<_>) =
+            commands.into_iter().partition(|p| p.exit.is_none());
+        let (busy, done): (Vec<usize>, Vec<usize>) = self
+            .subagent_order()
             .into_iter()
-            .map(Task::Command)
-            .chain((0..self.children.len()).map(Task::Subagent))
+            .partition(|&i| self.children[i].finished.is_none());
+        // The running ones, commands and subagents together, by when they started.
+        let mut live: Vec<(SystemTime, Task)> = running
+            .into_iter()
+            .map(|p| (p.started, Task::Command(p)))
+            .chain(
+                busy.into_iter()
+                    .map(|i| (wall(self.children[i].started), Task::Subagent(i))),
+            )
+            .collect();
+        live.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        live.into_iter()
+            .map(|(_, task)| task)
+            .chain(done.into_iter().map(Task::Subagent))
+            .chain(exited.into_iter().map(Task::Command))
             .collect()
+    }
+
+    /// Whether `task` has finished.
+    pub(super) fn task_finished(&self, task: &Task) -> bool {
+        match task {
+            Task::Command(p) => p.exit.is_some(),
+            Task::Subagent(i) => self.children[*i].finished.is_some(),
+            Task::Earlier(_) => true,
+        }
+    }
+
+    /// The panel's rows: every running task, then the last few finished, then a row for the rest unless they show.
+    pub(super) fn panel_list(&self, earlier: bool) -> Vec<Task> {
+        let mut list = self.task_list();
+        let running = list.iter().take_while(|t| !self.task_finished(t)).count();
+        let finished = list.len() - running;
+        if !earlier && finished > FINISHED_SHOWN + 1 {
+            list.truncate(running + FINISHED_SHOWN);
+            list.push(Task::Earlier(finished - FINISHED_SHOWN));
+        }
+        list
     }
 
     /// The tasks still running, for the footer.
@@ -147,7 +220,7 @@ impl App {
     }
 
     pub(super) fn tasks_key(&mut self, key: KeyEvent) -> Action {
-        let list = self.task_list();
+        let list = self.panel_list(self.tasks.as_ref().is_some_and(|t| t.earlier));
         let Some(tasks) = &mut self.tasks else {
             return Action::Nothing;
         };
@@ -195,12 +268,16 @@ impl App {
                 Action::Nothing
             }
             Task::Subagent(i) => Action::Focus(*i),
+            Task::Earlier(_) => {
+                tasks.earlier = true;
+                Action::Nothing
+            }
         }
     }
 
     /// A click on row `row` of the panel: it opens, as Enter would.
     pub(super) fn tasks_click(&mut self, row: usize) -> Action {
-        let list = self.task_list();
+        let list = self.panel_list(self.tasks.as_ref().is_some_and(|t| t.earlier));
         let Some(tasks) = &mut self.tasks else {
             return Action::Nothing;
         };
@@ -220,7 +297,9 @@ impl App {
                 .max(limit)
                 .min(height.saturating_sub(2).max(1))
         } else {
-            (self.task_list().len() + 2).min(usize::from(limit)) as u16
+            let list = self.panel_list(tasks.earlier);
+            let divider = usize::from(self.has_divider(&list));
+            (list.len() + divider + 2).min(usize::from(limit)) as u16
         }
     }
 
@@ -229,7 +308,8 @@ impl App {
         let Some(tasks) = &self.tasks else { return };
         let width = usize::from(area.width);
         let height = usize::from(area.height);
-        let list = self.task_list();
+        let list = self.panel_list(tasks.earlier);
+        let divider = self.has_divider(&list);
         let mut rows: Vec<Line<'static>> = Vec::new();
         let open = tasks.open.and_then(|id| {
             list.iter().find_map(|task| match task {
@@ -274,10 +354,16 @@ impl App {
             }
             None => {
                 rows.push(Line::styled("Background tasks", accent()));
-                let count = height.saturating_sub(2).max(1);
+                let count = height.saturating_sub(2 + usize::from(divider)).max(1);
                 let selected = tasks.selected.min(list.len().saturating_sub(1));
                 let first = (selected + 1).saturating_sub(count);
                 for (i, task) in list.iter().enumerate().skip(first).take(count) {
+                    let first_finished = divider
+                        && self.task_finished(task)
+                        && (i == 0 || !self.task_finished(&list[i - 1]));
+                    if first_finished {
+                        rows.push(Line::styled("  finished", dim()));
+                    }
                     let (mark, style) = if i == selected {
                         ("› ", accent())
                     } else {
@@ -298,6 +384,14 @@ impl App {
                                 child.label.clone(),
                                 false,
                             )
+                        }
+                        Task::Earlier(n) => {
+                            rows.push(Line::from(vec![
+                                Span::styled(mark, style),
+                                Span::styled(format!("⋯ {n} earlier · Enter shows them"), dim()),
+                            ]));
+                            self.task_rows.push((area.y + (rows.len() - 1) as u16, i));
+                            continue;
                         }
                     };
                     let state_style = if state.starts_with("running") {
@@ -395,15 +489,24 @@ impl App {
         self.viewing = target;
     }
 
-    /// The session after (`step` 1) or before (-1) the one shown, in the order: this session, then its subagents.
+    /// Whether the panel's list has running and finished tasks both, so a line parts them.
+    fn has_divider(&self, list: &[Task]) -> bool {
+        list.first().is_some_and(|t| !self.task_finished(t))
+            && list.last().is_some_and(|t| self.task_finished(t))
+    }
+
+    /// The session after (`step` 1) or before (-1) the one shown, in the order: this session, then its subagents
+    /// as [`subagent_order`](Self::subagent_order) has them, taken afresh so a subagent finishing moves it.
     pub(super) async fn cycle(&mut self, step: isize) {
         if self.children.is_empty() {
             return;
         }
-        let count = self.children.len() as isize + 1;
-        let at = self.viewing.map_or(0, |i| i as isize + 1);
-        let next = (at + step).rem_euclid(count);
-        self.focus((next > 0).then(|| next as usize - 1)).await;
+        let order: Vec<Option<usize>> = std::iter::once(None)
+            .chain(self.subagent_order().into_iter().map(Some))
+            .collect();
+        let at = order.iter().position(|&o| o == self.viewing).unwrap_or(0) as isize;
+        let next = (at + step).rem_euclid(order.len() as isize);
+        self.focus(order[next as usize]).await;
     }
 }
 
