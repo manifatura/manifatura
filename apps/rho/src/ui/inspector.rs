@@ -1,6 +1,6 @@
 //! A subagent's work in the pane under the transcript, opened from the task list (or ← → on an empty composer) and
 //! followed live, so the scrollback stays as it is. ↑↓ PgUp PgDn Home End scroll, Tab and ← → go to the next or
-//! previous subagent, Esc closes.
+//! previous subagent, Esc closes, and typing closes it for the composer.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use manifatura::{Event, Message};
@@ -32,6 +32,8 @@ pub(crate) enum Move {
     Close,
     /// The next (1) or previous (-1) subagent.
     Step(isize),
+    /// Not one of its keys: it closes, and the key goes to the composer.
+    Pass,
 }
 
 impl Inspector {
@@ -76,13 +78,16 @@ impl Inspector {
             KeyCode::Char('c') if ctrl => return Move::Close,
             KeyCode::Tab | KeyCode::Right => return Move::Step(1),
             KeyCode::BackTab | KeyCode::Left => return Move::Step(-1),
-            KeyCode::Up | KeyCode::Char('k') => self.scroll(1),
-            KeyCode::Down | KeyCode::Char('j') => self.scroll(-1),
+            KeyCode::Up => self.scroll(1),
+            KeyCode::Down => self.scroll(-1),
             KeyCode::PageUp => self.scroll(page),
             KeyCode::PageDown => self.scroll(-page),
-            KeyCode::Home | KeyCode::Char('g') => self.back = usize::MAX,
-            KeyCode::End | KeyCode::Char('G') => self.back = 0,
-            _ => {}
+            KeyCode::Home => self.back = usize::MAX,
+            KeyCode::End => self.back = 0,
+            KeyCode::Modifier(_) => {}
+            // Ctrl-D and the like are not typing: one would quit from the empty composer.
+            _ if ctrl => {}
+            _ => return Move::Pass,
         }
         Move::Nothing
     }
@@ -202,5 +207,6 @@ mod tests {
         assert_eq!(inspector.key(key(KeyCode::Tab)), Move::Step(1));
         assert_eq!(inspector.key(key(KeyCode::Left)), Move::Step(-1));
         assert_eq!(inspector.key(key(KeyCode::Esc)), Move::Close);
+        assert_eq!(inspector.key(key(KeyCode::Char('j'))), Move::Pass);
     }
 }

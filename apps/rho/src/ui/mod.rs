@@ -975,11 +975,12 @@ impl App {
         // A subagent's work is only to read: the keys scroll it and move between subagents.
         if let Some(inspector) = &mut self.inspector {
             match inspector.key(key) {
-                Move::Nothing => {}
-                Move::Close => self.inspector = None,
-                Move::Step(step) => self.inspect_step(step).await,
+                Move::Nothing => return,
+                Move::Close => return self.inspector = None,
+                Move::Step(step) => return self.inspect_step(step).await,
+                // Typing closes it and goes to the composer.
+                Move::Pass => self.inspector = None,
             }
-            return;
         }
         if let Some(selected) = self.resume_pick {
             // Ctrl-D asked to delete it: Enter or y does, any other key keeps it.
@@ -1067,12 +1068,11 @@ impl App {
                     }
                 }
             }
-            // On an empty composer, ← → move between this session and its subagents, and ↓ opens the tasks.
-            (KeyCode::Left, false) if self.text().is_empty() && !self.children.is_empty() => {
-                self.inspect_step(-1).await
-            }
-            (KeyCode::Right, false) if self.text().is_empty() && !self.children.is_empty() => {
-                self.inspect_step(1).await
+            // On an empty composer, ← → open the latest subagent (then move between them), and ↓ opens the tasks.
+            (KeyCode::Left | KeyCode::Right, false)
+                if self.text().is_empty() && !self.children.is_empty() =>
+            {
+                self.inspect_step(0).await
             }
             (KeyCode::Down, false)
                 if self.text().is_empty()
@@ -1377,8 +1377,12 @@ impl App {
         true
     }
 
-    /// Matches for the active file mention or slash command.
+    /// Matches for the active file mention or slash command; none for a message recalled with ↑↓, so the arrows
+    /// keep going through what was sent.
     fn completions(&self) -> Vec<Completion> {
+        if self.browsing.is_some() {
+            return Vec::new();
+        }
         if self.files.active() && self.asks.is_empty() && !self.completions_hidden {
             return self
                 .files
@@ -2584,6 +2588,24 @@ mod tests {
         assert_eq!(colour(&mut app), theme.warn);
         app.context = Some((262_000, Some(272_000)));
         assert_eq!(colour(&mut app), theme.error);
+    }
+
+    #[tokio::test]
+    async fn the_arrows_go_through_what_was_sent_even_past_a_command() {
+        let mut app = loading_app();
+        app.history = vec!["first".into(), "/resume".into(), "last".into()];
+        let up = || KeyEvent::from(KeyCode::Up);
+        app.key(up()).await;
+        app.key(up()).await;
+        assert_eq!(app.text(), "/resume");
+        assert!(
+            app.completions().is_empty(),
+            "a recalled command lists nothing"
+        );
+        app.key(up()).await;
+        assert_eq!(app.text(), "first");
+        app.key(KeyEvent::from(KeyCode::Down)).await;
+        assert_eq!(app.text(), "/resume");
     }
 
     #[test]

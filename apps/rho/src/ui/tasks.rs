@@ -466,7 +466,7 @@ impl App {
 
     /// Opens the subagent after (`step` 1) or before (-1) the one open, in the order
     /// [`subagent_order`](Self::subagent_order) has them, taken afresh so a subagent finishing moves it; with none
-    /// open, the first or the last.
+    /// open, the first: the newest running one, else the last to finish.
     pub(super) async fn inspect_step(&mut self, step: isize) {
         let order = self.subagent_order();
         if order.is_empty() {
@@ -479,8 +479,7 @@ impl App {
             .and_then(|ins| order.iter().position(|&i| i == ins.child))
         {
             Some(at) => (at as isize + step).rem_euclid(count),
-            None if step > 0 => 0,
-            None => count - 1,
+            None => 0,
         };
         self.inspect(order[next as usize]).await;
     }
