@@ -3,14 +3,14 @@
 use std::io::{self, stdout};
 
 use crossterm::execute;
-use crossterm::terminal::Clear;
+use crossterm::terminal::{Clear, EnterAlternateScreen, LeaveAlternateScreen};
 
 use ratatui::backend::{Backend, ClearType};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect, Size};
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Widget};
-use ratatui::{DefaultTerminal, TerminalOptions, Viewport};
+use ratatui::{DefaultTerminal, Terminal, TerminalOptions, Viewport};
 use ratatui_crossterm::CrosstermBackend;
 
 use super::{App, Item};
@@ -19,6 +19,8 @@ pub(super) struct ChatScreen {
     term: DefaultTerminal,
     pane: Rect,
     transcript: Transcript,
+    /// The alternate screen, while the full transcript is open on it.
+    alternate: Option<DefaultTerminal>,
 }
 
 #[derive(Default)]
@@ -39,7 +41,28 @@ impl ChatScreen {
             term,
             pane: Rect::ZERO,
             transcript: Transcript::default(),
+            alternate: None,
         })
+    }
+
+    /// Draws the full transcript on the alternate screen, entering it first; `false` when it is not open, after
+    /// leaving the alternate screen if it was. The main screen, and what was written to it, is left alone meanwhile.
+    fn draw_alternate(&mut self, app: &mut App) -> io::Result<bool> {
+        let Some(view) = &mut app.transcript_view else {
+            if self.alternate.take().is_some() {
+                execute!(stdout(), LeaveAlternateScreen)?;
+                // The terminal shows the main screen as it was; draw the pane whole again over it.
+                self.term.clear()?;
+            }
+            return Ok(false);
+        };
+        if self.alternate.is_none() {
+            execute!(stdout(), EnterAlternateScreen)?;
+            self.alternate = Some(Terminal::new(CrosstermBackend::new(stdout()))?);
+        }
+        let term = self.alternate.as_mut().expect("entered");
+        term.draw(|f| view.draw(f))?;
+        Ok(true)
     }
 
     fn position_pane(&mut self, pane: Rect) -> io::Result<()> {
@@ -77,6 +100,9 @@ impl ChatScreen {
         if width == 0 || height == 0 {
             return Ok(());
         }
+        if self.draw_alternate(app)? {
+            return Ok(());
+        }
         if app.view.take_cleared() {
             self.clear()?;
         }
@@ -110,6 +136,9 @@ impl ChatScreen {
     }
 
     pub(super) fn finish(&mut self) -> io::Result<()> {
+        if self.alternate.take().is_some() {
+            execute!(stdout(), LeaveAlternateScreen)?;
+        }
         self.term.set_cursor_position((0, self.transcript.next))?;
         self.term.backend_mut().clear_region(ClearType::AfterCursor)
     }

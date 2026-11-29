@@ -42,7 +42,6 @@ pub(crate) enum Item {
     Tool(Arc<ToolOutput>),
     /// Reads and searches made back to back.
     Explored(Vec<Arc<ToolOutput>>),
-    ToolDetails(Arc<ToolOutput>),
     Notice(Level, String),
 }
 
@@ -101,10 +100,31 @@ const CHILD_LINES: usize = 4;
 /// How many changed lines of a patch show under it.
 const PATCH_LINES: usize = 12;
 
+/// How many lines of one call's output the full transcript shows; a read of a large file stops there.
+const FULL_LINES: usize = 2000;
+
 impl ToolOutput {
-    fn heading(&self) -> String {
-        let mark = if self.is_error { "✗" } else { "✓" };
-        format!("{mark} {} {}", title(&self.name), self.summary)
+    /// The call's whole output, under a rule, for the full transcript.
+    fn full(&self, width: usize) -> Vec<Line<'static>> {
+        let gutter = Span::styled("  │ ", dim());
+        let text = self.output.replace('\t', "    ");
+        let lines: Vec<&str> = text.trim_end().lines().collect();
+        let mut out = Vec::new();
+        for line in lines.iter().take(FULL_LINES) {
+            let style = if self.is_error { error() } else { Style::new() };
+            out.extend(wrap(
+                vec![gutter.clone(), Span::styled((*line).to_owned(), style)],
+                width,
+                "  │ ",
+            ));
+        }
+        if lines.len() > FULL_LINES {
+            out.push(Line::from(vec![
+                gutter,
+                Span::styled(format!("⋯ {} more lines", lines.len() - FULL_LINES), dim()),
+            ]));
+        }
+        out
     }
 
     /// The mark a call shows in the left column, coloured by what it is, or red when it failed.
@@ -575,10 +595,6 @@ impl Item {
             }
             Item::Tool(tool) => out.extend(tool.tree(width)),
             Item::Explored(calls) => out.extend(explored(calls, width, false)),
-            Item::ToolDetails(tool) => {
-                out.extend(plain(&tool.heading(), width, dim()));
-                out.extend(plain(&tool.output.replace('\t', "  "), width, Style::new()));
-            }
             Item::Notice(level, text) => {
                 let style = match level {
                     Level::Info => dim(),
@@ -590,6 +606,32 @@ impl Item {
         }
         out
     }
+}
+
+/// The conversation in `messages` as the scrollback shows it, with each call followed by its whole output: what
+/// Ctrl-O opens.
+pub(crate) fn full_transcript(messages: &[Message], width: usize) -> Vec<Line<'static>> {
+    let mut view = View::new();
+    view.replay(messages);
+    let mut out = Vec::new();
+    for item in view.take_committed() {
+        out.extend(item.lines(width));
+        match &item {
+            Item::Tool(call) => out.extend(call.full(width)),
+            Item::Explored(calls) => {
+                for call in calls {
+                    let verb = title(&call.name).to_lowercase();
+                    out.push(Line::styled(
+                        clip(&format!("  ◇ {verb} {}", call.summary), width),
+                        dim(),
+                    ));
+                    out.extend(call.full(width));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Clip to terminal cells, leaving room for an ellipsis.
@@ -899,15 +941,6 @@ impl View {
             self.exploring.push(tool);
         } else {
             self.push(Item::Tool(tool));
-        }
-    }
-
-    pub(crate) fn show_tools(&mut self) {
-        if self.tools.is_empty() {
-            self.notice(Level::Info, "No tool results in this turn");
-        } else {
-            self.committed
-                .extend(self.tools.iter().cloned().map(Item::ToolDetails));
         }
     }
 
@@ -1572,19 +1605,6 @@ mod tests {
                 "  └ search fn main · 2 matching lines"
             ]
         );
-        view.show_tools();
-        let details = view.take_committed();
-        assert!(
-            details[0]
-                .lines(40)
-                .iter()
-                .any(|line| line.to_string().contains("src/bin.rs"))
-        );
-        view.apply(&Event::TurnStarted {
-            turn: "next".into(),
-        });
-        view.show_tools();
-        assert!(matches!(&view.take_committed()[..], [Item::Notice(..)]));
     }
 
     #[test]
@@ -1791,5 +1811,71 @@ mod tests {
         let items = view.take_committed();
         assert_eq!(items.len(), 1);
         assert!(matches!(&items[0], Item::User(text) if text == "kept question"));
+    }
+
+    #[test]
+    fn the_full_transcript_shows_each_output_the_scrollback_sums_up() {
+        let call = |id: &str, name: &str, input: Value| {
+            Message::new(
+                Role::Assistant,
+                vec![Content::ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    input,
+                }],
+            )
+        };
+        let result = |id: &str, output: &str| {
+            Message::new(
+                Role::Tool,
+                vec![Content::ToolResult {
+                    call_id: id.into(),
+                    output: output.into(),
+                    is_error: false,
+                }],
+            )
+        };
+        let output =
+            "Process exited with code 0\nOutput:\nrunning 3 tests\ntest a ... ok\ntest result: ok";
+        let messages = [
+            Message::user("run the tests"),
+            call(
+                "c1",
+                "exec_command",
+                serde_json::json!({"cmd": "cargo test"}),
+            ),
+            result("c1", output),
+            call("c2", "grep", serde_json::json!({"pattern": "fn main"})),
+            result("c2", "src/main.rs:1:fn main() {}"),
+            Message::assistant("All pass."),
+        ];
+        // The scrollback sums the command up in a line.
+        let mut view = View::new();
+        view.replay(&messages);
+        let compact: Vec<String> = view
+            .take_committed()
+            .iter()
+            .flat_map(|item| item.lines(80))
+            .map(|line| line.to_string())
+            .collect();
+        assert!(
+            !compact.iter().any(|l| l.contains("test a ... ok")),
+            "{compact:?}"
+        );
+        // The transcript has it whole, and the search's too.
+        let full: Vec<String> = full_transcript(&messages, 80)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert!(full.iter().any(|l| l == "  │ test a ... ok"), "{full:?}");
+        assert!(
+            full.iter().any(|l| l.contains("◇ search fn main")),
+            "{full:?}"
+        );
+        assert!(
+            full.iter().any(|l| l == "  │ src/main.rs:1:fn main() {}"),
+            "{full:?}"
+        );
+        assert!(full.iter().any(|l| l.contains("All pass.")), "{full:?}");
     }
 }

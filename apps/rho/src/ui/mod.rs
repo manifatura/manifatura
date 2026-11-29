@@ -15,6 +15,7 @@ mod skills;
 mod tasks;
 mod text;
 pub(crate) mod theme;
+mod transcript;
 mod view;
 
 pub(crate) use view::clip;
@@ -50,6 +51,7 @@ use self::rewind::{Outcome, Point, Restore, Rewind};
 use self::screen::ChatScreen;
 use self::skills::SkillsPicker;
 use self::tasks::{Action, Child, Tasks};
+use self::transcript::TranscriptView;
 use self::view::{Activity, Item, Level, View, agent_message, dim, tokens, typed};
 use crate::agent::{
     ChatOptions, Prepared, ago, default_effort, effort_label, efforts, fit_effort, parse_effort,
@@ -87,9 +89,9 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("/rules", "", "the approval rules and where they are kept"),
     ("/status", "", "model, session, sandbox and plan"),
     (
-        "/tools",
+        "/transcript",
         "",
-        "show tool output from the current or last turn",
+        "the conversation with every tool's output, full screen (Ctrl-O)",
     ),
     (
         "/mcp",
@@ -191,6 +193,8 @@ struct App {
     skills_pick: Option<SkillsPicker>,
     /// The `/mcp` list, while it is open.
     mcp_pick: Option<McpPicker>,
+    /// The full transcript (Ctrl-O), while it is open on the alternate screen.
+    transcript_view: Option<TranscriptView>,
     /// What servers started from `/mcp` report back.
     mcp_events: (
         mpsc::UnboundedSender<McpEvent>,
@@ -548,6 +552,7 @@ impl App {
             exploring: None,
             skills_pick: None,
             mcp_pick: None,
+            transcript_view: None,
             mcp_events: mpsc::unbounded_channel(),
             mcp_paste: None,
             model_pick: None,
@@ -778,7 +783,11 @@ impl App {
 
     fn approval(&mut self, event: ApprovalEvent) {
         match event {
-            ApprovalEvent::Requested(request) => self.asks.push_back(Ask::new(request)),
+            ApprovalEvent::Requested(request) => {
+                // A question needs the chat in view.
+                self.transcript_view = None;
+                self.asks.push_back(Ask::new(request));
+            }
             ApprovalEvent::Answered { id, .. } | ApprovalEvent::Cancelled { id, .. } => {
                 self.asks.retain(|ask| ask.id() != id);
             }
@@ -831,6 +840,21 @@ impl App {
     }
 
     async fn input(&mut self, input: Input) {
+        if let Some(view) = &mut self.transcript_view {
+            match input {
+                Input::Key(key) if key.kind != KeyEventKind::Release => {
+                    if view.key(key) {
+                        self.transcript_view = None;
+                    }
+                }
+                Input::Mouse(MouseEvent {
+                    kind: kind @ (MouseEventKind::ScrollDown | MouseEventKind::ScrollUp),
+                    ..
+                }) => view.wheel(kind == MouseEventKind::ScrollDown),
+                _ => {}
+            }
+            return;
+        }
         match input {
             Input::Key(key) if key.kind != KeyEventKind::Release => self.key(key).await,
             Input::Mouse(MouseEvent {
@@ -989,7 +1013,7 @@ impl App {
             }
             (KeyCode::Char('l'), true) if self.logs => self.logs_open = !self.logs_open,
             (KeyCode::Char('b'), true) => self.sidebar = !self.sidebar,
-            (KeyCode::Char('o'), true) => self.view.show_tools(),
+            (KeyCode::Char('o'), true) => self.open_transcript().await,
             (KeyCode::Esc, _) if self.view.is_busy() => self.interrupt(),
             (KeyCode::Enter, _) => {
                 let newline = key
@@ -1081,6 +1105,32 @@ impl App {
                 crate::paths::PROJECT_CONFIG
             ),
         );
+    }
+
+    /// Opens the transcript of the session shown, every tool's output in full, on the alternate screen.
+    async fn open_transcript(&mut self) {
+        let Some(ready) = &self.ready else {
+            self.view.notice(Level::Info, "still connecting");
+            return;
+        };
+        let (session, title) = match self.viewing.and_then(|i| self.children.get(i)) {
+            Some(child) => (
+                ready.runtime.session(&ready.agent, child.id.clone()),
+                format!("{} subagent", child.agent),
+            ),
+            None => (ready.session.clone(), "this session".to_owned()),
+        };
+        // Not `history`, which would wait for the turn that is running.
+        match session.history_so_far().await {
+            Ok(history) if history.is_empty() => {
+                self.view.notice(Level::Info, "nothing in this session yet")
+            }
+            Ok(history) => self.transcript_view = Some(TranscriptView::new(history, title)),
+            Err(error) => self.view.notice(
+                Level::Error,
+                format!("could not read the conversation: {error}"),
+            ),
+        }
     }
 
     /// Does what the `/mcp` list asked.
@@ -1501,13 +1551,13 @@ impl App {
                 "Enter sends (while the agent works, before its next step) · Shift+Enter inserts a line · @ picks a file · \
                  Tab completes · Esc or Ctrl-C stops the agent · Ctrl-D or Ctrl-C twice quits · Up and Down recall what \
                  you sent · on an empty composer, ↓ lists the background tasks and ← → move between the session and its subagents · \
-                 Ctrl-O shows this turn's tool output in full · Ctrl-B shows or hides the sidebar · \
+                 Ctrl-O opens the transcript with every tool's output · Ctrl-B shows or hides the sidebar · \
                  with --logs, click logs (or Ctrl-L) for the log",
             );
             return;
         }
-        if command == "/tools" {
-            self.view.show_tools();
+        if matches!(command, "/transcript" | "/tools") {
+            self.open_transcript().await;
             return;
         }
         if command == "/sidebar" {
