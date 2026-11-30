@@ -6,9 +6,11 @@ mod approval;
 mod block;
 mod files;
 mod layout;
+mod listing;
 pub(crate) mod logs;
 mod mcp;
 mod models;
+mod palette;
 mod rewind;
 mod screen;
 mod sidebar;
@@ -141,6 +143,8 @@ struct Completion {
     text: String,
     label: String,
     about: String,
+    /// The list's group for it: commands, agents, skills, or the command whose argument it is.
+    group: &'static str,
     /// Whether Enter on it runs it straight away (it needs no argument).
     runs: bool,
 }
@@ -185,6 +189,8 @@ struct App {
     resume_pick: Option<usize>,
     /// Whether the picker asks to make sure the selected session is to be deleted.
     resume_delete: bool,
+    /// What is typed into the session picker's search.
+    resume_query: String,
     /// The rewind picker, while it is open.
     rewind: Option<Rewind>,
     /// The approvals waiting, oldest first.
@@ -203,6 +209,8 @@ struct App {
     exploring: Option<(String, String, mpsc::UnboundedReceiver<Explored>)>,
     /// The `/skills` list, while it is open.
     skills_pick: Option<SkillsPicker>,
+    /// `/help`, `/status` or `/rules`, while one is open.
+    listing: Option<listing::Listing>,
     /// The `/mcp` list, while it is open.
     mcp_pick: Option<McpPicker>,
     /// What servers started from `/mcp` report back.
@@ -265,6 +273,7 @@ fn completions(
                     text: format!("{command} {option}"),
                     label: option.clone(),
                     about: about.clone(),
+                    group: "options",
                     runs: true,
                 })
                 .collect();
@@ -283,6 +292,7 @@ fn completions(
             },
             label: format!("{name} {argument}").trim_end().to_owned(),
             about: (*about).to_owned(),
+            group: "commands",
             runs: argument.is_empty(),
         })
         .chain(
@@ -294,6 +304,7 @@ fn completions(
                     text: format!("{name} "),
                     label: format!("{name} <task>"),
                     about: about.clone(),
+                    group: "agents",
                     runs: false,
                 }),
         )
@@ -306,6 +317,7 @@ fn completions(
                     text: format!("{name} "),
                     label: format!("{name} [request]"),
                     about: skill.description.clone(),
+                    group: "skills",
                     runs: false,
                 }),
         )
@@ -594,7 +606,9 @@ impl App {
             named: BTreeSet::new(),
             resume_pick: None,
             resume_delete: false,
+            resume_query: String::new(),
             rewind: None,
+            listing: None,
             asks: VecDeque::new(),
             armed: false,
             tick: 0,
@@ -946,6 +960,7 @@ impl App {
                     && self.rewind.is_none()
                     && self.tasks.is_none()
                     && self.skills_pick.is_none()
+                    && self.listing.is_none()
                     && self.mcp_pick.is_none()
                     && self.model_pick.is_none()
                     && self.strip.is_none() =>
@@ -1015,6 +1030,31 @@ impl App {
                     self.skills_pick = None;
                     self.save_skills(choices);
                 }
+                Some(skills::Outcome::Start(name, choices)) => {
+                    self.skills_pick = None;
+                    self.save_skills(choices);
+                    self.input = composer();
+                    self.input.insert_str(format!("/skill:{name} "));
+                }
+                None => {}
+            }
+            return;
+        }
+        if let Some(list) = &mut self.listing {
+            match list.key(key) {
+                Some(listing::Outcome::Close) => self.listing = None,
+                Some(listing::Outcome::Run(act)) => {
+                    self.listing = None;
+                    match act {
+                        listing::Act::Command(command) => Box::pin(self.command(&command)).await,
+                        listing::Act::Resume(id) => self.resume(SessionId::from(id.as_str())).await,
+                        listing::Act::Model(model) => self.use_model(model, None).await,
+                        listing::Act::Insert(text) => {
+                            self.input = composer();
+                            self.input.insert_str(text);
+                        }
+                    }
+                }
                 None => {}
             }
             return;
@@ -1056,18 +1096,22 @@ impl App {
             }
         }
         if let Some(selected) = self.resume_pick {
+            let found = self.resume_found();
+            let at = found.get(selected).map(|(i, _)| *i);
             // Ctrl-D asked to delete it: Enter or y does, any other key keeps it.
             if std::mem::take(&mut self.resume_delete) {
-                if matches!(key.code, KeyCode::Enter | KeyCode::Char('y' | 'Y')) {
-                    self.delete_session(selected).await;
+                if let Some(at) = at
+                    && matches!(key.code, KeyCode::Enter | KeyCode::Char('y' | 'Y'))
+                {
+                    self.delete_session(at).await;
                 }
                 return;
             }
-            let last = self.sessions.len().saturating_sub(1);
+            let last = found.len().saturating_sub(1);
             match (key.code, ctrl) {
                 (KeyCode::Char('d'), true) => {
                     let current = self.ready.as_ref().map(|ready| ready.session.id());
-                    match self.sessions.get(selected) {
+                    match at.and_then(|at| self.sessions.get(at)) {
                         Some(session) if Some(&session.id) == current => self.view.notice(
                             Level::Info,
                             "that is the session you are in; /new first to delete it",
@@ -1078,14 +1122,23 @@ impl App {
                 }
                 (KeyCode::Up, _) => self.resume_pick = Some(selected.saturating_sub(1)),
                 (KeyCode::Down, _) => self.resume_pick = Some((selected + 1).min(last)),
+                // Esc clears the search first, then closes.
+                (KeyCode::Esc, _) if !self.resume_query.is_empty() => {
+                    self.resume_query.clear();
+                    self.resume_pick = Some(0);
+                }
                 (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => self.resume_pick = None,
                 (KeyCode::Enter, _) => {
                     self.resume_pick = None;
-                    if let Some(session) = self.sessions.get(selected) {
+                    if let Some(session) = at.and_then(|at| self.sessions.get(at)) {
                         self.resume(session.id.clone()).await;
                     }
                 }
-                _ => {}
+                _ => {
+                    if palette::typed(&mut self.resume_query, &key) {
+                        self.resume_pick = Some(0);
+                    }
+                }
             }
             return;
         }
@@ -1117,6 +1170,8 @@ impl App {
             }
             (KeyCode::Char('l'), true) if self.logs => self.logs_open = !self.logs_open,
             (KeyCode::Char('b'), true) => self.sidebar = !self.sidebar,
+            (KeyCode::Char('k'), true) => self.open_everything(None),
+            (KeyCode::Char('r'), true) => Box::pin(self.command("/resume")).await,
             (KeyCode::Esc, _) if self.view.is_busy() => self.interrupt(),
             (KeyCode::Enter, _) => {
                 let newline = key
@@ -1482,6 +1537,7 @@ impl App {
                     text: path.clone(),
                     label: path.clone(),
                     about: String::new(),
+                    group: "files",
                     runs: false,
                 })
                 .collect();
@@ -1758,6 +1814,16 @@ impl App {
         self.prompt(text).await;
     }
 
+    /// The sessions the picker's search matches, best first: each one's index and where its title matched.
+    fn resume_found(&self) -> Vec<(usize, Vec<u32>)> {
+        let texts: Vec<String> = self
+            .sessions
+            .iter()
+            .map(|s| format!("{}\t{}", s.label.as_deref().unwrap_or(s.id.as_str()), s.id))
+            .collect();
+        palette::search(&self.resume_query, &texts)
+    }
+
     /// Deletes the picker's session `at`, with the subagents it started, and takes it off the list.
     async fn delete_session(&mut self, at: usize) {
         use manifatura::Store;
@@ -1794,9 +1860,11 @@ impl App {
                 self.view.notice(Level::Info, format!("deleted {name}"));
             }
         }
-        self.resume_pick = match self.sessions.len() {
-            0 => None,
-            n => Some(at.min(n - 1)),
+        let left = self.resume_found().len();
+        self.resume_pick = match (self.sessions.len(), left) {
+            (0, _) => None,
+            (_, 0) => Some(0),
+            (_, n) => self.resume_pick.map(|at| at.min(n - 1)),
         };
     }
 
@@ -1846,19 +1914,23 @@ impl App {
             return;
         }
         if command == "/help" {
+            let mut entries: Vec<listing::Entry> = listing::KEYS
+                .iter()
+                .map(|(key, what)| listing::Entry::new("keys", *key, *what))
+                .collect();
             for (name, argument, about) in COMMANDS {
-                let name = format!("{name} {argument}");
-                self.view
-                    .notice(Level::Info, format!("{:<18}{about}", name.trim_end()));
+                let mut entry = listing::Entry::new(
+                    "commands",
+                    format!("{name} {argument}").trim_end(),
+                    *about,
+                );
+                if argument.is_empty() {
+                    entry = entry.run(listing::Act::Command((*name).to_owned()));
+                }
+                entries.push(entry);
             }
-            self.view.notice(
-                Level::Info,
-                "Enter sends (while the agent works, before its next step) · Shift+Enter inserts a line · @ picks a file · \
-                 Tab completes · wheel or Page Up/Down scrolls the transcript · Esc or Ctrl-C stops the agent · Ctrl-D or Ctrl-C twice quits · Up and Down recall what \
-                 you sent · on an empty composer, ← → step through the session and its subagents, ↓ selects one in the agents strip (t there: the background tasks), Esc goes back · \
-                 Ctrl-B shows or hides the sidebar · \
-                 with --logs, click logs (or Ctrl-L) for the log",
-            );
+            let reach = format!("{} keys · {} commands", listing::KEYS.len(), COMMANDS.len());
+            self.listing = Some(listing::Listing::new("keys", reach, entries));
             return;
         }
         if command == "/sidebar" {
@@ -1874,8 +1946,12 @@ impl App {
             return;
         }
         if command == "/status" {
-            let details = self.status();
-            self.view.notice(Level::Info, details);
+            let entries = self
+                .status()
+                .into_iter()
+                .map(|(name, value)| listing::Entry::new("status", name, value))
+                .collect();
+            self.listing = Some(listing::Listing::new("status", self.model.clone(), entries));
             return;
         }
         if command == "/connect" && self.ready.is_some() && !self.view.is_busy() {
@@ -1928,23 +2004,36 @@ impl App {
         }
         if command == "/rules" {
             let rules = ready.policy.list();
-            if rules.is_empty() {
-                self.view.notice(Level::Info, "no rules yet");
-            }
-            for (rule, decision) in rules {
-                self.view.notice(
-                    Level::Info,
-                    format!("{:<6} {rule}", format!("{decision:?}").to_lowercase()),
-                );
-            }
-            self.view.notice(
-                Level::Info,
+            let count = rules.len();
+            let mut entries: Vec<listing::Entry> = rules
+                .into_iter()
+                .map(|(rule, decision)| {
+                    listing::Entry::new(
+                        "rules",
+                        format!("{decision:?}").to_lowercase(),
+                        rule.to_string(),
+                    )
+                })
+                .collect();
+            entries.push(listing::Entry::new(
+                "where",
+                "yours",
+                format!("[rules] in {}", ready.config_path.display()),
+            ));
+            entries.push(listing::Entry::new(
+                "where",
+                "workspace",
                 format!(
-                    "rules: [rules] in {} (yours) and in {} (workspace: ask and deny only)",
-                    ready.config_path.display(),
+                    "[rules] in {}: ask and deny only",
                     crate::paths::PROJECT_CONFIG
                 ),
-            );
+            ));
+            let reach = match count {
+                0 => "no rules yet".to_owned(),
+                1 => "1 rule".to_owned(),
+                n => format!("{n} rules"),
+            };
+            self.listing = Some(listing::Listing::new("rules", reach, entries));
             return;
         }
         if self.view.is_busy() {
@@ -2017,6 +2106,7 @@ impl App {
                             .notice(Level::Info, "No sessions in this directory yet");
                     } else {
                         self.resume_pick = Some(0);
+                        self.resume_query.clear();
                     }
                 }
             },
@@ -2542,36 +2632,101 @@ impl App {
         }
     }
 
-    fn status(&self) -> String {
-        let mut parts = vec![format!("{} · {} effort", self.model, self.effort_label())];
+    /// The palette over everything (Ctrl-K), or narrowed to one kind of it.
+    fn open_everything(&mut self, narrowed: Option<&str>) {
+        let mut entries = Vec::new();
+        let current = self.ready.as_ref().map(|ready| ready.session.id().clone());
+        for session in &self.sessions {
+            let mut facts = ago(session.updated);
+            if current.as_ref() == Some(&session.id) {
+                facts.push_str(" · current");
+            }
+            entries.push(
+                listing::Entry::new(
+                    "sessions",
+                    session
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| session.id.to_string()),
+                    session.id.to_string(),
+                )
+                .facts(facts)
+                .run(listing::Act::Resume(session.id.to_string())),
+            );
+        }
+        if let Some(ready) = &self.ready {
+            for model in &ready.models {
+                let now = model.slug == self.model;
+                entries.push(
+                    listing::Entry::new("models", model.slug.clone(), "")
+                        .facts(if now { "now" } else { "" })
+                        .run(listing::Act::Model(model.slug.clone())),
+                );
+            }
+            for skill in ready.skills.for_user() {
+                entries.push(
+                    listing::Entry::new("skills", skill.name.clone(), skill.description.clone())
+                        .run(listing::Act::Insert(format!("/skill:{} ", skill.name))),
+                );
+            }
+            for server in &ready.servers {
+                let (_, _, words) = mcp::state(server);
+                entries.push(
+                    listing::Entry::new("servers", server.name.clone(), words)
+                        .run(listing::Act::Command("/mcp".into())),
+                );
+            }
+        }
+        for (name, argument, about) in COMMANDS {
+            let act = match argument.is_empty() {
+                true => listing::Act::Command((*name).to_owned()),
+                false => listing::Act::Insert(format!("{name} ")),
+            };
+            entries.push(
+                listing::Entry::new("commands", format!("{name} {argument}").trim_end(), *about)
+                    .run(act),
+            );
+        }
+        for (key, what) in listing::KEYS {
+            entries.push(listing::Entry::new("keys", key, what));
+        }
+        self.listing = Some(listing::Listing::everything(entries, narrowed));
+    }
+
+    /// The session's state, a row each: what, and its value.
+    fn status(&self) -> Vec<(String, String)> {
+        let mut rows = vec![(
+            "model".to_owned(),
+            format!("{} · {} effort", self.model, self.effort_label()),
+        )];
         match self.context {
-            Some((used, Some(window))) => parts.push(format!(
-                "context {}% {}/{}",
-                used * 100 / u64::from(window).max(1),
-                tokens(used),
-                tokens(window.into())
+            Some((used, Some(window))) => rows.push((
+                "context".into(),
+                format!(
+                    "{}% · {} of {}",
+                    used * 100 / u64::from(window).max(1),
+                    tokens(used),
+                    tokens(window.into())
+                ),
             )),
-            Some((used, None)) => parts.push(format!("context {}", tokens(used))),
+            Some((used, None)) => rows.push(("context".into(), tokens(used))),
             None => {}
         }
         if let Some(ready) = &self.ready {
-            parts.push(format!("session {}", ready.session.id().as_str()));
-            parts.push(ready.sandbox.clone());
+            rows.push(("session".into(), ready.session.id().as_str().to_owned()));
+            rows.push(("sandbox".into(), ready.sandbox.clone()));
             for path in &ready.files {
-                parts.push(format!("instructions from {}", path.display()));
+                rows.push(("instructions".into(), path.display().to_string()));
             }
             if !ready.skills.is_empty() {
-                parts.push(format!("skills: {}", ready.skills.names().join(", ")));
+                rows.push(("skills".into(), ready.skills.names().join(", ")));
             }
-            parts.push(ready.connection.label().into());
+            rows.push(("plan".into(), ready.connection.label().into()));
             if matches!(ready.connection, Connection::ChatGpt(_)) {
-                parts.push(format!(
-                    "Manage usage: {}",
-                    manifatura::auth::openai::USAGE_URL
-                ));
+                rows.push(("usage".into(), manifatura::auth::openai::USAGE_URL.into()));
             }
         }
-        parts.join("\n")
+        rows
     }
 }
 
@@ -2877,9 +3032,12 @@ mod tests {
         assert!(app.strip.is_none());
         term.draw(|f| app.draw(f)).unwrap();
         let screen = term.backend().to_string();
-        assert!(screen.contains("Background tasks"), "{screen}");
         assert!(
-            screen.contains("explore subagent") && screen.contains("running"),
+            screen.contains("tasks") && screen.contains("RUNNING"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("explore") && screen.contains("running"),
             "{screen}"
         );
         assert_eq!(app.task_rows.len(), 1);
@@ -3168,7 +3326,7 @@ mod tests {
         term.draw(|f| app.draw(f)).unwrap();
         let rendered = term.backend().to_string();
         assert!(
-            rendered.contains("› Fix the login redirect")
+            rendered.contains("Fix the login redirect")
                 && rendered.contains("session-10")
                 && !rendered.contains("session-00"),
             "{rendered}"

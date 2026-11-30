@@ -74,6 +74,8 @@ pub(crate) struct Tasks {
     pub(crate) selected: usize,
     pub(crate) open: Option<u32>,
     pub(crate) earlier: bool,
+    /// What is typed into the list's search.
+    pub(crate) query: String,
 }
 
 /// What a key or a click in the panel does.
@@ -203,6 +205,45 @@ impl App {
         list
     }
 
+    /// The rows the list shows: the panel's, or with a search, every task it matches, best first.
+    pub(super) fn tasks_found(&self) -> Vec<(Task, Vec<u32>)> {
+        let Some(tasks) = &self.tasks else {
+            return Vec::new();
+        };
+        if tasks.query.is_empty() {
+            return self
+                .panel_list(tasks.earlier)
+                .into_iter()
+                .map(|t| (t, Vec::new()))
+                .collect();
+        }
+        let all = self.task_list();
+        let texts: Vec<String> = all.iter().map(|t| self.task_text(t)).collect();
+        let mut found: Vec<(Task, Vec<u32>)> = super::palette::search(&tasks.query, &texts)
+            .into_iter()
+            .map(|(i, hits)| (all[i].clone(), hits))
+            .collect();
+        // Running first, then finished, best first within each.
+        found.sort_by_key(|(task, _)| self.task_finished(task));
+        found
+    }
+
+    /// What the search matches a task by: its name, then its kind.
+    fn task_text(&self, task: &Task) -> String {
+        match task {
+            Task::Command(p) => format!(
+                "{}\tcommand {}",
+                p.command.lines().next().unwrap_or_default(),
+                p.id
+            ),
+            Task::Subagent(i) => {
+                let child = &self.children[*i];
+                format!("{}\t{}", child.label, child.agent)
+            }
+            Task::Earlier(_) => String::new(),
+        }
+    }
+
     /// The tasks still running, for the footer.
     pub(super) fn running_tasks(&self) -> usize {
         self.background.len()
@@ -213,55 +254,61 @@ impl App {
                 .count()
     }
 
-    /// Opens the panel, or says there is nothing in it.
+    /// Opens the list; empty, it says so.
     pub(super) fn open_tasks(&mut self) {
-        if self.task_list().is_empty() {
-            self.view
-                .notice(Level::Info, "no background commands or subagents");
-        } else {
-            self.tasks = Some(Tasks::default());
-        }
+        self.tasks = Some(Tasks::default());
     }
 
     pub(super) fn tasks_key(&mut self, key: KeyEvent) -> Action {
-        let list = self.panel_list(self.tasks.as_ref().is_some_and(|t| t.earlier));
+        let list: Vec<Task> = self.tasks_found().into_iter().map(|(t, _)| t).collect();
         let Some(tasks) = &mut self.tasks else {
             return Action::Nothing;
         };
-        let ctrl_c =
-            key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let ctrl_c = ctrl && key.code == KeyCode::Char('c');
+        let stop = ctrl && key.code == KeyCode::Char('d');
         if let Some(id) = tasks.open {
             return match key.code {
                 _ if ctrl_c => Action::Close,
+                _ if stop => Action::Kill(id),
                 KeyCode::Esc | KeyCode::Left | KeyCode::Backspace => {
                     tasks.open = None;
                     Action::Nothing
                 }
-                KeyCode::Char('k') | KeyCode::Char('x') => Action::Kill(id),
                 _ => Action::Nothing,
             };
         }
-        if list.is_empty() {
-            return Action::Close;
-        }
-        tasks.selected = tasks.selected.min(list.len() - 1);
+        tasks.selected = tasks.selected.min(list.len().saturating_sub(1));
         match key.code {
             _ if ctrl_c => Action::Close,
+            _ if stop => match list.get(tasks.selected) {
+                Some(Task::Command(p)) if p.exit.is_none() => Action::Kill(p.id),
+                _ => Action::Nothing,
+            },
+            KeyCode::Esc if !tasks.query.is_empty() => {
+                tasks.query.clear();
+                tasks.selected = 0;
+                Action::Nothing
+            }
             KeyCode::Esc => Action::Close,
             KeyCode::Up => {
                 tasks.selected = tasks.selected.saturating_sub(1);
                 Action::Nothing
             }
             KeyCode::Down => {
-                tasks.selected = (tasks.selected + 1).min(list.len() - 1);
+                tasks.selected = (tasks.selected + 1).min(list.len().saturating_sub(1));
                 Action::Nothing
             }
-            KeyCode::Enter | KeyCode::Right => Self::choose(tasks, &list[tasks.selected]),
-            KeyCode::Char('k') | KeyCode::Char('x') => match &list[tasks.selected] {
-                Task::Command(p) if p.exit.is_none() => Action::Kill(p.id),
-                _ => Action::Nothing,
+            KeyCode::Enter | KeyCode::Right => match list.get(tasks.selected) {
+                Some(task) => Self::choose(tasks, task),
+                None => Action::Nothing,
             },
-            _ => Action::Nothing,
+            _ => {
+                if super::palette::typed(&mut tasks.query, &key) {
+                    tasks.selected = 0;
+                }
+                Action::Nothing
+            }
         }
     }
 
@@ -281,7 +328,7 @@ impl App {
 
     /// A click on row `row` of the panel: it opens, as Enter would.
     pub(super) fn tasks_click(&mut self, row: usize) -> Action {
-        let list = self.panel_list(self.tasks.as_ref().is_some_and(|t| t.earlier));
+        let list: Vec<Task> = self.tasks_found().into_iter().map(|(t, _)| t).collect();
         let Some(tasks) = &mut self.tasks else {
             return Action::Nothing;
         };
@@ -301,9 +348,9 @@ impl App {
                 .max(limit)
                 .min(height.saturating_sub(2).max(1))
         } else {
-            let list = self.panel_list(tasks.earlier);
-            let divider = usize::from(self.has_divider(&list));
-            (list.len() + divider + 2).min(usize::from(limit)) as u16
+            let _ = (tasks, limit);
+            let list = (height * 2 / 3).max(6).min(height.saturating_sub(2).max(1));
+            self.tasks_list(usize::from(list), list.into()).0.len() as u16
         }
     }
 
@@ -312,8 +359,7 @@ impl App {
         let Some(tasks) = &self.tasks else { return };
         let width = usize::from(area.width);
         let height = usize::from(area.height);
-        let list = self.panel_list(tasks.earlier);
-        let divider = self.has_divider(&list);
+        let list = self.task_list();
         let mut rows: Vec<Line<'static>> = Vec::new();
         let open = tasks.open.and_then(|id| {
             list.iter().find_map(|task| match task {
@@ -348,7 +394,11 @@ impl App {
                 for line in output {
                     rows.push(Line::raw(clip(&format!("  {line}"), width)));
                 }
-                let stop = if p.exit.is_none() { "k stop · " } else { "" };
+                let stop = if p.exit.is_none() {
+                    "Ctrl-D stop · "
+                } else {
+                    ""
+                };
                 rows.truncate(height.saturating_sub(1));
                 rows.push(Line::styled(format!("{stop}Esc back"), dim()));
             }
@@ -357,69 +407,11 @@ impl App {
                 rows.push(Line::styled("Esc back", dim()));
             }
             None => {
-                rows.push(Line::styled("Background tasks", accent()));
-                let count = height.saturating_sub(2 + usize::from(divider)).max(1);
-                let selected = tasks.selected.min(list.len().saturating_sub(1));
-                let first = (selected + 1).saturating_sub(count);
-                for (i, task) in list.iter().enumerate().skip(first).take(count) {
-                    let first_finished = divider
-                        && self.task_finished(task)
-                        && (i == 0 || !self.task_finished(&list[i - 1]));
-                    if first_finished {
-                        rows.push(Line::styled("  finished", dim()));
-                    }
-                    let (mark, style) = if i == selected {
-                        ("› ", accent())
-                    } else {
-                        ("  ", Style::new())
-                    };
-                    let (name, state, what, outside) = match task {
-                        Task::Command(p) => (
-                            format!("command {}", p.id),
-                            command_state(p),
-                            p.command.clone(),
-                            p.escalated,
-                        ),
-                        Task::Subagent(c) => {
-                            let child = &self.children[*c];
-                            (
-                                format!("{} subagent", child.agent),
-                                child.state(),
-                                child.label.clone(),
-                                false,
-                            )
-                        }
-                        Task::Earlier(n) => {
-                            rows.push(Line::from(vec![
-                                Span::styled(mark, style),
-                                Span::styled(format!("⋯ {n} earlier · Enter shows them"), dim()),
-                            ]));
-                            self.task_rows.push((area.y + (rows.len() - 1) as u16, i));
-                            continue;
-                        }
-                    };
-                    let state_style = if state.starts_with("running") {
-                        super::theme::ok()
-                    } else {
-                        dim()
-                    };
-                    let head = format!("{name:<16} ");
-                    let state = format!("{state:<12} ");
-                    let note = if outside { "  outside the sandbox" } else { "" };
-                    let room = width.saturating_sub(2 + head.len() + state.len() + note.len());
-                    rows.push(Line::from(vec![
-                        Span::styled(mark, style),
-                        Span::styled(head, style.add_modifier(Modifier::BOLD)),
-                        Span::styled(state, state_style),
-                        Span::styled(clip(what.lines().next().unwrap_or_default(), room), style),
-                        Span::styled(note, dim()),
-                    ]));
-                    self.task_rows.push((area.y + (rows.len() - 1) as u16, i));
+                let (lines, placed) = self.tasks_list(width, height);
+                for (line, row) in placed {
+                    self.task_rows.push((area.y + line as u16, row));
                 }
-                rows.push(Line::styled(
-                    "↑↓ select · Enter open · k stop · Esc close",
-                    dim(),
-                ));
+                rows = lines;
             }
         }
         rows.truncate(height);
@@ -441,10 +433,108 @@ impl App {
         }
     }
 
-    /// Whether the panel's list has running and finished tasks both, so a line parts them.
-    fn has_divider(&self, list: &[Task]) -> bool {
-        list.first().is_some_and(|t| !self.task_finished(t))
-            && list.last().is_some_and(|t| self.task_finished(t))
+    /// The list, in the palette, and which line each row is on.
+    fn tasks_list(&self, width: usize, height: usize) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
+        let theme = super::theme::theme();
+        let found = self.tasks_found();
+        let selected = self.tasks.as_ref().map_or(0, |t| t.selected);
+        let query = self.tasks.as_ref().map_or("", |t| t.query.as_str());
+        let running = super::theme::ok();
+        let rows: Vec<super::palette::Row> = found
+            .iter()
+            .map(|(task, hits)| {
+                let group = Some(
+                    if self.task_finished(task) {
+                        "finished"
+                    } else {
+                        "running"
+                    }
+                    .to_owned(),
+                );
+                match task {
+                    Task::Command(p) => {
+                        let mark = match p.exit {
+                            None => Span::styled("⠋", running),
+                            Some(0) => Span::styled("✓", running),
+                            Some(_) => Span::styled("✗", super::theme::error()),
+                        };
+                        super::palette::Row {
+                            group,
+                            mark: Some(mark),
+                            name: p.command.lines().next().unwrap_or_default().to_owned(),
+                            hits: hits.clone(),
+                            rest: vec![
+                                Span::styled(format!("{:<14}", format!("command {}", p.id)), dim()),
+                                Span::raw(command_state(p)),
+                            ],
+                            facts: if p.escalated {
+                                "outside the sandbox".into()
+                            } else {
+                                String::new()
+                            },
+                        }
+                    }
+                    Task::Subagent(i) => {
+                        let child = &self.children[*i];
+                        let mark = match child.finished {
+                            None => Span::styled("⠋", running),
+                            Some((_, Outcome::Completed)) => Span::styled("✓", running),
+                            Some((_, Outcome::Aborted)) => Span::styled("○", dim()),
+                            Some(_) => Span::styled("✗", super::theme::error()),
+                        };
+                        super::palette::Row {
+                            group,
+                            mark: Some(mark),
+                            name: child.label.clone(),
+                            hits: hits.clone(),
+                            rest: vec![
+                                Span::styled(
+                                    format!("{:<14}", child.agent),
+                                    Style::new().fg(theme.agent),
+                                ),
+                                Span::raw(child.state()),
+                            ],
+                            facts: if child.finished.is_none() {
+                                child.doing.clone()
+                            } else {
+                                String::new()
+                            },
+                        }
+                    }
+                    Task::Earlier(n) => super::palette::Row {
+                        group,
+                        name: format!("⋯ {n} earlier"),
+                        rest: vec![Span::styled("Enter shows them", dim())],
+                        ..super::palette::Row::default()
+                    },
+                }
+            })
+            .collect();
+        let live = self.running_tasks();
+        let done = self.task_list().len() - live.min(self.task_list().len());
+        super::palette::List {
+            scope: "tasks",
+            query,
+            searches: true,
+            reach: format!("{live} running · {done} finished"),
+            header: None,
+            rows: &rows,
+            selected: selected.min(rows.len().saturating_sub(1)),
+            name_width: (width / 3).clamp(16, 60),
+            detail: None,
+            keys: &[
+                ("↑↓", "move"),
+                ("Enter", "open"),
+                ("Ctrl-D", "stop"),
+                ("Esc", "close"),
+            ],
+            empty: if query.is_empty() {
+                "No background commands or subagents".into()
+            } else {
+                format!("No task matches \"{query}\"")
+            },
+        }
+        .layout(width, height)
     }
 
     /// Shows session `target` (`None` for this one, else one of its subagents) in place of the one shown: the

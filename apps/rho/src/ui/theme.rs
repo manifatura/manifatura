@@ -281,11 +281,6 @@ pub(crate) fn agent() -> Style {
     fg(theme().agent)
 }
 
-/// The selected row of a list.
-pub(crate) fn selected() -> Style {
-    Style::new().bg(theme().select)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

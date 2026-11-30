@@ -1,13 +1,12 @@
-//! The rewind picker: one of your earlier messages, then what to put back as it was before it: the files, the
-//! conversation, or both.
+//! The rewind picker, in the palette: one of your earlier messages (typing searches them), then what to put back
+//! as it was before it: the files, the conversation, or both.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 
-use super::view::{accent, clip, dim};
+use super::palette;
 
 /// A message to go back to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,9 +49,11 @@ pub(crate) enum Outcome {
 pub(crate) struct Rewind {
     /// Newest first.
     points: Vec<Point>,
+    /// The point selected, by its index in `points`.
     selected: usize,
     /// The point chosen, and the option highlighted.
     choosing: Option<usize>,
+    query: String,
 }
 
 impl Rewind {
@@ -62,7 +63,18 @@ impl Rewind {
             points,
             selected: 0,
             choosing: None,
+            query: String::new(),
         }
+    }
+
+    /// The messages the search matches, best first.
+    fn found(&self) -> Vec<(usize, Vec<u32>)> {
+        let texts: Vec<String> = self
+            .points
+            .iter()
+            .map(|p| p.text.lines().next().unwrap_or_default().to_owned())
+            .collect();
+        palette::search(&self.query, &texts)
     }
 
     fn options(&self) -> Vec<Restore> {
@@ -78,23 +90,42 @@ impl Rewind {
         }
         let ctrl_c =
             key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+        let found = self.found();
+        let at = found.iter().position(|(i, _)| *i == self.selected);
         match (self.choosing, key.code) {
             (_, _) if ctrl_c => Some(Outcome::Cancel),
+            (None, KeyCode::Esc) if !self.query.is_empty() => {
+                self.query.clear();
+                None
+            }
             (None, KeyCode::Esc) => Some(Outcome::Cancel),
-            (Some(_), KeyCode::Esc) => {
+            (Some(_), KeyCode::Esc | KeyCode::Left) => {
                 self.choosing = None;
                 None
             }
             (None, KeyCode::Up) => {
-                self.selected = self.selected.saturating_sub(1);
+                if let Some(&(i, _)) = at.and_then(|at| found.get(at.saturating_sub(1))) {
+                    self.selected = i;
+                }
                 None
             }
             (None, KeyCode::Down) => {
-                self.selected = (self.selected + 1).min(self.points.len().saturating_sub(1));
+                let next = at.map_or(0, |at| (at + 1).min(found.len().saturating_sub(1)));
+                if let Some(&(i, _)) = found.get(next) {
+                    self.selected = i;
+                }
                 None
             }
-            (None, KeyCode::Enter) => {
+            (None, KeyCode::Enter) if at.is_some() => {
                 self.choosing = Some(0);
+                None
+            }
+            (None, _) => {
+                if palette::typed(&mut self.query, &key)
+                    && let Some(&(i, _)) = self.found().first()
+                {
+                    self.selected = i;
+                }
                 None
             }
             (Some(i), KeyCode::Up) => {
@@ -115,32 +146,47 @@ impl Rewind {
 
     fn lines(&self, width: u16, height: u16) -> Vec<Line<'static>> {
         let (width, height) = (usize::from(width), usize::from(height));
-        let mut rows = Vec::new();
         match self.choosing {
             None => {
-                rows.push(Line::styled("Rewind to before a message", accent()));
-                let count = height.saturating_sub(2).max(1);
-                let first = (self.selected + 1).saturating_sub(count);
-                for (i, p) in self.points.iter().enumerate().skip(first).take(count) {
-                    let (mark, style) = if i == self.selected {
-                        ("› ", accent())
-                    } else {
-                        ("  ", Style::new())
-                    };
-                    let files = if p.tree.is_some() {
-                        ""
-                    } else {
-                        "  (no snapshot of the files)"
-                    };
-                    let text = p.text.lines().next().unwrap_or_default();
-                    let room = width.saturating_sub(2 + files.len());
-                    rows.push(Line::from(vec![
-                        ratatui::text::Span::styled(mark, style),
-                        ratatui::text::Span::styled(clip(text, room), style),
-                        ratatui::text::Span::styled(files, dim()),
-                    ]));
+                let found = self.found();
+                let rows: Vec<palette::Row> = found
+                    .iter()
+                    .map(|(i, hits)| {
+                        let p = &self.points[*i];
+                        palette::Row {
+                            name: p.text.lines().next().unwrap_or_default().to_owned(),
+                            hits: hits.clone(),
+                            facts: if p.tree.is_some() {
+                                String::new()
+                            } else {
+                                "no snapshot of the files".into()
+                            },
+                            ..palette::Row::default()
+                        }
+                    })
+                    .collect();
+                let selected = found
+                    .iter()
+                    .position(|(i, _)| *i == self.selected)
+                    .unwrap_or(0);
+                palette::List {
+                    scope: "rewind",
+                    query: &self.query,
+                    searches: true,
+                    reach: format!(
+                        "{} of {} messages · newest first",
+                        rows.len(),
+                        self.points.len()
+                    ),
+                    header: None,
+                    rows: &rows,
+                    selected,
+                    name_width: width.saturating_sub(34),
+                    detail: None,
+                    keys: &[("↑↓", "move"), ("Enter", "choose"), ("Esc", "close")],
+                    empty: format!("No message matches \"{}\"", self.query),
                 }
-                rows.push(Line::styled("↑↓ select · Enter choose · Esc cancel", dim()));
+                .lines(width, height)
             }
             Some(chosen) => {
                 let text = self.points[self.selected]
@@ -149,23 +195,35 @@ impl Rewind {
                     .next()
                     .unwrap_or_default()
                     .to_owned();
-                rows.push(Line::styled(
-                    clip(&format!("Before: {text}"), width),
-                    Style::new().add_modifier(Modifier::BOLD),
-                ));
-                for (i, option) in self.options().into_iter().enumerate() {
-                    let (mark, style) = if i == chosen {
-                        ("› ", accent())
-                    } else {
-                        ("  ", Style::new())
-                    };
-                    rows.push(Line::styled(format!("{mark}{}", option.label()), style));
+                let rows: Vec<palette::Row> = self
+                    .options()
+                    .into_iter()
+                    .map(|option| palette::Row {
+                        name: option.label().to_owned(),
+                        ..palette::Row::default()
+                    })
+                    .collect();
+                palette::List {
+                    scope: "rewind ›",
+                    query: "",
+                    searches: false,
+                    reach: String::new(),
+                    header: Some(format!("before: {text}")),
+                    rows: &rows,
+                    selected: chosen,
+                    name_width: 40,
+                    detail: None,
+                    keys: &[
+                        ("↑↓", "move"),
+                        ("Enter", "rewind"),
+                        ("←", "back to the messages"),
+                        ("Esc", "back"),
+                    ],
+                    empty: String::new(),
                 }
-                rows.push(Line::styled("↑↓ select · Enter restore · Esc back", dim()));
+                .lines(width, height)
             }
         }
-        rows.truncate(height);
-        rows
     }
 
     pub(super) fn height(&self, width: u16, limit: u16) -> u16 {
@@ -207,12 +265,12 @@ mod tests {
         let key = |code| KeyEvent::from(code);
         assert_eq!(rw.key(key(KeyCode::Down)), None);
         let rows: Vec<String> = rw.lines(60, 8).iter().map(Line::to_string).collect();
-        assert_eq!(rows[2], "› message a");
+        assert!(rows[2].starts_with("▎   message a"), "{rows:?}");
         assert_eq!(rw.key(key(KeyCode::Enter)), None);
         assert_eq!(rw.key(key(KeyCode::Down)), None);
         assert_eq!(rw.key(key(KeyCode::Down)), None);
         let rows: Vec<String> = rw.lines(60, 8).iter().map(Line::to_string).collect();
-        assert_eq!(rows[3], "› Restore the code only");
+        assert!(rows[4].starts_with("▎   Restore the code only"), "{rows:?}");
         assert_eq!(
             rw.key(key(KeyCode::Enter)),
             Some(Outcome::Go(point("a", Some("t1")), Restore::Code))
@@ -226,7 +284,10 @@ mod tests {
     fn without_a_snapshot_only_the_conversation_goes_back() {
         let mut rw = Rewind::new(vec![point("a", None)]);
         let rows: Vec<String> = rw.lines(70, 8).iter().map(Line::to_string).collect();
-        assert!(rows[1].ends_with("(no snapshot of the files)"), "{rows:?}");
+        assert!(
+            rows[1].trim_end().ends_with("no snapshot of the files"),
+            "{rows:?}"
+        );
         rw.key(KeyEvent::from(KeyCode::Enter));
         rw.key(KeyEvent::from(KeyCode::Down));
         assert_eq!(

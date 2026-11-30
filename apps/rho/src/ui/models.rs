@@ -1,7 +1,7 @@
-//! The `/models` grid: the plan's models down, their efforts across, each model's default marked `◎` and the
-//! session's `●`. ↑↓ move between models, and a model moved to starts at its default effort (the current one keeps
-//! the session's); ←→ change the effort; Enter uses both, for this session and the ones started after; Esc closes
-//! without changing anything.
+//! The `/models` list, in the palette: the plan's models, a row each with its efforts, the session's model marked
+//! `●` and each model's default in bright. Typing searches; ↑↓ move between models, and a model moved to starts at
+//! its default effort (the current one keeps the session's); ←→ change the effort; Enter uses both, for this
+//! session and the ones started after; Esc clears the search, then closes without changing anything.
 
 use crate::provider::Model;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -11,9 +11,10 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::theme::selected;
-use super::view::{accent, clip, dim};
+use super::palette;
+use super::theme::{dim, theme};
 use crate::agent::{effort_label, efforts, fit_effort};
+use ratatui::style::Modifier;
 
 /// What a key did.
 #[derive(Debug, PartialEq, Eq)]
@@ -29,9 +30,11 @@ pub(crate) struct ModelPicker {
     models: Vec<Model>,
     /// The session's model and effort when the list opened.
     current: (String, Option<Effort>),
+    /// The selected model, by its index in `models`.
     selected: usize,
     /// The effort the selected model would run at.
     effort: Option<Effort>,
+    query: String,
 }
 
 impl ModelPicker {
@@ -43,6 +46,7 @@ impl ModelPicker {
             current: (model.to_owned(), effort),
             selected,
             effort: None,
+            query: String::new(),
         };
         picker.select(selected);
         picker
@@ -99,30 +103,56 @@ impl ModelPicker {
         self.effort = Some(levels[next].0);
     }
 
+    /// The models the search matches, best first, with where their names matched.
+    fn found(&self) -> Vec<(usize, Vec<u32>)> {
+        let texts: Vec<String> = self.models.iter().map(|m| m.slug.clone()).collect();
+        palette::search(&self.query, &texts)
+    }
+
     pub(crate) fn key(&mut self, key: KeyEvent) -> Option<Outcome> {
         if key.kind == KeyEventKind::Release || self.models.is_empty() {
             return (key.code == KeyCode::Esc).then_some(Outcome::Cancel);
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let found = self.found();
+        let at = found.iter().position(|(i, _)| *i == self.selected);
         match key.code {
+            KeyCode::Esc if !self.query.is_empty() => {
+                self.query.clear();
+            }
             KeyCode::Esc => return Some(Outcome::Cancel),
             KeyCode::Char('c') if ctrl => return Some(Outcome::Cancel),
-            KeyCode::Enter => {
+            KeyCode::Enter if at.is_some() => {
                 return Some(Outcome::Choose(
                     self.models[self.selected].slug.clone(),
                     self.effort,
                 ));
             }
-            KeyCode::Up => self.select(self.selected.saturating_sub(1)),
-            KeyCode::Down => self.select((self.selected + 1).min(self.models.len() - 1)),
+            KeyCode::Up => {
+                if let Some(&(i, _)) = at.and_then(|at| found.get(at.saturating_sub(1))) {
+                    self.select(i);
+                }
+            }
+            KeyCode::Down => {
+                let next = at.map_or(0, |at| (at + 1).min(found.len().saturating_sub(1)));
+                if let Some(&(i, _)) = found.get(next) {
+                    self.select(i);
+                }
+            }
             KeyCode::Left => self.step(-1),
             KeyCode::Right => self.step(1),
-            _ => {}
+            _ => {
+                if palette::typed(&mut self.query, &key)
+                    && let Some(&(i, _)) = self.found().first()
+                {
+                    self.select(i);
+                }
+            }
         }
         None
     }
 
-    /// The efforts any model has, from the least: the grid's columns.
+    /// The efforts any model has, from the least: the rows' columns.
     fn columns(&self) -> Vec<Effort> {
         Effort::ALL
             .into_iter()
@@ -136,97 +166,116 @@ impl ModelPicker {
 
     fn lines(&self, width: u16, height: u16) -> Vec<Line<'static>> {
         let (width, height) = (usize::from(width), usize::from(height));
+        let theme = theme();
         let columns = self.columns();
-        let slug_width = self
+        let cell = columns
+            .iter()
+            .map(|e| effort_label(Some(*e)).len() + 3)
+            .max()
+            .unwrap_or(4);
+        let name_width = self
             .models
             .iter()
             .map(|m| m.slug.chars().count())
             .max()
             .unwrap_or(0)
             .clamp(8, 28);
-        // Each effort a column wide enough for its name.
-        let cell = columns
+        let found = self.found();
+        let rows: Vec<palette::Row> = found
             .iter()
-            .map(|e| effort_label(Some(*e)).len() + 2)
-            .max()
-            .unwrap_or(4)
-            .max(5);
-        let centred = |text: &str| format!("{text:^cell$}");
-        let mut rows = vec![Line::from(vec![
-            Span::styled(self.title, accent()),
-            Span::styled(
-                format!(
-                    " · now {} at {}",
-                    self.current.0,
-                    effort_label(self.current.1)
-                ),
-                dim(),
-            ),
-        ])];
-        let mut heading = vec![Span::raw(" ".repeat(4 + slug_width))];
-        for effort in &columns {
-            heading.push(Span::styled(centred(&effort_label(Some(*effort))), dim()));
-        }
-        rows.push(Line::from(heading));
-        // The selected effort's description, under the grid.
-        let about = self
+            .map(|(i, hits)| {
+                let model = &self.models[*i];
+                let chosen = *i == self.selected;
+                let now = model.slug == self.current.0;
+                let offered = efforts(&self.models, &model.slug);
+                let mut rest = Vec::new();
+                for effort in &columns {
+                    let label = effort_label(Some(*effort));
+                    let (text, style) = if !offered.iter().any(|(e, _)| e == effort) {
+                        (String::new(), Style::new())
+                    } else if chosen && self.effort == Some(*effort) {
+                        (
+                            format!("‹{label}›"),
+                            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                        )
+                    } else if model.default_effort == Some(*effort) {
+                        (label, Style::new().fg(theme.bright))
+                    } else {
+                        (label, dim())
+                    };
+                    rest.push(Span::styled(format!("{text:<cell$}"), style));
+                }
+                let facts = match (now, self.current.1) {
+                    (true, effort) => format!("now · {}", effort_label(effort)),
+                    (false, _) => String::new(),
+                };
+                palette::Row {
+                    mark: now.then(|| Span::styled("●", Style::new().fg(theme.ok))),
+                    name: model.slug.clone(),
+                    hits: hits.clone(),
+                    rest,
+                    facts,
+                    ..palette::Row::default()
+                }
+            })
+            .collect();
+        let selected = found
+            .iter()
+            .position(|(i, _)| *i == self.selected)
+            .unwrap_or(0);
+        // The selected effort's description, under the list.
+        let detail = self
             .levels()
             .into_iter()
             .find(|(e, _)| Some(*e) == self.effort)
-            .map(|(e, about)| (effort_label(Some(e)), about))
-            .filter(|(_, about)| !about.is_empty());
-        let count = height
-            .saturating_sub(4 + usize::from(about.is_some()))
-            .max(1);
-        let first = (self.selected + 1).saturating_sub(count);
-        for (at, model) in self.models.iter().enumerate().skip(first).take(count) {
-            let chosen = at == self.selected;
-            let offered = efforts(&self.models, &model.slug);
-            let now = model.slug == self.current.0;
-            let mut spans = vec![
-                Span::styled(if chosen { "› " } else { "  " }, accent()),
-                Span::styled(if now { "● " } else { "  " }, accent()),
-                Span::styled(
-                    format!("{:<slug_width$}", clip(&model.slug, slug_width)),
-                    if chosen { accent() } else { Style::new() },
-                ),
-            ];
-            for effort in &columns {
-                let mark = if !offered.iter().any(|(e, _)| e == effort) {
-                    " "
-                } else if now && self.current.1 == Some(*effort) {
-                    "●"
-                } else if model.default_effort == Some(*effort) {
-                    "◎"
-                } else {
-                    "○"
-                };
-                if chosen && self.effort == Some(*effort) {
-                    spans.push(Span::styled(centred(&format!("[{mark}]")), accent()));
-                } else {
-                    spans.push(Span::styled(centred(mark), dim()));
-                }
-            }
-            let mut line = Line::from(spans);
-            if chosen {
-                line = line.style(selected());
-            }
-            rows.push(line);
-        }
-        if let Some((name, about)) = about {
-            rows.push(Line::from(vec![
-                Span::raw(format!("  {name}: ")),
-                Span::styled(clip(&about, width.saturating_sub(name.len() + 4)), dim()),
-            ]));
-        }
-        let hint = if self.models.len() > 1 {
-            "◎ its default · ● now · ↑↓ model, at its default · ←→ effort · Enter here and for new sessions · Esc"
+            .filter(|(_, about)| !about.is_empty())
+            .map(|(e, about)| {
+                Line::from(vec![
+                    Span::styled(
+                        format!("{} ", effort_label(Some(e))),
+                        Style::new().fg(theme.bright),
+                    ),
+                    Span::styled(about, dim()),
+                ])
+            });
+        let mut header = format!("  {:<name_width$}  ", "MODEL");
+        header.push_str("EFFORT · bright: the model's default");
+        let keys: &[(&str, &str)] = if self.models.len() > 1 {
+            &[
+                ("↑↓", "move"),
+                ("←→", "effort"),
+                ("Enter", "switch, here and for new sessions"),
+                ("Esc", "close"),
+            ]
         } else {
-            "◎ the model's default · ● now · ←→ effort · Enter here and for new sessions · Esc"
+            &[
+                ("←→", "effort"),
+                ("Enter", "switch, here and for new sessions"),
+                ("Esc", "close"),
+            ]
         };
-        rows.push(Line::styled(clip(hint, width), dim()));
-        rows.truncate(height);
-        rows
+        palette::List {
+            scope: if self.title == "Effort" {
+                "effort"
+            } else {
+                "models"
+            },
+            query: &self.query,
+            searches: self.models.len() > 1,
+            reach: format!(
+                "{} of {} · this session and new ones",
+                rows.len(),
+                self.models.len()
+            ),
+            header: Some(header),
+            rows: &rows,
+            selected,
+            name_width,
+            detail,
+            keys,
+            empty: format!("No model matches \"{}\"", self.query),
+        }
+        .lines(width, height)
     }
 
     pub(super) fn height(&self, width: u16, limit: u16) -> u16 {
@@ -286,19 +335,24 @@ mod tests {
             Some(Outcome::Choose("b".into(), Some(Effort::Medium)))
         );
         let rows: Vec<String> = picker.lines(100, 10).iter().map(Line::to_string).collect();
-        // A column per effort; the session's cell, each default and the cursor marked.
+        // A row per model with its efforts; the session's model marked, the cursor's effort in ‹›.
         assert!(
-            rows[1].contains("low") && rows[1].contains("xhigh"),
+            rows[1].contains("MODEL") && rows[1].contains("EFFORT"),
             "{rows:?}"
         );
         assert!(
-            rows[2].starts_with("  ● a") && rows[2].contains("●") && rows[2].contains("◎"),
+            rows[2].contains("● a") && rows[2].contains("now · low"),
             "{rows:?}"
         );
         assert!(
-            rows[3].starts_with("›") && rows[3].contains("[○]"),
+            rows[3].contains("b") && rows[3].contains("‹medium›"),
             "{rows:?}"
         );
+        // Typing searches.
+        picker.key(key(KeyCode::Char('a')));
+        assert_eq!(picker.found().len(), 1);
+        picker.key(key(KeyCode::Esc));
+        assert!(picker.query.is_empty());
         assert_eq!(picker.key(key(KeyCode::Esc)), Some(Outcome::Cancel));
     }
 
@@ -307,7 +361,8 @@ mod tests {
         let key = |code| KeyEvent::from(code);
         let mut picker = ModelPicker::effort(&models(), "b", Some(Effort::High));
         let rows: Vec<String> = picker.lines(100, 10).iter().map(Line::to_string).collect();
-        assert!(rows[0].starts_with("Effort") && rows.len() == 4, "{rows:?}");
+        // One model: no search, its row alone.
+        assert!(rows.len() == 4 && rows[2].contains("‹high›"), "{rows:?}");
         picker.key(key(KeyCode::Down));
         picker.key(key(KeyCode::Left));
         assert_eq!(

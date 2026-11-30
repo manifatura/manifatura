@@ -31,8 +31,8 @@ Use `/models` to choose a model. ChatGPT lists your plan’s models. With an API
 
 `add`, `remove`, `enable` and `disable` edit `[mcp]` in your config and keep the rest of the file as it is. In a
 session, `/mcp` lists the servers the same way: Enter does what the selected one needs (lists a connected server's
-tools, opens the sign-in for one that asks, retries a failed one, turns on a disabled one), Space turns it off or
-on, `r` reconnects. A server that comes back while rho is idle is usable at once.
+tools, opens the sign-in for one that asks, retries a failed one, turns on a disabled one), ← → turn it off or
+on, Ctrl-R reconnects. A server that comes back while rho is idle is usable at once.
 
 For a pre-registered OAuth client, set the loopback port and path to match its registered URI. For example, `http://127.0.0.1:19876/mcp/oauth/callback` uses:
 
@@ -139,9 +139,15 @@ Use `/mcp grants` to see this workspace's grants and `/mcp revoke <grant-id>` to
 | `~/.local/share/rho/mcp-tokens.json` | The tokens of MCP servers signed in to, owner-only |
 | `~/.config/manifatura/chatgpt/rho.json` | The ChatGPT sign-in, owner-only |
 
-In the chat, `/help` lists the commands: `/models` and `/effort`, `/tasks` and `/kill` for background commands
-and subagents, `/rules`, `/rewind`, `/resume`, `/theme`, `/verbosity`, `/sidebar` and more. Enter while the agent works steers it before
-its next step; Esc stops it.
+In the chat, `/help` lists the keys and the commands: `/models` and `/effort`, `/tasks` and `/kill` for background
+commands and subagents, `/rules`, `/rewind`, `/resume`, `/theme`, `/verbosity`, `/sidebar` and more. Enter while the
+agent works steers it before its next step; Esc stops it.
+
+Every list is the palette: sessions, models, servers, skills, tasks, messages to rewind to, `/help`, `/status` and
+`/rules`. Typing searches it, the matched letters underlined; ↑↓ move, ←→ change the selected row's value (an
+effort, a server on or off, who sees a skill), Enter does the row's thing, Ctrl-D deletes or stops, and Esc clears
+the search, then closes. Ctrl-K opens it on everything at once, grouped by kind; Tab narrows it to one kind and
+Backspace on an empty search widens it again. Ctrl-R opens the sessions.
 
 Scroll over the transcript with the wheel or trackpad, or use Page Up and Page Down. The composer stays editable
 while you read. Scroll back to the bottom to follow new output. On exit, rho leaves the transcript through the
@@ -162,8 +168,8 @@ are `you`, `read`, `search`, `find`, `edit`, `run`, `input`, `plan`, a subagent'
 searches made back to back merge into one block of each kind. Updates while rho works are a line led by `rho`, and the answer
 is a block of its own, its prose no wider than 110 columns. Secondary text is grey, never the terminal's faint mode. The footer shows the model, effort and a context meter that turns yellow at 80% and red at 95%.
 
-`/models` is a grid of models and their efforts, with each model's default `◎` and the session's choice `●`: ↑↓
-move to a model at its default, ←→ change the effort, Enter uses them here and for new sessions.
+`/models` lists the models, a row each with its efforts, each model's default in bright and the session's model
+marked `●`: ↑↓ move to a model at its default, ←→ change the effort, Enter uses them here and for new sessions.
 
 Ctrl-B (or `/sidebar`) opens a sidebar beside the composer on terminals 100 columns or wider: the session's model, effort
 and context, the plan, the files changed, the background commands and subagents, the MCP servers and the skills. It is off
@@ -179,5 +185,5 @@ main, or Enter on its row in the strip goes back to the session, and any command
 
 The background tasks are the commands left running and the subagents started. `/tasks` (or `t` in the strip, ↓ when
 there are no subagents, or a click on "N in background" with `mouse = true`) lists them: Enter on a command shows its
-output as it runs, `k` stops it, and Enter on a subagent shows it as ← → would. Past five finished tasks, the rest wait
+output as it runs, Ctrl-D stops it, and Enter on a subagent shows it as ← → would. Past five finished tasks, the rest wait
 behind an "earlier" row.

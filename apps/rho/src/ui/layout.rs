@@ -8,8 +8,10 @@ use ratatui::widgets::{Block, Padding};
 use tracing::Level as LogLevel;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::Completion;
+use super::palette;
 use super::sidebar::{WIDTH as SIDEBAR, meter};
-use super::theme::{error, selected, warn};
+use super::theme::{error, warn};
 use super::view::{accent, clip, dim, prompt_text_width, tokens, user_message_style};
 use super::{Activity, App, LOG_BUTTON, LOG_PANEL, SPINNER, ago};
 
@@ -64,23 +66,28 @@ impl App {
         if let Some(ask) = self.asks.front() {
             return ask.height(width, limit);
         }
+        // A palette takes up to two thirds of the screen.
+        let list = (height * 2 / 3).max(6).min(height.saturating_sub(2).max(1));
         if self.resume_pick.is_some() {
-            return (self.sessions.len() + 2).min(usize::from(limit)) as u16;
+            return self.sessions_lines(width.into(), list.into()).len() as u16;
         }
         if let Some(rewind) = &self.rewind {
-            return rewind.height(width, limit);
+            return rewind.height(width, list);
         }
         if let Some(tasks) = &self.tasks {
             return self.tasks_height(tasks, height, limit);
         }
         if let Some(pick) = &self.skills_pick {
-            return pick.height(width, limit);
+            return pick.height(width, list);
+        }
+        if let Some(listing) = &self.listing {
+            return listing.height(width, list);
         }
         if let (Some(pick), Some(ready)) = (&self.mcp_pick, &self.ready) {
-            return pick.height(&ready.servers, width, limit);
+            return pick.height(&ready.servers, width, list);
         }
         if let Some(pick) = &self.model_pick {
-            return pick.height(width, limit);
+            return pick.height(width, list);
         }
         let mut editor_width = conversation_area(Rect::new(0, 0, width, height)).width;
         if self.sidebar_shown(width) {
@@ -93,8 +100,12 @@ impl App {
             0
         };
         let strip = self.strip_rows();
-        let extras =
-            logs + strip + self.completions().len() + usize::from(self.files.hint().is_some());
+        let extras = logs
+            + strip
+            + self
+                .completion_lines(&self.completions(), self.picked, editor_width.into())
+                .len()
+            + usize::from(self.files.hint().is_some());
         // Leave a blank row between the transcript and the controls when space permits.
         let rows = (editor + 2 + extras.min(usize::from(limit)) as u16).min(limit);
         if self.sidebar_shown(width) {
@@ -138,10 +149,10 @@ impl App {
             ask.draw(f, rows);
             return;
         }
-        if let Some(selected) = self.resume_pick {
+        if self.resume_pick.is_some() {
             self.tasks_button = None;
             self.task_rows.clear();
-            self.draw_sessions(f, rows, selected);
+            self.draw_sessions(f, rows);
             return;
         }
         if let Some(rewind) = &self.rewind {
@@ -155,6 +166,12 @@ impl App {
             self.log_button = None;
             self.tasks_button = None;
             pick.draw(f, rows);
+            return;
+        }
+        if let Some(listing) = &self.listing {
+            self.log_button = None;
+            self.tasks_button = None;
+            listing.draw(f, rows);
             return;
         }
         if let (Some(pick), Some(ready)) = (&self.mcp_pick, &self.ready) {
@@ -208,7 +225,9 @@ impl App {
         let mut spare = rows.height - editor;
         let completions = self.completions();
         let hint = self.files.hint();
-        let menu = (completions.len() + usize::from(hint.is_some())).min(spare as usize) as u16;
+        let picked = self.picked.min(completions.len().saturating_sub(1));
+        let menu_lines = self.completion_lines(&completions, picked, width);
+        let menu = (menu_lines.len() + usize::from(hint.is_some())).min(spare as usize) as u16;
         spare -= menu;
         // The agents strip, right over the composer, while there are subagents.
         let strip = (self.strip_rows() as u16).min(spare);
@@ -219,43 +238,22 @@ impl App {
             0
         };
         take(&mut rows, spare - logs);
-        let picked = self.picked.min(completions.len().saturating_sub(1));
-        let first = (picked + 1).saturating_sub(menu as usize);
         if let Some(hint) = hint
             && menu > 0
         {
-            f.render_widget(Line::styled(format!("  {hint}"), dim()), take(&mut rows, 1));
+            f.render_widget(
+                Line::styled(format!("   {hint}"), dim()),
+                take(&mut rows, 1),
+            );
         }
-        for (i, completion) in completions
+        let room = usize::from(menu) - usize::from(hint.is_some() && menu > 0);
+        let at = menu_lines
             .iter()
-            .enumerate()
-            .skip(first)
-            .take(menu as usize)
-        {
-            let (mark, style) = if i == picked {
-                ("› ", accent())
-            } else {
-                ("  ", Style::new())
-            };
-            let row = take(&mut rows, 1);
-            if i == picked {
-                f.render_widget(Line::styled(" ".repeat(row.width.into()), selected()), row);
-            }
-            let line = if self.files.active() {
-                Line::styled(
-                    format!(
-                        "{mark}{}",
-                        path_label(&completion.label, width.saturating_sub(2))
-                    ),
-                    style,
-                )
-            } else {
-                Line::from(vec![
-                    Span::styled(format!("{mark}{:<18}", completion.label), style),
-                    Span::styled(completion.about.as_str(), dim()),
-                ])
-            };
-            f.render_widget(line, row);
+            .position(|(i, _)| *i == Some(picked))
+            .unwrap_or(0);
+        let first = (at + 1).saturating_sub(room);
+        for (_, line) in menu_lines.into_iter().skip(first).take(room) {
+            f.render_widget(line, take(&mut rows, 1));
         }
         if logs > 0 {
             f.render_widget(
@@ -295,59 +293,131 @@ impl App {
         }
     }
 
-    fn draw_sessions(&mut self, f: &mut Frame, mut rows: Rect, selected: usize) {
-        self.log_button = None;
-        let needed = (self.sessions.len() + 2).min(rows.height.into()) as u16;
-        let unused = rows.height - needed;
-        take(&mut rows, unused);
-        f.render_widget(
-            Line::styled("Resume a session", accent()),
-            take(&mut rows, 1),
-        );
-        let count = usize::from(rows.height.saturating_sub(1));
-        let first = (selected + 1).saturating_sub(count);
-        let current = self.ready.as_ref().map(|ready| ready.session.id());
-        for (i, session) in self.sessions.iter().enumerate().skip(first).take(count) {
-            let (mark, style) = if selected == i {
-                ("› ", accent())
-            } else {
-                ("  ", Style::new())
-            };
-            let current = if current == Some(&session.id) {
-                " · current"
-            } else {
-                ""
-            };
-            let age = format!("  {}{current}", ago(session.updated));
-            let available = (rows.width as usize).saturating_sub(2 + age.len());
-            let row = Line::from(vec![
-                Span::styled(mark, style),
-                // Its title, or for a session never named, its id.
-                Span::styled(
-                    clip(
-                        session.label.as_deref().unwrap_or(session.id.as_str()),
-                        available,
+    /// The completions as palette rows under their groups, each with the completion it is.
+    pub(super) fn completion_lines(
+        &self,
+        completions: &[Completion],
+        picked: usize,
+        width: usize,
+    ) -> Vec<(Option<usize>, Line<'static>)> {
+        let typed = self.text();
+        let typed = typed.split(' ').next().unwrap_or_default();
+        let name_width = completions
+            .iter()
+            .map(|c| c.label.chars().count())
+            .max()
+            .unwrap_or(0)
+            .clamp(8, 32);
+        let mut out = Vec::new();
+        let mut group = "";
+        for (i, completion) in completions.iter().enumerate() {
+            if self.files.active() {
+                let row = palette::Row {
+                    name: path_label(&completion.label, width.saturating_sub(6)),
+                    ..palette::Row::default()
+                };
+                out.push((
+                    Some(i),
+                    palette::line(&row, i == picked, width.saturating_sub(6), width),
+                ));
+                continue;
+            }
+            if completion.group != group {
+                group = completion.group;
+                out.push((
+                    None,
+                    Line::styled(
+                        format!("   {}", group.to_uppercase()),
+                        dim().add_modifier(Modifier::BOLD),
                     ),
-                    style,
-                ),
-                Span::styled(age, dim()),
-            ]);
-            f.render_widget(row, take(&mut rows, 1));
+                ));
+            }
+            // What is typed is the start of the name: those letters are underlined.
+            let hits = match completion.label.starts_with(typed) && completion.group != "options" {
+                true => (0..typed.chars().count() as u32).collect(),
+                false => Vec::new(),
+            };
+            let row = palette::Row {
+                name: completion.label.clone(),
+                hits,
+                rest: vec![Span::raw(completion.about.clone())],
+                ..palette::Row::default()
+            };
+            out.push((Some(i), palette::line(&row, i == picked, name_width, width)));
         }
-        let hint = match self.sessions.get(selected).filter(|_| self.resume_delete) {
-            Some(session) => Line::styled(
+        out
+    }
+
+    /// The `/resume` list: this directory's sessions, by title.
+    pub(super) fn sessions_lines(&self, width: usize, height: usize) -> Vec<Line<'static>> {
+        let selected = self.resume_pick.unwrap_or(0);
+        let current = self.ready.as_ref().map(|ready| ready.session.id());
+        let found = self.resume_found();
+        let rows: Vec<palette::Row> = found
+            .iter()
+            .map(|(i, hits)| {
+                let session = &self.sessions[*i];
+                let mut facts = ago(session.updated);
+                if current == Some(&session.id) {
+                    facts.push_str(" · current");
+                }
+                palette::Row {
+                    // Its title, or for a session never named, its id.
+                    name: session
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| session.id.to_string()),
+                    hits: hits.clone(),
+                    facts,
+                    ..palette::Row::default()
+                }
+            })
+            .collect();
+        let chosen = found.get(selected).map(|(i, _)| &self.sessions[*i]);
+        let detail = match chosen {
+            Some(session) if self.resume_delete => Some(Line::styled(
                 format!(
                     "Delete {}? Enter or y deletes it, with its subagents · any other key keeps it",
                     session.label.as_deref().unwrap_or(session.id.as_str())
                 ),
                 super::theme::warn(),
-            ),
-            None => Line::styled(
-                "↑↓ select · Enter resume · Ctrl-D delete · Esc cancel",
-                dim(),
-            ),
+            )),
+            Some(session) => Some(Line::styled(session.id.to_string(), dim())),
+            None => None,
         };
-        f.render_widget(hint, take(&mut rows, 1));
+        palette::List {
+            scope: "sessions",
+            query: &self.resume_query,
+            searches: true,
+            reach: format!("{} of {} · this directory", rows.len(), self.sessions.len()),
+            header: None,
+            rows: &rows,
+            selected,
+            name_width: width.saturating_sub(30).min(60),
+            detail,
+            keys: &[
+                ("↑↓", "move"),
+                ("Enter", "resume"),
+                ("Ctrl-D", "delete"),
+                ("Esc", "clear, then close"),
+            ],
+            empty: format!("No session matches \"{}\"", self.resume_query),
+        }
+        .lines(width, height)
+    }
+
+    fn draw_sessions(&mut self, f: &mut Frame, rows: Rect) {
+        self.log_button = None;
+        let lines = self.sessions_lines(rows.width.into(), rows.height.into());
+        let top = rows.height.saturating_sub(lines.len() as u16);
+        f.render_widget(
+            ratatui::widgets::Paragraph::new(lines),
+            Rect {
+                y: rows.y + top,
+                height: rows.height - top,
+                ..rows
+            },
+        );
     }
 
     fn draw_composer(&mut self, f: &mut Frame, area: Rect) {
