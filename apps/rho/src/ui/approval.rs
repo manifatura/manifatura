@@ -1,5 +1,6 @@
 //! The focused approval that temporarily occupies the composer: one pending request from the agent's
-//! [`Approvals`](manifatura::kit::Approvals), answered by id.
+//! [`Approvals`](manifatura::kit::Approvals), answered by id. It is drawn as a block that waits for you: rho's
+//! edge and a warm fill, the question, what it would run, why, then the answers, each with its letter.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use manifatura::kit::{Answer, Request};
@@ -7,10 +8,12 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::Paragraph;
 
+use super::block;
 use super::text::plain;
-use super::view::{accent, clip, dim, user_message_style};
+use super::theme::theme;
+use super::view::{accent, clip, dim};
 
 /// One choice: its label, a shorter one for narrow terminals, its key and its answer.
 struct Choice {
@@ -141,12 +144,14 @@ impl Ask {
         if height == 0 {
             return Vec::new();
         }
-        let target = plain(&self.target(), width.saturating_sub(3), Style::new());
+        let inner = block::inner(width);
+        let theme = theme();
+        let target = plain(&self.target(), inner, Style::new().fg(theme.bright));
         let reason = self
             .request
             .reason
             .as_deref()
-            .map(|r| plain(r, width.saturating_sub(3), dim()))
+            .map(|r| plain(r, inner, dim()))
             .unwrap_or_default();
         // Short terminals keep the selected choice visible; larger ones spend the rest on the target.
         let title_rows = usize::from(height >= 2);
@@ -161,62 +166,70 @@ impl Ask {
         room -= reason_rows;
         let target_rows = target.len().min(room);
         let spare = room - target_rows;
-        let mut rows = Vec::new();
-        if spare >= 2 {
-            rows.push(Line::default());
-        }
+        let mut rows: Vec<Line<'static>> = Vec::new();
         if title_rows > 0 {
-            rows.push(Line::styled(
-                format!("  {}", clip(&self.title(), width.saturating_sub(2))),
-                Style::new().add_modifier(Modifier::BOLD),
-            ));
+            rows.push(Line::styled(clip(&self.title(), inner), accent()));
         }
         let truncated = target.len() > target_rows;
         for (i, mut line) in target.into_iter().take(target_rows).enumerate() {
-            line.spans.insert(0, Span::raw("  "));
             if truncated && i + 1 == target_rows {
                 line.push_span("…");
             }
             rows.push(line);
         }
-        for mut line in reason.into_iter().take(reason_rows) {
-            line.spans.insert(0, Span::raw("  "));
-            rows.push(line);
-        }
+        rows.extend(reason.into_iter().take(reason_rows));
         if spare >= 1 {
             rows.push(Line::default());
         }
         let first = (self.selected + 1).saturating_sub(choices);
         for (i, choice) in self.choices.iter().enumerate().skip(first).take(choices) {
-            let (mark, style) = if i == self.selected {
-                ("›", accent())
+            let chosen = i == self.selected;
+            let label = if choice.label.chars().count() + 6 <= inner {
+                choice.label.clone()
             } else {
-                (" ", Style::new())
+                choice.short.to_owned()
             };
-            let full = format!("{} ({})", choice.label, choice.key);
-            let short = format!("{} ({})", choice.short, choice.key);
-            let label = if full.len() + 5 <= width { full } else { short };
-            rows.push(Line::styled(
-                format!(
-                    "{mark} {}. {}",
-                    i + 1,
-                    clip(&label, width.saturating_sub(5))
+            let mut line = Line::from(vec![
+                Span::styled(
+                    format!("{} {} ", if chosen { "›" } else { " " }, choice.key),
+                    Style::new()
+                        .fg(if chosen { theme.accent } else { theme.bright })
+                        .add_modifier(Modifier::BOLD),
                 ),
-                style,
-            ));
+                Span::styled(
+                    clip(&label, inner.saturating_sub(4)),
+                    match chosen {
+                        true => Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                        false => Style::new().fg(theme.text),
+                    },
+                ),
+            ]);
+            if chosen {
+                line = line.style(Style::new().bg(theme.select));
+            }
+            rows.push(line);
         }
-        if spare >= 3 {
-            rows.push(Line::default());
-        }
+        let mut out: Vec<Line<'static>> = rows
+            .into_iter()
+            .map(|line| block::row(theme.accent, theme.waiting, line, width))
+            .collect();
         if hint_rows > 0 {
-            let hint = if width >= 38 {
-                "  ↑↓ select · Enter confirm · Esc deny"
+            let keys = self
+                .choices
+                .iter()
+                .map(|c| c.key.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let hint = if width >= 50 {
+                format!("↑↓ move · Enter answer · {keys} at once · Esc deny")
             } else {
-                "  ↑↓ select · Enter · Esc"
+                "↑↓ · Enter · Esc".to_owned()
             };
-            rows.push(Line::styled(hint, dim()));
+            let mut line = Line::from(super::layout::hint_spans(&hint));
+            line.spans.insert(0, Span::raw("   "));
+            out.push(line);
         }
-        rows
+        out
     }
 
     pub(super) fn height(&self, width: u16, limit: u16) -> u16 {
@@ -231,11 +244,6 @@ impl Ask {
             height,
             ..area
         };
-        let body = Rect {
-            height: height.saturating_sub(u16::from(height >= 4)),
-            ..area
-        };
-        f.render_widget(Block::new().style(user_message_style()), body);
         f.render_widget(Paragraph::new(lines), area);
     }
 }
@@ -275,7 +283,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Always allow exec_command(npm install) (r)"),
+            text.contains("r Always allow exec_command(npm install)"),
             "{text}"
         );
         assert_eq!(
@@ -308,6 +316,6 @@ mod tests {
         // Short terminals keep the selection visible.
         assert_eq!(ask.key(KeyEvent::from(KeyCode::Up)), None);
         let rows: Vec<String> = ask.lines(30, 4).iter().map(Line::to_string).collect();
-        assert!(rows.iter().any(|r| r.contains("› 3.")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("› n ")), "{rows:?}");
     }
 }

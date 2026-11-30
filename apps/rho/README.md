@@ -166,7 +166,10 @@ The calls running show live under the transcript at every level. Everything in a
 its kind, the kind and what it acted on on the left of its first row, counts, time and `✓` `✗` `⠋` on the right. The kinds
 are `you`, `read`, `search`, `find`, `edit`, `run`, `input`, `plan`, a subagent's name and an MCP server's name; reads and
 searches made back to back merge into one block of each kind. Updates while rho works are a line led by `rho`, and the answer
-is a block of its own, its prose no wider than 110 columns. Secondary text is grey, never the terminal's faint mode. The footer shows the model, effort and a context meter that turns yellow at 80% and red at 95%.
+is a block of its own, its prose no wider than 110 columns. Secondary text is grey, never the terminal's faint mode. There is no header: the sandbox and the session are in
+`/status`, and rho only says at the start when it runs without a sandbox. The footer shows the model in bright, then
+effort, a context meter that turns yellow at 80% and red at 95%, the sandbox and the plan, and on the right the keys
+that matter now. An approval is a block that waits for you, each answer led by its letter.
 
 `/models` lists the models, a row each with its efforts, each model's default in bright and the session's model
 marked `●`: ↑↓ move to a model at its default, ←→ change the effort, Enter uses them here and for new sessions.

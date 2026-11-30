@@ -11,7 +11,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::Completion;
 use super::palette;
 use super::sidebar::{WIDTH as SIDEBAR, meter};
-use super::theme::{error, warn};
+use super::theme::{error, theme, warn};
 use super::view::{accent, clip, dim, prompt_text_width, tokens, user_message_style};
 use super::{Activity, App, LOG_BUTTON, LOG_PANEL, SPINNER, ago};
 
@@ -547,8 +547,15 @@ impl App {
             parts.push(format!("{running} in background"));
             parts.len() - 1
         });
-        // OpenAI asks apps on the plan to say so.
         if let Some(ready) = &self.ready {
+            parts.push(
+                match ready.sandbox.starts_with("sandbox") {
+                    true => "sandbox",
+                    false => "no sandbox",
+                }
+                .into(),
+            );
+            // OpenAI asks apps on the plan to say so.
             parts.push(ready.connection.label().into());
         }
         // A subagent shown: where you are, and how to get back.
@@ -599,30 +606,63 @@ impl App {
         } else if self.has_agents() {
             "← → agents · ↓ list · / commands"
         } else if tasks {
-            "↓ tasks · @ files · / commands"
+            "Ctrl-K everything · ↓ tasks · @ files · / commands"
         } else {
-            "@ files · / commands"
+            "Ctrl-K everything · @ files · / commands"
         };
         let gap = (body.width as usize)
             .saturating_sub(Line::raw(&left).width() + Line::raw(hint).width());
-        if gap > 0 {
-            left.push_str(&" ".repeat(gap));
-            left.push_str(hint);
-        }
         let replaced =
             gap == 0 && viewing.is_none() && (self.view.is_busy() || self.files.active());
         if replaced {
-            left = hint.to_owned();
+            left.clear();
             self.tasks_button = None;
         }
         if let Some(button) = &mut self.tasks_button {
             // Clipped to what is drawn.
             button.width = button.width.min(body.right().saturating_sub(button.x));
         }
-        f.render_widget(Line::styled(left, dim()), body);
+        // The model bright, the rest grey; then the keys that matter now, each key bright.
+        let mut spans = Vec::new();
+        match left.split_once(" · ") {
+            Some((model, rest)) if viewing.is_none() && !replaced => {
+                spans.push(Span::styled(
+                    model.to_owned(),
+                    Style::new().fg(theme().bright),
+                ));
+                spans.push(Span::styled(format!(" · {rest}"), dim()));
+            }
+            _ => spans.push(Span::styled(left.clone(), dim())),
+        }
+        if gap > 0 || replaced {
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.extend(hint_spans(hint));
+        }
+        f.render_widget(Line::from(spans), body);
         if let Some((mut area, text, style)) = warn.filter(|_| !replaced) {
             area.width = area.width.min(body.right().saturating_sub(area.x));
             f.render_widget(Line::styled(text, style), area);
         }
     }
+}
+
+/// A key hint, `↑↓ select · Tab complete`, with each key bright and what it does grey.
+pub(super) fn hint_spans(hint: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (i, part) in hint.split(" · ").enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" · ", dim()));
+        }
+        let at = if part.starts_with("← →") {
+            "← →".len()
+        } else {
+            part.find(' ').unwrap_or(part.len())
+        };
+        spans.push(Span::styled(
+            part[..at].to_owned(),
+            Style::new().fg(theme().bright),
+        ));
+        spans.push(Span::styled(part[at..].to_owned(), dim()));
+    }
+    spans
 }

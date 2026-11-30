@@ -660,7 +660,10 @@ impl App {
             );
             self.view.replay(&prepared.history);
         }
-        self.view.notice(Level::Info, prepared.sandbox.clone());
+        // The sandbox is in /status; only running without one is worth saying at the start.
+        if !prepared.sandbox.starts_with("sandbox") {
+            self.view.notice(Level::Warn, prepared.sandbox.clone());
+        }
         for problem in &prepared.problems {
             self.view.notice(Level::Warn, problem.clone());
         }
@@ -2876,8 +2879,8 @@ mod tests {
             for label in [
                 "outside the sandbox?",
                 "npm install",
-                "› 1. Allow once (y)",
-                "Deny (n)",
+                "› y Allow once",
+                "n Deny",
             ] {
                 assert!(rendered.contains(label), "{rendered}");
             }
@@ -3001,7 +3004,7 @@ mod tests {
             "{screen}"
         );
         assert!(
-            screen.contains("◐ explore") && screen.contains("where is the approval"),
+            screen.contains("⠋ explore") && screen.contains("where is the approval"),
             "{screen}"
         );
 
@@ -3026,7 +3029,7 @@ mod tests {
         app.input(Input::Key(KeyEvent::from(KeyCode::Down))).await;
         assert_eq!(app.strip, Some(1));
         term.draw(|f| app.draw(f)).unwrap();
-        assert!(term.backend().to_string().contains("› ◐ explore"));
+        assert!(term.backend().to_string().contains("⠋ explore"));
         app.input(Input::Key(KeyEvent::from(KeyCode::Char('t'))))
             .await;
         assert!(app.strip.is_none());

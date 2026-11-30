@@ -15,7 +15,7 @@ use manifatura::tools::exec::ProcessInfo;
 use manifatura::{Outcome, SessionId};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use super::view::{Verbosity, accent, clip, dim};
@@ -646,9 +646,8 @@ impl App {
         let first = (keep + 1).saturating_sub(STRIP_ROWS);
         let mut rows = Vec::new();
         for (i, target) in order.iter().enumerate().skip(first).take(STRIP_ROWS) {
-            let pointer = if selected == Some(i) { "› " } else { "  " };
             let viewing = i == shown;
-            let (mark, mark_style, name, words) = match target {
+            let (mark, name, words) = match target {
                 None => {
                     let busy = self.main_view_ref().is_busy();
                     let words = if busy {
@@ -656,15 +655,19 @@ impl App {
                     } else {
                         "this session"
                     };
-                    ("●", accent(), "main".to_owned(), words.to_owned())
+                    (
+                        Span::styled("●", accent()),
+                        "main".to_owned(),
+                        words.to_owned(),
+                    )
                 }
                 Some(c) => {
                     let child = &self.children[*c];
-                    let (mark, style) = match child.finished {
-                        None => ("◐", super::theme::ok()),
-                        Some((_, Outcome::Completed)) => ("✓", super::theme::ok()),
-                        Some((_, Outcome::Aborted)) => ("○", dim()),
-                        Some(_) => ("✗", super::theme::error()),
+                    let mark = match child.finished {
+                        None => Span::styled("⠋", super::theme::ok()),
+                        Some((_, Outcome::Completed)) => Span::styled("✓", super::theme::ok()),
+                        Some((_, Outcome::Aborted)) => Span::styled("○", dim()),
+                        Some(_) => Span::styled("✗", super::theme::error()),
                     };
                     let words = match (&child.finished, child.doing.is_empty()) {
                         (None, false) => format!("{} · {}", child.state(), child.doing),
@@ -674,31 +677,25 @@ impl App {
                             child.label.lines().next().unwrap_or_default()
                         ),
                     };
-                    (mark, style, child.agent.clone(), words)
+                    (mark, child.agent.clone(), words)
                 }
-            };
-            let name_style = if viewing {
-                accent()
-            } else {
-                Style::new().add_modifier(Modifier::BOLD)
             };
             // A subagent shown says so; main, the usual, does not.
             let words = match (viewing, target) {
                 (true, Some(_)) => format!("viewing · {words}"),
                 _ => words,
             };
-            let head = format!("{name:<12} ");
-            let room = width.saturating_sub(4 + head.chars().count());
-            let mut line = Line::from(vec![
-                Span::styled(pointer, accent()),
-                Span::styled(format!("{mark} "), mark_style),
-                Span::styled(head, name_style),
-                Span::styled(clip(&words, room), dim()),
-            ]);
-            if viewing {
-                line = line.style(Style::new().bg(super::theme::theme().select));
-            }
-            rows.push(line);
+            let row = super::palette::Row {
+                mark: Some(mark),
+                name,
+                rest: vec![Span::styled(words, dim())],
+                ..super::palette::Row::default()
+            };
+            let picked = match selected {
+                Some(at) => at == i,
+                None => viewing && target.is_some(),
+            };
+            rows.push(super::palette::line(&row, picked, 12, width));
         }
         let hidden = order.len().saturating_sub(first + rows.len());
         if hidden > 0
