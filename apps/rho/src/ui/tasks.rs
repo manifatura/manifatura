@@ -591,6 +591,14 @@ impl App {
                 if self.stashed.is_none() {
                     self.stashed = Some(main);
                 }
+                // On a wide screen the session stays beside the subagent: its conversation again, for the left.
+                if let Ok(history) = ready.session.history_so_far().await
+                    && let Some(main) = self.stashed.as_mut()
+                {
+                    main.clear();
+                    main.replay(&history);
+                }
+                self.beside = super::screen::Transcript::default();
             }
         }
         self.viewing = target;

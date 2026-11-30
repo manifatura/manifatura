@@ -186,7 +186,8 @@ theirs.
 While subagents run, the agents strip over the composer lists them under `main`, newest first, each with what it is
 doing now; one that finishes leaves the strip (unless it is the one shown) and stays in the task list. ← → on an empty
 composer step through main and the running subagents: the screen switches to the one chosen, its conversation drawn again and
-followed live, with `‹ main` and the subagent in the footer. ↓ selects in the strip (↑↓, Enter shows the selected one).
+followed live, with `‹ main` and the subagent in the footer. On a terminal 160 columns or wider the session stays on
+the left and the subagent shows beside it. ↓ selects in the strip (↑↓, Enter shows the selected one).
 While a subagent is shown, what you type is sent to it before its next step; a finished one only reads. Esc, ← back to
 main, or Enter on its row in the strip goes back to the session, and any command does too.
 

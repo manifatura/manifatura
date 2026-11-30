@@ -234,6 +234,8 @@ struct App {
     /// The subagent shown in place of this session, and this session's view meanwhile, which keeps its events.
     viewing: Option<usize>,
     stashed: Option<View>,
+    /// The session's conversation beside a subagent shown, on a wide screen.
+    beside: Transcript,
     /// The agents strip's selected row, while ↓ has it.
     strip: Option<usize>,
     /// The task panel, while it is open; its rows' screen lines, and the footer's tasks label, for clicks.
@@ -637,6 +639,7 @@ impl App {
             asked: HashMap::new(),
             viewing: None,
             stashed: None,
+            beside: Transcript::default(),
             strip: None,
             tasks: None,
             task_rows: Vec::new(),
@@ -935,9 +938,11 @@ impl App {
                 column,
                 row,
                 ..
-            }) => self
-                .transcript
-                .wheel(column, row, kind == MouseEventKind::ScrollUp),
+            }) => {
+                let up = kind == MouseEventKind::ScrollUp;
+                self.transcript.wheel(column, row, up);
+                self.beside.wheel(column, row, up);
+            }
             Input::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column,
@@ -3097,6 +3102,33 @@ mod tests {
         assert!(!app.has_agents() && app.strip_rows() == 0);
         app.input(Input::Key(KeyEvent::from(KeyCode::Down))).await;
         assert!(app.tasks.is_some() && app.strip.is_none());
+    }
+
+    #[test]
+    fn a_subagent_shows_beside_the_session_on_a_wide_screen() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = loading_app();
+        let mut main = View::new();
+        main.push(Item::answer("the session's own answer"));
+        let mut child = View::new();
+        child.push(Item::answer("what the subagent found"));
+        app.view = child;
+        app.stashed = Some(main);
+        app.viewing = Some(0);
+        let mut term = Terminal::new(TestBackend::new(200, 16)).unwrap();
+        term.draw(|f| app.draw_screen(f)).unwrap();
+        let screen = term.backend().to_string();
+        let row = screen
+            .lines()
+            .find(|l| l.contains("the session's own answer"))
+            .unwrap_or_else(|| panic!("the session on the left: {screen}"));
+        assert!(row.contains('│') && row.find("session's").unwrap() < row.find('│').unwrap());
+        assert!(screen.contains("what the subagent found"), "{screen}");
+        // Narrow, the subagent takes the screen.
+        let mut term = Terminal::new(TestBackend::new(120, 16)).unwrap();
+        term.draw(|f| app.draw_screen(f)).unwrap();
+        let screen = term.backend().to_string();
+        assert!(!screen.contains("the session's own answer"), "{screen}");
     }
 
     #[test]

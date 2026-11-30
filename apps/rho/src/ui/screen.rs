@@ -11,6 +11,9 @@ use ratatui_crossterm::IntoCrossterm;
 use super::layout::conversation_area;
 use super::{App, Item, View};
 
+/// From how many columns a subagent shows beside the session instead of in its place.
+const SIDE_BY_SIDE: u16 = 160;
+
 #[derive(Default)]
 pub(super) struct Transcript {
     items: Vec<Item>,
@@ -244,6 +247,37 @@ impl App {
         let area = Rect {
             height: screen.height.saturating_sub(dock),
             ..screen
+        };
+        // A subagent shown on a wide screen: the session on the left, the subagent on the right.
+        let side = self.viewing.is_some() && self.stashed.is_some() && area.width >= SIDE_BY_SIDE;
+        let area = if side {
+            let left = Rect {
+                width: (area.width - 1) / 2,
+                ..area
+            };
+            let width = usize::from(conversation_area(left).width);
+            if let Some(main) = self.stashed.as_mut() {
+                self.beside.update(main, width);
+                let mut live = main.live_lines(width, usize::MAX);
+                if live.is_empty() {
+                    live = main.running_lines(width);
+                }
+                self.beside.draw(f, left, live);
+            }
+            let rule = super::theme::fg(super::theme::theme().rule);
+            for y in area.top()..area.bottom() {
+                f.render_widget(
+                    ratatui::text::Span::styled("│", rule),
+                    Rect::new(left.right(), y, 1, 1),
+                );
+            }
+            Rect {
+                x: left.right() + 1,
+                width: area.width - left.width - 1,
+                ..area
+            }
+        } else {
+            area
         };
         let width = usize::from(conversation_area(area).width);
         self.transcript.update(&mut self.view, width);
