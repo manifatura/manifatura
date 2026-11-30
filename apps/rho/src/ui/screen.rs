@@ -35,7 +35,27 @@ impl Transcript {
         if view.take_cleared() {
             *self = Self::default();
         }
-        self.items.extend(view.take_committed());
+        for item in view.take_committed() {
+            // A turn keeps one plan block: a later plan replaces it where it is.
+            if item.is_plan() {
+                let turn = self
+                    .items
+                    .iter()
+                    .rposition(|i| matches!(i, Item::User(_)))
+                    .map_or(0, |i| i + 1);
+                if let Some(at) = (turn..self.items.len())
+                    .rev()
+                    .find(|&i| self.items[i].is_plan())
+                {
+                    self.items[at] = item;
+                    if at < self.starts.len() && self.width > 0 {
+                        self.redraw(at);
+                    }
+                    continue;
+                }
+            }
+            self.items.push(item);
+        }
         let mut anchor = None;
         if self.width != width {
             if let Some(top) = self.top {
@@ -302,6 +322,53 @@ mod tests {
     };
     use manifatura::{Event, Message};
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn a_turn_keeps_one_plan_block_brought_up_to_date() {
+        let mut view = View::new();
+        let mut transcript = Transcript::default();
+        let plan = |status: &str| {
+            let input = serde_json::json!({"plan": [{"step": "Explain it", "status": status}]});
+            view_plan(&input)
+        };
+        view.push(Item::User("first".into()));
+        view.push(plan("in_progress"));
+        view.push(Item::answer("between"));
+        transcript.update(&mut view, 60);
+        view.push(plan("completed"));
+        transcript.update(&mut view, 60);
+        let plans = transcript.items.iter().filter(|i| i.is_plan()).count();
+        assert_eq!(plans, 1);
+        let text: String = transcript.rows.iter().map(|r| r.to_string()).collect();
+        assert!(
+            text.contains("✓ Explain it") && !text.contains("● Explain it"),
+            "{text}"
+        );
+        // A new turn starts its own.
+        view.push(Item::User("second".into()));
+        view.push(plan("in_progress"));
+        transcript.update(&mut view, 60);
+        assert_eq!(transcript.items.iter().filter(|i| i.is_plan()).count(), 2);
+    }
+
+    /// A plan's block, as a finished `update_plan` call makes it.
+    fn view_plan(input: &serde_json::Value) -> Item {
+        let mut view = View::new();
+        view.apply(&Event::ActionStarted {
+            turn: "t".into(),
+            call_id: "p".into(),
+            name: "update_plan".into(),
+            input: input.clone(),
+        });
+        view.apply(&Event::ActionResult {
+            turn: "t".into(),
+            call_id: "p".into(),
+            name: "update_plan".into(),
+            output: "Plan updated".into(),
+            is_error: false,
+        });
+        view.take_committed().remove(0)
+    }
 
     #[test]
     fn alt_arrows_select_blocks_and_enter_opens_one_in_place() {

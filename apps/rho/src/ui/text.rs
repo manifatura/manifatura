@@ -124,13 +124,9 @@ impl StyleSheet for ChatMarkdown {
     }
 }
 
-/// The widest prose runs, in columns.
-pub(crate) const PROSE: usize = 110;
-
 /// Markdown as wrapped lines: headings, lists, quotes, code and inline styles, as `tui-markdown` renders them.
 pub(crate) fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
-    // Lines past ~110 columns are hard to follow; tables and code may use the rest of the width.
-    let prose_width = width.min(PROSE);
+    let prose_width = width;
     let options = Options::new(ChatMarkdown)
         .table_width(width.min(u16::MAX as usize) as u16)
         .table_row_dividers(true);
@@ -162,12 +158,7 @@ pub(crate) fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
                     .len();
             " ".repeat(s.content[..lead].width())
         });
-        // A table's rows are laid out at the table's width already.
-        let table = spans
-            .first()
-            .is_some_and(|s| s.content.starts_with(['│', '├', '┌', '└', '┬', '┼']));
-        let limit = if table { width } else { prose_width };
-        out.extend(wrap(spans, limit, &indent));
+        out.extend(wrap(spans, prose_width, &indent));
     }
     out
 }
@@ -214,8 +205,8 @@ mod tests {
     }
 
     #[test]
-    fn prose_stops_at_a_readable_width_and_leaves_code_room() {
-        for (width, expected) in [(80, 80), (120, 110), (160, 110), (220, 110)] {
+    fn prose_takes_the_whole_width() {
+        for (width, expected) in [(80, 80), (120, 120), (160, 160), (220, 220)] {
             assert_eq!(markdown(&"x".repeat(240), width)[0].width(), expected);
         }
         assert_eq!(

@@ -747,6 +747,11 @@ fn grey() -> Color {
 }
 
 impl Item {
+    /// Whether it is a plan's block, which a later one in the same turn replaces.
+    pub(crate) fn is_plan(&self) -> bool {
+        matches!(self, Item::Tool(tool) if tool.name == "update_plan" && !tool.is_error)
+    }
+
     /// Whether Alt-↑↓ stops on it: a block, not an update, a notice or the rest of the answer.
     pub(crate) fn selectable(&self) -> bool {
         match self {
@@ -1134,6 +1139,8 @@ pub(crate) struct View {
     /// How much of each call the scrollback shows, and what the turn's calls came to so far.
     pub(crate) verbosity: Verbosity,
     tally: Tally,
+    /// Whether this turn showed a plan, which the transcript keeps as one block, brought up to date.
+    planned: bool,
 }
 
 impl View {
@@ -1158,6 +1165,7 @@ impl View {
             // The app sets its own; a subagent's view shows each call.
             verbosity: Verbosity::Normal,
             tally: Tally::default(),
+            planned: false,
         }
     }
 
@@ -1187,6 +1195,33 @@ impl View {
             let calls = std::mem::take(&mut self.exploring);
             self.committed.push(Item::Explored(calls));
         }
+    }
+
+    /// A turn done: the step its plan left in progress is done too, and the plan's block says so.
+    fn finish_plan(&mut self) {
+        let mut changed = false;
+        for (_, status) in &mut self.plan {
+            if status == "in_progress" {
+                *status = "completed".into();
+                changed = true;
+            }
+        }
+        if !changed || !self.planned || self.verbosity == Verbosity::Minimal {
+            return;
+        }
+        let steps: Vec<Value> = self
+            .plan
+            .iter()
+            .map(|(step, status)| serde_json::json!({ "step": step, "status": status }))
+            .collect();
+        let input = serde_json::json!({ "plan": steps });
+        self.push(Item::Tool(Arc::new(ToolOutput {
+            name: "update_plan".into(),
+            output: "Plan updated".into(),
+            details: tool_details("update_plan", &input),
+            verbosity: self.verbosity,
+            ..ToolOutput::default()
+        })));
     }
 
     /// The latest plan's steps and their status.
@@ -1287,6 +1322,7 @@ impl View {
         self.tally.failed += usize::from(tool.is_error);
         self.tally.subagents += usize::from(tool.subagent);
         tool.verbosity = self.verbosity;
+        self.planned |= tool.name == "update_plan" && !tool.is_error;
         let looked = looks(&tool.name) && !tool.is_error && !tool.subagent;
         let tool = Arc::new(tool);
         self.tools.push(tool.clone());
@@ -1509,6 +1545,7 @@ impl View {
                 self.since = Some(Instant::now());
                 self.tools.clear();
                 self.tally = Tally::default();
+                self.planned = false;
             }
             Event::StepStarted { .. } => {
                 self.activity = Activity::Thinking;
@@ -1625,6 +1662,9 @@ impl View {
                 // What an interrupted reply got to stays on the screen.
                 self.finish_reply();
                 self.flush_explored();
+                if *outcome == Outcome::Completed {
+                    self.finish_plan();
+                }
                 self.sum_up(self.since.map(|since| since.elapsed().as_secs()));
                 self.running.clear();
                 self.activity = Activity::Idle;
@@ -2030,6 +2070,47 @@ mod tests {
                 "▎ ○ Run the tests",
             ]
         );
+    }
+
+    #[test]
+    fn a_finished_turn_ticks_the_step_its_plan_left_in_progress() {
+        let mut view = View::new();
+        let turn = "t".to_owned();
+        view.apply(&Event::TurnStarted { turn: turn.clone() });
+        let plan = json!({"plan": [
+            {"step": "Read the code", "status": "completed"},
+            {"step": "Explain it", "status": "in_progress"}
+        ]});
+        view.apply(&Event::ActionStarted {
+            turn: turn.clone(),
+            call_id: "1".into(),
+            name: "update_plan".into(),
+            input: plan,
+        });
+        view.apply(&Event::ActionResult {
+            turn: turn.clone(),
+            call_id: "1".into(),
+            name: "update_plan".into(),
+            output: "Plan updated".into(),
+            is_error: false,
+        });
+        view.apply(&Event::TurnCompleted {
+            turn,
+            outcome: Outcome::Completed,
+            error: None,
+            usage: Usage::default(),
+        });
+        let items = view.take_committed();
+        let last = items.iter().rev().find(|i| i.is_plan()).expect("a plan");
+        assert_eq!(
+            squash(&last.lines(60))[1..],
+            [
+                "▎ plan 2 of 2 steps ✓",
+                "▎ ✓ Read the code",
+                "▎ ✓ Explain it"
+            ]
+        );
+        assert!(view.plan().iter().all(|(_, s)| s == "completed"));
     }
 
     #[test]
