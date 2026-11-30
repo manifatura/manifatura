@@ -236,7 +236,11 @@ pub(crate) async fn prepare(
     let mut files = ContextFiles::new()
         .max_bytes(32 * 1024)
         .user_file(paths::config_dir().join("AGENTS.md"));
-    let skills = skill_sources(home.as_deref().map(Path::new), &options.compat);
+    let skills = skill_sources(
+        home.as_deref().map(Path::new),
+        &paths::config_home(),
+        &options.compat,
+    );
     if let Some(home) = &home {
         files = files.home(home);
     }
@@ -405,9 +409,8 @@ pub(crate) fn with_server_tools(
 }
 
 /// Where skills come from, a later source hiding an earlier one of the same name: other agents' folders when
-/// `compat` asks for them, `~/.agents/skills`, rho's own, then the project's `.agents/skills` from the repository
-/// root down to the working directory.
-fn skill_sources(home: Option<&Path>, compat: &[paths::Compat]) -> Skills {
+/// `compat` asks for them, `~/.agents/skills`, the shared XDG agents skills, rho's own, then project skills.
+fn skill_sources(home: Option<&Path>, config_home: &Path, compat: &[paths::Compat]) -> Skills {
     let claude = compat.contains(&paths::Compat::Claude);
     let mut skills = Skills::new();
     if let Some(home) = home {
@@ -416,7 +419,9 @@ fn skill_sources(home: Option<&Path>, compat: &[paths::Compat]) -> Skills {
         }
         skills = skills.dir(home.join(AGENTS_DIR)).home(home);
     }
-    skills = skills.dir(paths::config_dir().join("skills"));
+    skills = skills
+        .dir(config_home.join("agents/skills"))
+        .dir(config_home.join("rho/skills"));
     if claude {
         skills = skills.project(".claude/skills");
     }
@@ -861,23 +866,37 @@ mod tests {
         };
         skill(home.join(".agents/skills"), "a", "Yours.");
         skill(home.join(".claude/skills"), "b", "Claude's.");
+        let config_home = home.join("custom-config");
+        skill(config_home.join("agents/skills"), "a", "Shared.");
+        skill(config_home.join("agents/skills"), "c", "Shared only.");
+        skill(config_home.join("agents/skills"), "d", "Shared default.");
+        skill(config_home.join("rho/skills"), "d", "Rho's override.");
         let project = home.join("proj");
         skill(project.join(".agents/skills"), "a", "The project's.");
         let env = Local::new(&project).unwrap();
 
-        let found = skill_sources(Some(&home), &[]).load(&env).await;
+        let found = skill_sources(Some(&home), &config_home, &[])
+            .load(&env)
+            .await;
         let names: Vec<(&str, &str)> = found
             .skills()
             .iter()
             .map(|s| (s.name.as_str(), s.description.as_str()))
             .collect();
-        assert_eq!(names, [("a", "The project's.")]);
+        assert_eq!(
+            names,
+            [
+                ("a", "The project's."),
+                ("c", "Shared only."),
+                ("d", "Rho's override.")
+            ]
+        );
         assert!(found.warnings().iter().any(|w| w.contains("hides")));
 
-        let found = skill_sources(Some(&home), &[paths::Compat::Claude])
+        let found = skill_sources(Some(&home), &config_home, &[paths::Compat::Claude])
             .load(&env)
             .await;
-        assert_eq!(found.skills().len(), 2);
+        assert_eq!(found.skills().len(), 4);
         let _ = std::fs::remove_dir_all(&home);
     }
 

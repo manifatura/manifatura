@@ -30,7 +30,11 @@ fn base(name: &str, fallback: &str) -> PathBuf {
 
 /// rho's config directory.
 pub(crate) fn config_dir() -> PathBuf {
-    base("XDG_CONFIG_HOME", ".config").join("rho")
+    config_home().join("rho")
+}
+
+pub(crate) fn config_home() -> PathBuf {
+    base("XDG_CONFIG_HOME", ".config")
 }
 
 /// Where this directory's sessions are kept.

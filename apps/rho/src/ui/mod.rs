@@ -2085,7 +2085,7 @@ impl App {
                 if ready.skills.is_empty() {
                     self.view.notice(
                         Level::Info,
-                        "no skills; add them to .agents/skills/<name>/SKILL.md or ~/.config/rho/skills/<name>/SKILL.md",
+                        format!("no skills; add .agents/skills/<name>/SKILL.md in this project or a shared skill in {}/<name>/SKILL.md", crate::paths::config_home().join("agents/skills").display()),
                     );
                 } else {
                     self.skills_pick = Some(SkillsPicker::new(&ready.skills));
