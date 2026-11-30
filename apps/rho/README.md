@@ -92,7 +92,7 @@ compat = ["claude"]       # also read .claude/skills and ~/.claude/skills
 skill_dirs = ["~/shared/skills", "/opt/team/skills"]  # additional folders containing <name>/SKILL.md
 
 [themes.mine]             # a theme of your own: a base and colours over it
-base = "dark"             # text bright dim accent ok warn error info agent band select added removed rule
+base = "dark"             # text bright dim accent ok warn error info agent band select added removed rule block answer waiting code
 accent = "#7fb4ff"
 
 [rules]                   # "always allow" adds here
@@ -152,14 +152,15 @@ it and draws the conversation again:
 
 | Level | Shows |
 | --- | --- |
-| `minimal` (default) | the replies, and a line for each turn's calls: `◦ 8 calls · edited 2 files +40 −5 · 1 subagent · 2m 10s` |
-| `normal` | a line for each call, with a command's last three lines of output, an edit's first changed lines, a subagent's last calls |
-| `verbose` | each call with its output, up to 200 lines, and every call each subagent made |
+| `minimal` (default) | the replies, and a block for each turn's calls: `worked  8 calls · edited 2 files +40 −5 · 1 subagent · 2m 10s` |
+| `normal` | a block for each call: an edit's first changed lines, a failed command's last lines, a subagent's report in three lines |
+| `verbose` | each call with its output, up to 200 lines, a subagent's whole report and every call it made |
 
-The calls running show live under the transcript at every level. Each call is marked in the left column: `›` you, `•` an
-update while rho works (dim), `◇` reads and searches (grouped while they run back to back), `✎` an edit, `$` a command, `↳`
-a subagent, `☰` the plan, `◆` a skill, `⌁` another tool, an MCP one as `server · tool`. The answer is unmarked and
-brightest. The footer shows the model, effort and a context meter that turns yellow at 80% and red at 95%.
+The calls running show live under the transcript at every level. Everything in a turn is a block: an edge in the colour of
+its kind, the kind and what it acted on on the left of its first row, counts, time and `✓` `✗` `⠋` on the right. The kinds
+are `you`, `read`, `search`, `find`, `edit`, `run`, `input`, `plan`, a subagent's name and an MCP server's name; reads and
+searches made back to back merge into one block of each kind. Updates while rho works are a line led by `rho`, and the answer
+is a block of its own, its prose no wider than 110 columns. Secondary text is grey, never the terminal's faint mode. The footer shows the model, effort and a context meter that turns yellow at 80% and red at 95%.
 
 `/models` is a grid of models and their efforts, with each model's default `◎` and the session's choice `●`: ↑↓
 move to a model at its default, ←→ change the effort, Enter uses them here and for new sessions.

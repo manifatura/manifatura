@@ -112,7 +112,7 @@ impl StyleSheet for ChatMarkdown {
     }
 
     fn code(&self) -> Style {
-        super::theme::info()
+        super::theme::fg(super::theme::theme().code)
     }
 
     fn code_block_fence(&self) -> &str {
@@ -124,12 +124,15 @@ impl StyleSheet for ChatMarkdown {
     }
 }
 
+/// The widest prose runs, in columns.
+pub(crate) const PROSE: usize = 110;
+
 /// Markdown as wrapped lines: headings, lists, quotes, code and inline styles, as `tui-markdown` renders them.
 pub(crate) fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
-    // Keep ordinary terminals full-width; on wide ones let prose occupy at least 80%.
-    let prose_width = width.min(100).max(width - width / 5);
+    // Lines past ~110 columns are hard to follow; tables and code may use the rest of the width.
+    let prose_width = width.min(PROSE);
     let options = Options::new(ChatMarkdown)
-        .table_width(prose_width.min(u16::MAX as usize) as u16)
+        .table_width(width.min(u16::MAX as usize) as u16)
         .table_row_dividers(true);
     let rendered = tui_markdown::from_str_with_options(text, &options);
     let mut out = Vec::new();
@@ -159,7 +162,12 @@ pub(crate) fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
                     .len();
             " ".repeat(s.content[..lead].width())
         });
-        out.extend(wrap(spans, prose_width, &indent));
+        // A table's rows are laid out at the table's width already.
+        let table = spans
+            .first()
+            .is_some_and(|s| s.content.starts_with(['│', '├', '┌', '└', '┬', '┼']));
+        let limit = if table { width } else { prose_width };
+        out.extend(wrap(spans, limit, &indent));
     }
     out
 }
@@ -206,8 +214,8 @@ mod tests {
     }
 
     #[test]
-    fn prose_grows_with_the_terminal_and_leaves_code_room() {
-        for (width, expected) in [(80, 80), (120, 100), (160, 128), (220, 176)] {
+    fn prose_stops_at_a_readable_width_and_leaves_code_room() {
+        for (width, expected) in [(80, 80), (120, 110), (160, 110), (220, 110)] {
             assert_eq!(markdown(&"x".repeat(240), width)[0].width(), expected);
         }
         assert_eq!(
@@ -221,7 +229,7 @@ mod tests {
         let table = "| Issue | Why it matters |\n| --- | --- |\n\
                      | [First issue](https://example.org/issues/123) | Check the release notes before publishing. |\n\
                      | Second issue | Done. |";
-        for (width, max_width) in [(40, 40), (120, 100), (200, 160)] {
+        for (width, max_width) in [(40, 40), (120, 120), (200, 200)] {
             let rows = text(&markdown(table, width));
             let second = rows
                 .iter()

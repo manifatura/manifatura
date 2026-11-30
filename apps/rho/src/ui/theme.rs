@@ -17,7 +17,8 @@ use std::sync::RwLock;
 
 use ratatui::style::{Color, Modifier, Style};
 
-/// The colours of one theme. `None` for `dim` dims the text instead of colouring it.
+/// The colours of one theme. `None` for `dim` leaves secondary text in the body colour: rho never uses the
+/// terminal's faint mode, which many terminals draw too pale to read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Theme {
     /// Body text, and the brightest text: the answer, your messages.
@@ -39,6 +40,12 @@ pub(crate) struct Theme {
     pub(crate) added: Color,
     pub(crate) removed: Color,
     pub(crate) rule: Color,
+    /// Behind a block in the transcript, the answer's block, and a block that waits for you.
+    pub(crate) block: Color,
+    pub(crate) answer: Color,
+    pub(crate) waiting: Color,
+    /// Code and paths in prose.
+    pub(crate) code: Color,
 }
 
 const fn rgb(hex: u32) -> Color {
@@ -46,20 +53,24 @@ const fn rgb(hex: u32) -> Color {
 }
 
 const DARK: Theme = Theme {
-    text: rgb(0xdcd8cf),
-    bright: rgb(0xf4f1ea),
-    dim: Some(rgb(0x8d8a84)),
-    accent: rgb(0xe3a857),
-    ok: rgb(0x86c28d),
+    text: rgb(0xd4d5d1),
+    bright: rgb(0xf2f2ee),
+    dim: Some(rgb(0x9a9da2)),
+    accent: rgb(0xd7b45a),
+    ok: rgb(0x8cc17c),
     warn: rgb(0xe5c07b),
-    error: rgb(0xec7a72),
-    info: rgb(0x82aee0),
-    agent: rgb(0xb9a3e8),
-    band: rgb(0x1f2024),
-    select: rgb(0x2a2b30),
+    error: rgb(0xe0736b),
+    info: rgb(0x7aa6da),
+    agent: rgb(0xc397d8),
+    band: rgb(0x222429),
+    select: rgb(0x2a2b31),
     added: rgb(0x1b3022),
     removed: rgb(0x3a1f22),
     rule: rgb(0x34353a),
+    block: rgb(0x1b1c20),
+    answer: rgb(0x1e2024),
+    waiting: rgb(0x221e14),
+    code: rgb(0xe2c08d),
 };
 
 const LIGHT: Theme = Theme {
@@ -77,12 +88,16 @@ const LIGHT: Theme = Theme {
     added: rgb(0xe3f1e4),
     removed: rgb(0xf8e1df),
     rule: rgb(0xdcd7cb),
+    block: rgb(0xf3f0e8),
+    answer: rgb(0xf6f4ee),
+    waiting: rgb(0xf7ead2),
+    code: rgb(0x8a4b00),
 };
 
 const TERMINAL: Theme = Theme {
     text: Color::Reset,
     bright: Color::Reset,
-    dim: None,
+    dim: Some(Color::DarkGray),
     accent: Color::Yellow,
     ok: Color::Green,
     warn: Color::Yellow,
@@ -94,6 +109,10 @@ const TERMINAL: Theme = Theme {
     added: Color::Reset,
     removed: Color::Reset,
     rule: Color::DarkGray,
+    block: Color::Reset,
+    answer: Color::Reset,
+    waiting: Color::Reset,
+    code: Color::Cyan,
 };
 
 /// The built-in themes, with what each is for.
@@ -126,6 +145,16 @@ fn light_terminal() -> bool {
     matches!(background.rsplit(';').next(), Some("7" | "15"))
 }
 
+/// The terminal's own colours. Grey is its colour 8 on a dark background; on a light one, where colour 8 is
+/// hard to read, secondary text keeps the body colour.
+fn terminal() -> Theme {
+    let mut theme = TERMINAL;
+    if light_terminal() {
+        theme.dim = None;
+    }
+    theme
+}
+
 /// Your themes, from `[themes]`: a base and colours over it.
 pub(crate) type Themes = BTreeMap<String, BTreeMap<String, String>>;
 
@@ -139,7 +168,7 @@ pub(crate) fn resolve(name: Option<&str>, yours: &Themes) -> Result<(Theme, Stri
     match name.as_str() {
         "dark" => return Ok((DARK, name)),
         "light" => return Ok((LIGHT, name)),
-        "terminal" => return Ok((TERMINAL, name)),
+        "terminal" => return Ok((terminal(), name)),
         _ => {}
     }
     let Some(colours) = yours.get(&name) else {
@@ -150,7 +179,7 @@ pub(crate) fn resolve(name: Option<&str>, yours: &Themes) -> Result<(Theme, Stri
     let mut theme = match colours.get("base").map(String::as_str) {
         None | Some("dark") => DARK,
         Some("light") => LIGHT,
-        Some("terminal") => TERMINAL,
+        Some("terminal") => terminal(),
         Some(other) => {
             return Err(format!(
                 "theme {name}: base {other} is not dark, light or terminal"
@@ -184,6 +213,10 @@ pub(crate) fn resolve(name: Option<&str>, yours: &Themes) -> Result<(Theme, Stri
             "added" => &mut theme.added,
             "removed" => &mut theme.removed,
             "rule" => &mut theme.rule,
+            "block" => &mut theme.block,
+            "answer" => &mut theme.answer,
+            "waiting" => &mut theme.waiting,
+            "code" => &mut theme.code,
             other => return Err(format!("theme {name}: no colour {other}")),
         };
         *slot = colour;
@@ -216,11 +249,11 @@ pub(crate) fn fg(colour: Color) -> Style {
     Style::new().fg(colour)
 }
 
-/// Text that matters less: dimmed, or the theme's dim colour.
+/// Text that matters less: counts, times, hints. A colour, never the terminal's faint mode.
 pub(crate) fn dim() -> Style {
     match theme().dim {
         Some(colour) => fg(colour),
-        None => Style::new().add_modifier(Modifier::DIM),
+        None => fg(theme().text),
     }
 }
 
@@ -242,10 +275,6 @@ pub(crate) fn warn() -> Style {
 
 pub(crate) fn error() -> Style {
     fg(theme().error)
-}
-
-pub(crate) fn info() -> Style {
-    fg(theme().info)
 }
 
 pub(crate) fn agent() -> Style {
@@ -276,7 +305,10 @@ mod tests {
         assert_eq!(theme.accent, Color::Rgb(0x7f, 0xb4, 0xff));
         assert_eq!(theme.ok, Color::LightGreen);
         assert_eq!(theme.text, LIGHT.text);
-        assert_eq!(resolve(Some("terminal"), &yours).unwrap().0, TERMINAL);
+        assert_eq!(
+            resolve(Some("terminal"), &yours).unwrap().0.accent,
+            TERMINAL.accent
+        );
         assert!(resolve(Some("nope"), &yours).is_err());
         let wrong: Themes = BTreeMap::from([(
             "bad".to_string(),

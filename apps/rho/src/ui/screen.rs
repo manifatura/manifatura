@@ -106,7 +106,13 @@ impl Transcript {
         let margin = conversation_area(self.area).x;
         for line in &self.rows {
             write!(out, "{:width$}", "", width = usize::from(margin))?;
-            for span in &line.spans {
+            // A block's fill stops at its text in the shell's scrollback, which rewraps it on a resize.
+            let end = line
+                .spans
+                .iter()
+                .rposition(|span| !span.content.trim().is_empty())
+                .map_or(0, |i| i + 1);
+            for span in &line.spans[..end] {
                 let style = line.style.patch(span.style).into_crossterm();
                 let text = span.content.replace(char::is_control, "");
                 write!(out, "{}", style.apply(text))?;
@@ -162,9 +168,10 @@ mod tests {
             view.push(Item::answer(&format!("item {n} {}", "detail ".repeat(24))));
         }
         transcript.update(&mut view, 90);
-        transcript.top = Some(transcript.starts[8] + 1);
+        // Row 0 of an item is the blank before it, row 1 the answer block's first row, row 2 its text.
+        transcript.top = Some(transcript.starts[8] + 2);
         transcript.update(&mut view, 36);
-        assert_eq!(transcript.top, Some(transcript.starts[8] + 1));
+        assert_eq!(transcript.top, Some(transcript.starts[8] + 2));
         assert!(
             transcript.rows[transcript.top.unwrap()]
                 .to_string()
@@ -178,7 +185,7 @@ mod tests {
         let mut out = Vec::new();
         transcript.write(&mut out).unwrap();
         let text = String::from_utf8(strip_ansi_escapes::strip(out)).unwrap();
-        assert_eq!(text.trim(), "other conversation");
+        assert_eq!(text.trim(), "▎ answer\n▎ other conversation");
     }
 
     #[tokio::test]

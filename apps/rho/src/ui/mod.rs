@@ -3,6 +3,7 @@
 //! background commands come from its `Exec`.
 
 mod approval;
+mod block;
 mod files;
 mod layout;
 pub(crate) mod logs;
@@ -2785,49 +2786,23 @@ mod tests {
     }
 
     #[test]
-    fn draft_and_sent_message_share_padding_and_text_alignment() {
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-        use ratatui::style::{Color, Modifier};
-        use ratatui::widgets::Paragraph;
-
-        let mut app = loading_app();
-        let draft = "short\n12345678901";
-        app.input.insert_str(draft);
-        let (width, height) = (15, 20);
-        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
-        term.draw(|f| {
-            let area = layout::conversation_area(f.area());
-            let sent = Item::User(draft.into()).lines(area.width.into());
-            f.render_widget(Paragraph::new(sent), area);
-            app.draw(f);
-        })
-        .unwrap();
-        let buf = term.backend().buffer();
-        let surface = buf[(1, 1)].bg;
-        assert_ne!(surface, Color::Reset);
-        for top in [1, height - 6] {
-            for y in top..top + 5 {
-                assert!(
-                    (1..width - 1).all(|x| buf[(x, y)].bg == surface),
-                    "missing shading on row {y}"
-                );
-                assert_eq!(buf[(0, y)].bg, Color::Reset);
-                assert_eq!(buf[(width - 1, y)].bg, Color::Reset);
-                assert_eq!(buf[(width - 2, y)].symbol(), " ");
-            }
-            for y in [top, top + 4] {
-                assert!((0..width).all(|x| buf[(x, y)].symbol() == " "));
-            }
-            assert_eq!(buf[(1, top + 1)].symbol(), "›");
-            assert_eq!(buf[(3, top + 1)].symbol(), "s");
-            assert!(!buf[(3, top + 1)].modifier.contains(Modifier::BOLD));
-            assert_eq!(buf[(3, top + 2)].symbol(), "1");
-            assert_eq!(buf[(3, top + 3)].symbol(), "1");
+    fn a_sent_message_is_a_you_block_its_lines_under_the_first() {
+        let rows = Item::User("short\n12345678901".into()).lines(15);
+        let text: Vec<String> = rows
+            .iter()
+            .map(|r| r.to_string().trim_end().to_owned())
+            .collect();
+        assert_eq!(text, ["", "▎ you  short", "▎      12345678", "▎      901"]);
+        // The edge is rho's colour, and the fill runs to the right edge.
+        assert_eq!(rows[1].spans[0].style.fg, Some(theme::theme().accent));
+        for row in &rows[1..] {
+            assert_eq!(row.width(), 15);
+            assert!(
+                row.spans
+                    .iter()
+                    .all(|s| s.style.bg == Some(theme::theme().band))
+            );
         }
-        // Sent and draft, the chevron is rho's colour.
-        assert_eq!(buf[(1, 2)].fg, theme::theme().accent);
-        assert!(buf[(1, height - 5)].modifier.contains(Modifier::BOLD));
     }
 
     #[tokio::test]
