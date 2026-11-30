@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use crate::provider::{Connection, Model, Router, qualified};
 use anyhow::{Context, Result, bail};
-use manifatura::exec::Exec;
 use manifatura::kit::context::{ContextFile, ContextFiles, SystemPrompt};
 use manifatura::kit::{self, Approvals, Summarizer};
 use manifatura::policy::{Decision, Policy, Rules};
@@ -21,6 +20,7 @@ use manifatura::snapshots::Snapshots;
 use manifatura::store::JsonlStore;
 use manifatura::subagents::{Definition, Progress, Subagent, Subagents};
 use manifatura::tools::Local;
+use manifatura::tools::exec::{Exec, is_escalation};
 use manifatura::{
     Agent, Effort, Env, Message, Runtime, Session, SessionId, SessionMeta, Store, Tool,
 };
@@ -385,8 +385,7 @@ fn read_only_agent(agent: Agent, workspace: &Path, grants: &crate::mcp::Grants) 
                 Some(e.call.clone())
             };
             let ok = target.as_ref().is_some_and(|call| {
-                cx.tool(&call.name).is_some_and(|t| permitted(t, &grants))
-                    && !manifatura::exec::is_escalation(call)
+                cx.tool(&call.name).is_some_and(|t| permitted(t, &grants)) && !is_escalation(call)
             });
             async move {
                 if ok {
@@ -573,10 +572,7 @@ fn policy(
         .map_err(|e| anyhow::anyhow!("[rules] in {}: {e}", paths::PROJECT_CONFIG))?;
     let typing = exec.clone();
     let mut policy = policy
-        .when(
-            |call, _| manifatura::exec::is_escalation(call),
-            Decision::Ask,
-        )
+        .when(|call, _| is_escalation(call), Decision::Ask)
         .when(
             move |call, session| typing.types_into_escalated(call, session),
             Decision::Ask,

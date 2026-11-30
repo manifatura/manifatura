@@ -32,10 +32,10 @@ use crossterm::event::{
     PushKeyboardEnhancementFlags,
 };
 use crossterm::{execute, terminal};
-use manifatura::exec::ExecEvent;
 use manifatura::kit::{Answer, ApprovalEvent};
 use manifatura::skills::Skill;
 use manifatura::subagents::Progress;
+use manifatura::tools::exec::{EXEC_TOOL, ExecEvent, STDIN_TOOL};
 use manifatura::{Abort, Effort, Event, Session, SessionId, SessionMeta};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -700,7 +700,7 @@ impl App {
                 self.context = Some((*context_tokens, *context_window));
             }
             // A command a call left running is followed until it exits.
-            Event::ActionResult { name, output, .. } if name == manifatura::exec::EXEC_TOOL => {
+            Event::ActionResult { name, output, .. } if name == EXEC_TOOL => {
                 if let Some(id) = output
                     .lines()
                     .find_map(|l| l.strip_prefix("Process running with session ID "))
@@ -709,7 +709,7 @@ impl App {
                     self.background.insert(id);
                 }
             }
-            Event::ActionResult { name, output, .. } if name == manifatura::exec::STDIN_TOOL => {
+            Event::ActionResult { name, output, .. } if name == STDIN_TOOL => {
                 // A command whose exit the model read is done with.
                 if output
                     .lines()

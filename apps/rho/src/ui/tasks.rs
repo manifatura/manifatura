@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::{Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use manifatura::exec::ProcessInfo;
+use manifatura::tools::exec::ProcessInfo;
 use manifatura::{Outcome, SessionId};
 use ratatui::Frame;
 use ratatui::layout::Rect;
