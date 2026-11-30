@@ -332,14 +332,18 @@ impl ToolOutput {
             .filter(|line| !line.trim().is_empty())
             .collect();
         if self.subagent {
+            // A replayed subagent may not know its calls.
             let calls = match self.children.len() {
+                0 => String::new(),
                 1 => "1 call".to_owned(),
                 n => format!("{n} calls"),
             };
-            return (
-                join(calls, &self.seconds.map(duration).unwrap_or_default()),
-                false,
-            );
+            let time = self.seconds.map(duration).unwrap_or_default();
+            let facts = match calls.is_empty() {
+                true => time,
+                false => join(calls, &time),
+            };
+            return (facts, false);
         }
         if self.is_error {
             return (String::new(), false);
@@ -743,6 +747,82 @@ fn grey() -> Color {
 }
 
 impl Item {
+    /// Whether Alt-↑↓ stops on it: a block, not an update, a notice or the rest of the answer.
+    pub(crate) fn selectable(&self) -> bool {
+        match self {
+            Item::User(_) | Item::Reasoning { .. } | Item::Tool(_) | Item::Explored(_) => true,
+            Item::Assistant { update, opens, .. } => !update && *opens,
+            _ => false,
+        }
+    }
+
+    /// The item opened in place: a call with all its output, reasoning whole.
+    pub(crate) fn open_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let verbose = |tool: &Arc<ToolOutput>| {
+            let mut tool = (**tool).clone();
+            tool.verbosity = Verbosity::Verbose;
+            Arc::new(tool)
+        };
+        match self {
+            Item::Tool(tool) => Item::Tool(verbose(tool)).lines(width),
+            Item::Explored(calls) => {
+                Item::Explored(calls.iter().map(verbose).collect()).lines(width)
+            }
+            Item::Reasoning { text, seconds } => {
+                let body = plain(text.trim(), block::inner(width), dim());
+                let mut out = vec![Line::default()];
+                out.extend(
+                    Block::new("thought", grey(), Vec::new())
+                        .facts(seconds.map(duration).unwrap_or_default())
+                        .body(body)
+                        .lines(width),
+                );
+                out
+            }
+            other => other.lines(width),
+        }
+    }
+
+    /// What `c` copies of it: a command, a patch, a report, your message, the answer's text.
+    pub(crate) fn copy_text(&self) -> String {
+        match self {
+            Item::User(text) | Item::Assistant { text, .. } | Item::Reasoning { text, .. } => {
+                text.clone()
+            }
+            Item::Tool(tool) => match tool.name.as_str() {
+                "exec_command" => tool.summary.clone(),
+                "apply_patch" => tool
+                    .details
+                    .iter()
+                    .map(|(line, _)| line.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => tool.output.trim().to_owned(),
+            },
+            Item::Explored(calls) => calls
+                .iter()
+                .map(|c| c.summary.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        }
+    }
+
+    /// What it is, for a line that names it: `the run block`.
+    pub(crate) fn kind(&self) -> String {
+        match self {
+            Item::User(_) => "your message".into(),
+            Item::Assistant { .. } => "the answer".into(),
+            Item::Reasoning { .. } => "the thought".into(),
+            Item::Tool(tool) => format!("the {} block", kind(&tool.name, tool.subagent).0),
+            Item::Explored(calls) => match calls.first() {
+                Some(call) => format!("the {} block", kind(&call.name, false).0),
+                None => "the block".into(),
+            },
+            _ => "it".into(),
+        }
+    }
+
     /// The item as rows, after a blank row that separates it from the one before.
     pub(crate) fn lines(&self, width: usize) -> Vec<Line<'static>> {
         let theme = theme();

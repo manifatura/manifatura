@@ -1149,6 +1149,41 @@ impl App {
             self.transcript.page(key.code == KeyCode::PageUp);
             return;
         }
+        // Alt-↑↓ select a block of the conversation; while one is, Enter opens it in place, c copies it, @ puts it
+        // in the composer and Esc lets go. Any other key lets go and does what it does.
+        if key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Up | KeyCode::Down)
+        {
+            self.transcript
+                .select(if key.code == KeyCode::Up { -1 } else { 1 });
+            return;
+        }
+        if let Some(item) = self.transcript.chosen() {
+            let (text, kind) = (item.copy_text(), item.kind());
+            match key.code {
+                KeyCode::Enter => return self.transcript.toggle(),
+                KeyCode::Esc => return self.transcript.deselect(),
+                KeyCode::Char('c') if !ctrl => {
+                    let copied = crossterm::execute!(
+                        std::io::stdout(),
+                        crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
+                    );
+                    match copied {
+                        Ok(()) => self.view.notice(Level::Info, format!("copied {kind}")),
+                        Err(error) => self
+                            .view
+                            .notice(Level::Warn, format!("could not copy {kind}: {error}")),
+                    }
+                    return self.transcript.deselect();
+                }
+                KeyCode::Char('@') => {
+                    self.input
+                        .insert_str(format!("{kind}:\n```\n{text}\n```\n"));
+                    return self.transcript.deselect();
+                }
+                _ => self.transcript.deselect(),
+            }
+        }
         if self.completion_key(key) {
             return;
         }

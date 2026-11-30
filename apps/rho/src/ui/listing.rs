@@ -81,7 +81,11 @@ pub(crate) struct Listing {
 }
 
 /// The keys, as `/help` lists them.
-pub(crate) const KEYS: [(&str, &str); 16] = [
+pub(crate) const KEYS: [(&str, &str); 17] = [
+    (
+        "Alt-↑ Alt-↓",
+        "select a block; Enter opens it, c copies it, @ attaches it, Esc lets go",
+    ),
     (
         "Ctrl-K",
         "everything: sessions, models, skills, servers, commands, keys",

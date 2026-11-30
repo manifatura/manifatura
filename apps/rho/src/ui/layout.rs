@@ -591,7 +591,9 @@ impl App {
             .filter(|_| viewing.is_none())
             .map(|i| at(&parts, i));
         let tasks = self.tasks_button.is_some() || !self.children.is_empty();
-        let hint = if self.strip.is_some() {
+        let hint = if self.transcript.selected.is_some() {
+            "Enter open · c copy · @ attach · Alt-↑↓ next · Esc back"
+        } else if self.strip.is_some() {
             "↑↓ select · Enter show · t tasks · Esc back"
         } else if viewing.is_some() {
             "← → agents · ↓ list · Esc back to main"

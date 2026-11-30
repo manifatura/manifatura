@@ -22,6 +22,9 @@ pub(super) struct Transcript {
     top: Option<usize>,
     bottom: usize,
     area: Rect,
+    /// The block Alt-↑↓ selected, and the blocks opened in place.
+    pub(super) selected: Option<usize>,
+    opened: std::collections::BTreeSet<usize>,
 }
 
 impl Transcript {
@@ -47,9 +50,10 @@ impl Transcript {
             self.rows.clear();
             self.starts.clear();
         }
-        for item in &self.items[self.starts.len()..] {
+        for i in self.starts.len()..self.items.len() {
             self.starts.push(self.rows.len());
-            self.rows.extend(item.lines(width));
+            let rows = self.render(i, width);
+            self.rows.extend(rows);
         }
         if let Some((item, offset)) = anchor {
             let start = self.starts.get(item).copied().unwrap_or(self.rows.len());
@@ -64,6 +68,111 @@ impl Transcript {
                 start + offset
             });
         }
+    }
+
+    /// Item `i`'s rows: opened or not, and lit when it is the one selected.
+    fn render(&self, i: usize, width: usize) -> Vec<Line<'static>> {
+        let item = &self.items[i];
+        let mut rows = match self.opened.contains(&i) {
+            true => item.open_lines(width),
+            false => item.lines(width),
+        };
+        if self.selected == Some(i) {
+            let theme = super::theme::theme();
+            for row in &mut rows {
+                if row.spans.first().is_some_and(|s| s.content == "▎") {
+                    let fill = row.spans[0].style.bg;
+                    for span in &mut row.spans {
+                        if span.style.bg == fill {
+                            span.style.bg = Some(theme.select);
+                        }
+                    }
+                    row.spans[0].style.fg = Some(theme.bright);
+                }
+            }
+        }
+        rows
+    }
+
+    /// Draws item `i` again, after it was selected, opened or closed.
+    fn redraw(&mut self, i: usize) {
+        let Some(&start) = self.starts.get(i) else {
+            return;
+        };
+        let end = self.starts.get(i + 1).copied().unwrap_or(self.rows.len());
+        let rows = self.render(i, self.width);
+        let grown = rows.len() as isize - (end - start) as isize;
+        self.rows.splice(start..end, rows);
+        for later in &mut self.starts[i + 1..] {
+            *later = later.saturating_add_signed(grown);
+        }
+    }
+
+    /// Moves the selection to the previous (`-1`) or next block, from the latest when none is; past the latest it
+    /// goes back to the composer. The block comes into view.
+    pub(super) fn select(&mut self, step: isize) {
+        let blocks: Vec<usize> = (0..self.starts.len())
+            .filter(|&i| self.items[i].selectable())
+            .collect();
+        let at = self
+            .selected
+            .and_then(|s| blocks.iter().position(|&b| b == s));
+        let next = match (at, step < 0) {
+            (None, true) => blocks.last().copied(),
+            (None, false) => None,
+            (Some(at), true) => blocks.get(at.saturating_sub(1)).copied(),
+            (Some(at), false) => blocks.get(at + 1).copied(),
+        };
+        let before = std::mem::replace(&mut self.selected, next);
+        if let Some(before) = before {
+            self.redraw(before);
+        }
+        if let Some(next) = next {
+            self.redraw(next);
+            self.reveal(next);
+        }
+    }
+
+    /// Scrolls so item `i` is on screen.
+    fn reveal(&mut self, i: usize) {
+        let height = usize::from(self.area.height).max(1);
+        let start = self.starts[i];
+        let end = self.starts.get(i + 1).copied().unwrap_or(self.rows.len());
+        let top = self.top.unwrap_or(self.bottom);
+        // Above the view, or taller than it, it shows from its start; below, to its end.
+        let wanted = if start < top || end - start > height {
+            Some(start)
+        } else if end > top + height {
+            Some(end - height)
+        } else {
+            None
+        };
+        if let Some(wanted) = wanted {
+            self.top = (wanted < self.bottom).then_some(wanted);
+        }
+    }
+
+    /// Opens the selected block in place, or closes it.
+    pub(super) fn toggle(&mut self) {
+        if let Some(i) = self.selected {
+            if !self.opened.remove(&i) {
+                self.opened.insert(i);
+            }
+            self.redraw(i);
+            self.reveal(i);
+        }
+    }
+
+    /// Lets go of the selection.
+    pub(super) fn deselect(&mut self) {
+        if let Some(i) = self.selected.take() {
+            self.redraw(i);
+        }
+    }
+
+    /// The selected item.
+    pub(super) fn chosen(&self) -> Option<&Item> {
+        self.selected.and_then(|i| self.items.get(i))
     }
 
     pub(super) fn wheel(&mut self, column: u16, row: u16, up: bool) {
@@ -159,6 +268,40 @@ mod tests {
     };
     use manifatura::{Event, Message};
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn alt_arrows_select_blocks_and_enter_opens_one_in_place() {
+        let mut view = View::new();
+        let mut transcript = Transcript::default();
+        view.push(Item::User("first".into()));
+        view.push(Item::Notice(super::super::Level::Info, "a notice".into()));
+        for n in 0..12 {
+            view.push(Item::answer(&format!("answer {n}")));
+        }
+        transcript.update(&mut view, 60);
+        transcript.area = Rect::new(0, 0, 60, 6);
+        transcript.bottom = transcript.rows.len().saturating_sub(6);
+        // From the latest block back; the notice is not a block.
+        transcript.select(-1);
+        assert_eq!(transcript.selected, Some(13));
+        for _ in 0..12 {
+            transcript.select(-1);
+        }
+        assert_eq!(transcript.selected, Some(0));
+        // It came into view, lit.
+        let top = transcript.top.expect("scrolled up");
+        assert!(top <= transcript.starts[0] + 1, "{top}");
+        let row = &transcript.rows[transcript.starts[0] + 1];
+        assert_eq!(
+            row.spans[0].style.fg,
+            Some(crate::ui::theme::theme().bright)
+        );
+        // Past the latest, back to the composer.
+        for _ in 0..13 {
+            transcript.select(1);
+        }
+        assert_eq!(transcript.selected, None);
+    }
 
     #[test]
     fn resize_keeps_the_anchored_item_and_switching_conversations_resets_it() {

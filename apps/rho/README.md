@@ -149,6 +149,10 @@ effort, a server on or off, who sees a skill), Enter does the row's thing, Ctrl-
 the search, then closes. Ctrl-K opens it on everything at once, grouped by kind; Tab narrows it to one kind and
 Backspace on an empty search widens it again. Ctrl-R opens the sessions.
 
+Alt-↑ and Alt-↓ select a block of the conversation, from the latest back: Enter opens it in place (a call with all its
+output, a subagent's whole report, reasoning whole) or closes it, `c` copies it (a command, a patch, a report, the text)
+through the terminal's clipboard, `@` puts it in the composer, and Esc lets it go.
+
 Scroll over the transcript with the wheel or trackpad, or use Page Up and Page Down. The composer stays editable
 while you read. Scroll back to the bottom to follow new output. On exit, rho leaves the transcript through the
 latest reply in the terminal's scrollback, even if you were reading an earlier message.
