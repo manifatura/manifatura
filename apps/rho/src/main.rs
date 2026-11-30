@@ -125,7 +125,7 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
         default_model: config.model,
         default_effort: parse(config.effort)?,
         logs: cli.logs,
-        mouse: config.mouse.unwrap_or(false),
+        mouse: config.mouse.unwrap_or(true),
         themes: config.themes,
         sidebar: config.sidebar.unwrap_or(false),
         verbosity: config.verbosity.unwrap_or_default(),

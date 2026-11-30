@@ -75,8 +75,7 @@ pub(crate) struct Config {
     pub(crate) effort: Option<String>,
     /// The model's context window in tokens, which compaction measures against.
     pub(crate) context_window: Option<u32>,
-    /// Take the mouse, so the footer and the task list answer clicks. The terminal's scroll wheel then reaches
-    /// rho instead of the scrollback.
+    /// Enable transcript scrolling and clicks. Defaults to true; keyboard paging works without it.
     pub(crate) mouse: Option<bool>,
     /// The colours: `dark`, `light`, `terminal` or one under `[themes]`; without it, dark or light for the
     /// terminal's background.

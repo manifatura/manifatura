@@ -1,4 +1,4 @@
-//! What the screen shows of a session: finished items, written once into the terminal's scrollback, and the
+//! What the screen shows of a session: finished items, retained in the transcript, and the
 //! live part (the reply as it streams, the tools running) redrawn below them. It is fed manifatura's session
 //! events only.
 //!
@@ -1287,6 +1287,11 @@ impl View {
         self.streaming.clear();
         self.streamed = 0;
         self.opened = false;
+    }
+
+    pub(super) fn finish_transcript(&mut self) {
+        self.finish_reply();
+        self.flush_explored();
     }
 
     /// A stored conversation as items, when a session is resumed.

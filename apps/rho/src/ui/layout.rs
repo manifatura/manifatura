@@ -1,4 +1,4 @@
-//! The editable rows below the terminal's scrollback.
+//! The pinned controls below the scrollable transcript.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -117,8 +117,12 @@ impl App {
         rows as u16 + 2
     }
 
+    #[cfg(test)]
     pub(super) fn draw(&mut self, f: &mut Frame) {
-        let mut rows = f.area();
+        self.draw_controls(f, f.area());
+    }
+
+    pub(super) fn draw_controls(&mut self, f: &mut Frame, mut rows: Rect) {
         if let (Some(dialog), Some(ready)) = (&self.connect, &self.ready) {
             f.render_widget(
                 ratatui::widgets::Paragraph::new(dialog.prompt(&ready.connection))
@@ -380,29 +384,18 @@ impl App {
         );
     }
 
-    /// Use the same leading separator as a finished transcript item, space permitting.
-    pub(super) fn transcript_preview(&self, width: usize, available: usize) -> Vec<Line<'static>> {
-        if available == 0 {
-            return Vec::new();
-        }
-        let mut lines = self.view.live_lines(width, available);
+    /// Include the whole live paragraph so it can be scrolled before it is committed.
+    pub(super) fn transcript_preview(&self, width: usize) -> Vec<Line<'static>> {
+        let mut lines = self.view.live_lines(width, usize::MAX);
         if lines.is_empty() {
-            // The calls running now, as trees above the spinner, their latest lines when they do not fit.
-            let mut running = self.view.running_lines(width);
-            let room = available.saturating_sub(2);
-            if running.len() > room {
-                running.drain(..running.len() - room);
-            }
-            lines = running;
+            lines = self.view.running_lines(width);
             let activity = self.activity_line(width);
             if activity.spans.is_empty() {
                 return lines;
             }
             lines.push(activity);
         }
-        if lines.len() < available {
-            lines.insert(0, Line::default());
-        }
+        lines.insert(0, Line::default());
         lines
     }
 

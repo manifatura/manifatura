@@ -18,7 +18,7 @@ ignore = "0.4.33"
 manifatura = { workspace = true, features = ["auth", "kit", "mcp", "mcp-oauth", "policy", "pty", "sandbox", "skills", "snapshots", "store-jsonl", "subagents", "tools"] }
 nucleo-matcher = "0.3.1"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
-ratatui-crossterm = { version = "0.1.2", default-features = false, features = ["scrolling-regions"] }
+ratatui-crossterm = { version = "0.1.2", default-features = false }
 ratatui-textarea = "0.9.4"
 schemars.workspace = true
 serde.workspace = true

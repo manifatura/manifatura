@@ -84,7 +84,7 @@ One file, `$XDG_CONFIG_HOME/rho/config.toml` (else `~/.config/rho/config.toml`):
 ```toml
 model = "openai/gpt-5.2"  # new sessions start on it
 effort = "medium"         # and on this effort, when the model has it
-mouse = false             # clicks on the footer and task list; the scroll wheel then goes to rho
+mouse = true              # wheel scrolls the transcript; false leaves the mouse to the terminal
 theme = "dark"            # dark, light, terminal or one below; unset: dark or light for the terminal
 sidebar = false           # start with the sidebar open (Ctrl-B toggles it)
 verbosity = "minimal"     # minimal, normal or verbose: how much of each call shows (/verbosity)
@@ -142,6 +142,10 @@ Use `/mcp grants` to see this workspace's grants and `/mcp revoke <grant-id>` to
 In the chat, `/help` lists the commands: `/models` and `/effort`, `/tasks` and `/kill` for background commands
 and subagents, `/rules`, `/rewind`, `/resume`, `/theme`, `/verbosity`, `/sidebar` and more. Enter while the agent works steers it before
 its next step; Esc stops it.
+
+Scroll over the transcript with the wheel or trackpad, or use Page Up and Page Down. The composer stays editable
+while you read. Scroll back to the bottom to follow new output. On exit, rho leaves the transcript through the
+latest reply in the terminal's scrollback, even if you were reading an earlier message.
 
 How much of the agent's work the transcript shows is `verbosity` in `config.toml`, switched with `/verbosity`, which saves
 it and draws the conversation again:

@@ -1,5 +1,5 @@
-//! The chat on the terminal's main screen. The transcript goes into native scrollback; thinking and replies
-//! stream into it above the pinned controls. Approvals come from the agent's `Approvals` and are answered by id;
+//! The chat streams into a scrollable transcript above pinned controls. On exit, the transcript
+//! goes into native scrollback. Approvals come from the agent's `Approvals` and are answered by id;
 //! background commands come from its `Exec`.
 
 mod approval;
@@ -47,7 +47,7 @@ use self::logs::{LogLine, Logs};
 use self::mcp::McpPicker;
 use self::models::ModelPicker;
 use self::rewind::{Outcome, Point, Restore, Rewind};
-use self::screen::ChatScreen;
+use self::screen::Transcript;
 use self::skills::SkillsPicker;
 use self::tasks::{Action, Child, Tasks};
 use self::view::{Activity, Item, Level, View, agent_message, dim, tokens, typed};
@@ -158,6 +158,7 @@ pub(crate) struct Start {
 }
 
 struct App {
+    transcript: Transcript,
     connect: Option<Dialog>,
     login: Option<tokio::task::JoinHandle<Result<()>>>,
     view: View,
@@ -317,7 +318,7 @@ fn is_command(name: &str) -> bool {
 
 /// Runs the screen until the person quits. Returns the session to mention on the way out.
 pub(crate) async fn run(start: Start, logs: &mut Logs) -> (Option<SessionId>, Result<()>) {
-    let mut term = match ChatScreen::open() {
+    let mut term = match ratatui::try_init() {
         Ok(term) => term,
         Err(error) => {
             ratatui::restore();
@@ -327,9 +328,7 @@ pub(crate) async fn run(start: Start, logs: &mut Logs) -> (Option<SessionId>, Re
     let enhanced = matches!(terminal::supports_keyboard_enhancement(), Ok(true));
     let mut out = std::io::stdout();
     let _ = execute!(out, EnableBracketedPaste);
-    // Clicks reach the screen only with the mouse captured, which also takes the scroll wheel from the terminal:
-    // only when there is a log to open.
-    let mouse = start.options.logs || start.options.mouse;
+    let mouse = start.options.mouse;
     if mouse {
         let _ = execute!(out, EnableMouseCapture);
     }
@@ -340,12 +339,11 @@ pub(crate) async fn run(start: Start, logs: &mut Logs) -> (Option<SessionId>, Re
         );
     }
 
-    // Terminal input is read on its own thread, polling, so that the terminal is free between polls to answer
-    // the viewport's questions about the cursor.
+    // Poll so the input thread can stop before the shell takes over again.
     let (keys, mut input) = mpsc::unbounded_channel();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reading = stop.clone();
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
         while !reading.load(std::sync::atomic::Ordering::Relaxed) {
             if terminal_events::poll(Duration::from_millis(100)).unwrap_or(false) {
                 let Ok(event) = terminal_events::read() else {
@@ -358,9 +356,10 @@ pub(crate) async fn run(start: Start, logs: &mut Logs) -> (Option<SessionId>, Re
         }
     });
 
-    let (session, result) = screen(&mut term, start, logs, &mut input).await;
+    let (session, result, transcript) = screen(&mut term, start, logs, &mut input).await;
 
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = reader.join();
     if enhanced {
         let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     }
@@ -368,17 +367,17 @@ pub(crate) async fn run(start: Start, logs: &mut Logs) -> (Option<SessionId>, Re
         let _ = execute!(std::io::stdout(), DisableMouseCapture);
     }
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
-    let _ = term.finish();
-    ratatui::restore();
-    (session, result)
+    drop(term);
+    let restored = ratatui::try_restore().and_then(|()| transcript.write(std::io::stdout().lock()));
+    (session, result.and(restored.map_err(Into::into)))
 }
 
 async fn screen(
-    term: &mut ChatScreen,
+    term: &mut ratatui::DefaultTerminal,
     start: Start,
     logs: &mut Logs,
     keys: &mut mpsc::UnboundedReceiver<Input>,
-) -> (Option<SessionId>, Result<()>) {
+) -> (Option<SessionId>, Result<()>, Transcript) {
     let Start {
         cwd,
         store,
@@ -407,7 +406,7 @@ async fn screen(
 
     let result: Result<()> = async {
         loop {
-            term.draw(&mut app)?;
+            term.draw(|f| app.draw_screen(f))?;
             if app.quit {
                 return Ok(());
             }
@@ -459,8 +458,8 @@ async fn screen(
     if let (Some(ready), Some(id)) = (&app.ready, &id) {
         ready.exec.kill_all(id);
     }
-    drop(app);
-    (id, result)
+    app.transcript.finish(&mut app.view);
+    (id, result, app.transcript)
 }
 
 /// Your messages on the session's current branch, newest first, each with the snapshot its turn took.
@@ -577,6 +576,7 @@ impl App {
         view.verbosity = options.verbosity;
         Self {
             connect: None,
+            transcript: Transcript::default(),
             login: None,
             view,
             input: composer(),
@@ -913,6 +913,14 @@ impl App {
         match input {
             Input::Key(key) if key.kind != KeyEventKind::Release => self.key(key).await,
             Input::Mouse(MouseEvent {
+                kind: kind @ (MouseEventKind::ScrollUp | MouseEventKind::ScrollDown),
+                column,
+                row,
+                ..
+            }) => self
+                .transcript
+                .wheel(column, row, kind == MouseEventKind::ScrollUp),
+            Input::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column,
                 row,
@@ -1078,6 +1086,10 @@ impl App {
                 }
                 _ => {}
             }
+            return;
+        }
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            self.transcript.page(key.code == KeyCode::PageUp);
             return;
         }
         if self.completion_key(key) {
@@ -1841,7 +1853,7 @@ impl App {
             self.view.notice(
                 Level::Info,
                 "Enter sends (while the agent works, before its next step) · Shift+Enter inserts a line · @ picks a file · \
-                 Tab completes · Esc or Ctrl-C stops the agent · Ctrl-D or Ctrl-C twice quits · Up and Down recall what \
+                 Tab completes · wheel or Page Up/Down scrolls the transcript · Esc or Ctrl-C stops the agent · Ctrl-D or Ctrl-C twice quits · Up and Down recall what \
                  you sent · on an empty composer, ← → step through the session and its subagents, ↓ selects one in the agents strip (t there: the background tasks), Esc goes back · \
                  Ctrl-B shows or hides the sidebar · \
                  with --logs, click logs (or Ctrl-L) for the log",
