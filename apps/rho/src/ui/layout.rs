@@ -57,8 +57,13 @@ fn path_label(path: &str, width: usize) -> String {
 
 impl App {
     pub(super) fn pane_height(&self, width: u16, height: u16) -> u16 {
-        if self.connect.is_some() {
-            return 4.min(height);
+        // An action waits as a block by the composer, the footer under it.
+        if let Some(lines) = self.action_lines(
+            conversation_area(Rect::new(0, 0, width, height))
+                .width
+                .into(),
+        ) {
+            return (lines.len() as u16 + 1).min(height);
         }
         let limit = (height / 2)
             .clamp(6, 12)
@@ -111,12 +116,24 @@ impl App {
     }
 
     pub(super) fn draw_controls(&mut self, f: &mut Frame, mut rows: Rect) {
-        if let (Some(dialog), Some(ready)) = (&self.connect, &self.ready) {
+        let width = conversation_area(rows).width.into();
+        if let Some(lines) = self.action_lines(width) {
+            let footer = Rect {
+                y: rows.bottom().saturating_sub(1),
+                height: 1,
+                ..rows
+            };
+            rows.height = rows.height.saturating_sub(1);
+            let top = rows.bottom().saturating_sub(lines.len() as u16).max(rows.y);
             f.render_widget(
-                ratatui::widgets::Paragraph::new(dialog.prompt(&ready.connection))
-                    .wrap(ratatui::widgets::Wrap { trim: false }),
-                rows,
+                ratatui::widgets::Paragraph::new(lines),
+                conversation_area(Rect {
+                    y: top,
+                    height: rows.bottom() - top,
+                    ..rows
+                }),
             );
+            self.draw_footer(f, footer);
             return;
         }
         if let Some(ask) = self.asks.front() {
@@ -225,6 +242,65 @@ impl App {
         if let Some(footer) = footer_row {
             self.draw_footer(f, footer);
         }
+    }
+
+    /// An action that waits for you, as a block by the composer, with its keys under it: `/connect`, or
+    /// deleting a session.
+    pub(super) fn action_lines(&self, width: usize) -> Option<Vec<Line<'static>>> {
+        let theme = theme();
+        let inner = super::block::inner(width);
+        let (block, keys) = if let (Some(dialog), Some(ready)) = (&self.connect, &self.ready) {
+            connect_block(dialog, &ready.connection, inner)
+        } else if self.resume_delete {
+            let found = self.resume_found();
+            let session = found
+                .get(self.resume_pick.unwrap_or(0))
+                .map(|(i, _)| &self.sessions[*i])?;
+            let name = session
+                .label
+                .clone()
+                .unwrap_or_else(|| session.id.to_string());
+            let block = super::block::Block::new(
+                "delete",
+                theme.error,
+                vec![
+                    Span::styled(name, Style::new().fg(theme.bright)),
+                    Span::styled("  and its subagents' sessions", dim()),
+                ],
+            )
+            .fill(theme.waiting)
+            .body(vec![Line::from(vec![
+                Span::styled(
+                    " y ",
+                    Style::new()
+                        .fg(theme.accent)
+                        .bg(theme.select)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "Delete ",
+                    Style::new()
+                        .fg(theme.bright)
+                        .bg(theme.select)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("   "),
+                Span::styled(
+                    "n ",
+                    Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("Keep it"),
+            ])]);
+            (block, "y delete · n keep it · Esc keep it")
+        } else {
+            return None;
+        };
+        let mut lines = vec![Line::default()];
+        lines.extend(block.lines(width));
+        let mut hint = vec![Span::raw("   ")];
+        hint.extend(hint_spans(keys));
+        lines.push(Line::from(hint));
+        Some(lines)
     }
 
     /// What the command bar shows, if it is open: the list a command or a shortcut opened, or the commands as you
@@ -640,7 +716,9 @@ impl App {
             .filter(|_| viewing.is_none())
             .map(|i| at(&parts, i));
         let tasks = self.tasks_button.is_some() || !self.children.is_empty();
-        let hint = if self.transcript.selected.is_some() {
+        let hint = if self.connect.is_some() || self.resume_delete {
+            "Esc cancel"
+        } else if self.transcript.selected.is_some() {
             "Enter open · c copy · @ attach · Alt-↑↓ next · Esc back"
         } else if self.strip.is_some() {
             "↑↓ select · Enter show · t tasks · Esc back"
@@ -716,4 +794,117 @@ pub(super) fn hint_spans(hint: &str) -> Vec<Span<'static>> {
         spans.push(Span::styled(part[at..].to_owned(), dim()));
     }
     spans
+}
+
+/// `/connect` as a block that waits for you: the step it is at, its choices or the key being typed.
+fn connect_block(
+    dialog: &crate::connect::Dialog,
+    current: &crate::provider::Connection,
+    inner: usize,
+) -> (super::block::Block, &'static str) {
+    use crate::connect::{Dialog, METHODS};
+    let theme = theme();
+    let now = current.label();
+    let head = |step: &str, what: &str| {
+        vec![
+            Span::styled(step.to_owned(), Style::new().fg(theme.bright)),
+            Span::styled(format!("  ›  {what}"), dim()),
+        ]
+    };
+    let row = |at: bool, mark: &str, name: &str, about: &str, fact: &str| {
+        let mut spans = vec![
+            Span::styled(
+                if at { " › " } else { "   " },
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{mark} "), Style::new().fg(theme.ok)),
+            Span::styled(
+                format!("{name:<16}"),
+                match at {
+                    true => Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                    false => Style::new().fg(theme.bright),
+                },
+            ),
+            Span::raw(about.to_owned()),
+        ];
+        if !fact.is_empty() {
+            spans.push(Span::styled(format!("   {fact}"), dim()));
+        }
+        let mut line = Line::from(super::block::clip_spans(spans, inner));
+        if at {
+            line = line.style(Style::new().bg(theme.select));
+        }
+        line
+    };
+    let (target, step, body, keys) = match dialog {
+        Dialog::Providers => (
+            head("a provider", "which one should rho use?"),
+            "1 of 3",
+            vec![row(
+                true,
+                " ",
+                "OpenAI",
+                "models from your ChatGPT plan or an API key",
+                now,
+            )],
+            "Enter choose · Esc cancel",
+        ),
+        Dialog::OpenAi(selected) => {
+            let set = std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.is_empty());
+            let rows = METHODS
+                .iter()
+                .enumerate()
+                .map(|(i, (name, about))| {
+                    let current = match i {
+                        0 => now == "ChatGPT plan",
+                        1 => now.contains("saved key"),
+                        _ => now.contains("environment"),
+                    };
+                    let fact = match (current, i, set) {
+                        (true, _, _) => "now",
+                        (false, 2, false) => "not set",
+                        _ => "",
+                    };
+                    row(
+                        i == *selected,
+                        if current { "●" } else { " " },
+                        name,
+                        about,
+                        fact,
+                    )
+                })
+                .collect();
+            (
+                head("OpenAI", "how should rho reach it?"),
+                "2 of 3",
+                rows,
+                "↑↓ move · Enter connect · ← providers · Esc cancel",
+            )
+        }
+        Dialog::Key(key) => (
+            head("OpenAI", "API key"),
+            "3 of 3",
+            vec![
+                Line::raw(
+                    "Paste a key from platform.openai.com/api-keys. rho keeps it, owner-only.",
+                ),
+                Line::from(vec![
+                    Span::styled(
+                        "•".repeat(key.chars().count().min(inner.saturating_sub(2))),
+                        Style::new().fg(theme.bright),
+                    ),
+                    Span::styled(" ", Style::new().bg(theme.text)),
+                ]),
+                Line::styled("Blank keeps the key rho already has.", dim()),
+            ],
+            "Enter save and connect · ← methods · Esc cancel",
+        ),
+    };
+    let mut block = super::block::Block::new("connect", theme.accent, target)
+        .fill(theme.waiting)
+        .facts(format!("? {step}"));
+    let mut body = body;
+    body.insert(0, Line::default());
+    block = block.body(body);
+    (block, keys)
 }

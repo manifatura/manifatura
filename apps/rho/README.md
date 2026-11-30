@@ -10,7 +10,7 @@ cargo run -p rho -- --resume [ID]    # one of them, or the list
 cargo run -p rho -- models           # models for the active connection
 ```
 
-Use `/connect` → **OpenAI** to enter an API key, use `OPENAI_API_KEY`, or sign in with ChatGPT. Entered keys are masked and saved in `~/.config/rho/openai.json` (under `$XDG_CONFIG_HOME` if set), readable only by your user. Environment keys aren’t saved. An existing ChatGPT login stays active until you switch; the footer shows which connection pays for requests.
+Use `/connect` → **OpenAI** to sign in with ChatGPT, enter an API key, or use `OPENAI_API_KEY`. It waits as a block by the composer, a step at a time (← goes back one), and leaves a record in the conversation once connected. Entered keys are masked and saved in `~/.config/rho/openai.json` (under `$XDG_CONFIG_HOME` if set), readable only by your user. Environment keys aren’t saved. An existing ChatGPT login stays active until you switch; the footer shows which connection pays for requests.
 
 Use `/models` to choose a model. ChatGPT lists your plan’s models. With an API key, `/models` and `rho models` list the IDs OpenAI returns for that key, including models for other tasks. Choose a Responses model that supports tool calls. If your key cannot list models, use `/models openai/<model-id>` or `rho --model openai/<model-id>` directly. Older model settings without a provider prefix still refer to OpenAI.
 
@@ -144,7 +144,8 @@ commands and subagents, `/rules`, `/rewind`, `/resume`, `/theme`, `/verbosity`, 
 agent works steers it before its next step; Esc stops it.
 
 Every list opens in the command bar at the top of the screen: sessions, models, servers, skills, tasks, messages to
-rewind to, `/help`, `/status` and `/rules`. Typing `/` on an empty composer opens it on the commands, and Ctrl-K,
+rewind to, `/help`, `/status` and `/rules`. Actions that need you (`/connect`, deleting a session, approvals) wait instead as a block by the composer and leave a
+one-line record when done. Typing `/` on an empty composer opens it on the commands, and Ctrl-K,
 Ctrl-R, ↓ on an empty composer and a list command such as `/models` open it on their list; Esc gives back what you
 typed. Typing searches it, the matched letters underlined; ↑↓ move, ←→ change the selected row's value (an
 effort, a server on or off, who sees a skill), Enter does the row's thing, Ctrl-D deletes or stops, and Esc clears

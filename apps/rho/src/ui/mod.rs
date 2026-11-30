@@ -1684,10 +1684,11 @@ impl App {
                 if let Some(ready) = &mut self.ready {
                     ready.models.clear();
                     ready.router.update(&connection, &[]);
-                    self.view.notice(
-                        Level::Info,
-                        format!("{} · /models to choose a model", connection.label()),
-                    );
+                    self.view.push(Item::Record {
+                        kind: "connect".into(),
+                        text: format!("OpenAI · {}", connection.label()),
+                        note: "/models to choose a model".into(),
+                    });
                     ready.connection = connection;
                 }
             }
@@ -1900,7 +1901,11 @@ impl App {
                 .notice(Level::Error, format!("could not delete {name}: {error}")),
             None => {
                 self.sessions.remove(at);
-                self.view.notice(Level::Info, format!("deleted {name}"));
+                self.view.push(Item::Record {
+                    kind: "delete".into(),
+                    text: name.to_string(),
+                    note: "with its subagents' sessions".into(),
+                });
             }
         }
         let left = self.resume_found().len();
