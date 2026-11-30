@@ -190,7 +190,7 @@ impl McpPicker {
         if !matches!(server.status, Status::Disabled | Status::Starting) {
             hint.push("r reconnect".into());
         }
-        hint.push("Esc close".into());
+        hint.push("Esc close · /mcp grants for workspace access".into());
         rows.push(Line::styled(hint.join(" · "), dim()));
         rows.truncate(height);
         rows

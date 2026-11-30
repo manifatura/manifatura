@@ -47,7 +47,7 @@ fn source(skill: &manifatura::skills::Skill) -> &'static str {
     match skill.source {
         Source::Builtin => "built in",
         _ if from_claude => "claude",
-        Source::Project => "project",
+        Source::Project => "workspace",
         _ => "user",
     }
 }

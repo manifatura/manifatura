@@ -95,7 +95,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/mcp",
         "",
-        "the MCP servers: where each stands, sign in, reconnect, turn on or off",
+        "manage MCP servers; /mcp grants lists workspace approvals and read-only tools",
     ),
     (
         "/skills",
@@ -1206,7 +1206,7 @@ impl App {
         self.view.notice(
             Level::Info,
             format!(
-                "Updated {changed} skill{plural} in this project ({}); the model sees the change from the next session (/new)",
+                "Updated {changed} skill{plural} in this workspace ({}); the model sees the change from the next session (/new)",
                 crate::paths::PROJECT_CONFIG
             ),
         );
@@ -1927,7 +1927,7 @@ impl App {
             self.view.notice(
                 Level::Info,
                 format!(
-                    "rules: [rules] in {} (yours) and in {} (the project's: ask and deny only)",
+                    "rules: [rules] in {} (yours) and in {} (workspace: ask and deny only)",
                     ready.config_path.display(),
                     crate::paths::PROJECT_CONFIG
                 ),
@@ -2067,6 +2067,12 @@ impl App {
                 }
                 Ok(points) => self.rewind = Some(Rewind::new(points)),
             },
+            "/mcp" if !argument.is_empty() => {
+                match ready.grants.manage(argument, ready.agent.tool_list()) {
+                    Ok(message) => self.view.notice(Level::Info, message),
+                    Err(error) => self.view.notice(Level::Warn, error.to_string()),
+                }
+            }
             "/mcp" => {
                 if ready.servers.is_empty() {
                     self.view.notice(
@@ -2085,7 +2091,7 @@ impl App {
                 if ready.skills.is_empty() {
                     self.view.notice(
                         Level::Info,
-                        "no skills; add .agents/skills/<name>/SKILL.md in this project or ~/.agents/skills/<name>/SKILL.md to share it across projects",
+                        "no skills; add .agents/skills/<name>/SKILL.md in this workspace or ~/.agents/skills/<name>/SKILL.md to share it across workspaces",
                     );
                 } else {
                     self.skills_pick = Some(SkillsPicker::new(&ready.skills));

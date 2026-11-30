@@ -94,6 +94,7 @@ pub(crate) struct ChatOptions {
 
 /// The agent and its session, set up once rho is connected.
 pub(crate) struct Prepared {
+    pub(crate) grants: crate::mcp::Grants,
     pub(crate) runtime: Runtime,
     pub(crate) agent: Agent,
     pub(crate) session: Session,
@@ -150,6 +151,7 @@ pub(crate) async fn prepare(
         problems.push(format!("could not read the provider connection: {error}"));
         Connection::Disconnected
     });
+    let grants = crate::mcp::Grants::new(&paths::config_dir(), &cwd, &mcp)?;
     let servers_starting = tokio::spawn(crate::mcp::start(mcp));
     // The session to open, and what it last chose: a session keeps its model and effort, whatever the defaults
     // are now, until one is chosen for it (a flag, /model, /effort).
@@ -203,11 +205,16 @@ pub(crate) async fn prepare(
     tools.push(crate::plan::update_plan());
     let (progress, watched) = tokio::sync::mpsc::unbounded_channel();
     let project = paths::project_config(&cwd)?;
+    let workspace = cwd.clone();
+    let read_grants = grants.clone();
     let subagents = subagents(
         &paths::config_dir().join("agents"),
         &cwd.join(PROJECT_AGENTS),
         &mut problems,
     )
+    .with_read_only(move |agent| {
+        read_only_agent(agent, &workspace, &read_grants).map_err(|e| e.to_string())
+    })
     .on_event(move |p: &Progress| {
         let _ = progress.send(p.clone());
     });
@@ -285,7 +292,10 @@ pub(crate) async fn prepare(
         agent = agent.hooks(kit::catalog());
     }
     let agent = agent
-        .hooks(policy.hooks(&approvals))
+        .hooks(grants.hooks(policy.clone(), approvals.clone()))
+        .hooks(policy.hooks_when(&approvals, |tool| {
+            tool.and_then(Tool::remote_origin).is_none()
+        }))
         .hooks(exec.hooks())
         .hooks(snapshots.hooks())
         // Older turns' tool results stay in the session but out of the requests; a summary is asked for only past
@@ -308,6 +318,7 @@ pub(crate) async fn prepare(
         Vec::new()
     };
     Ok(Prepared {
+        grants,
         runtime,
         agent,
         session,
@@ -335,6 +346,57 @@ pub(crate) async fn prepare(
         connection,
         router,
     })
+}
+
+/// Drop tools that cannot run read-only before catalog discovery. Check again at
+/// dispatch so a revocation applies to an already running child as well.
+fn read_only_agent(agent: Agent, workspace: &Path, grants: &crate::mcp::Grants) -> Result<Agent> {
+    fn permitted(tool: &Tool, grants: &crate::mcp::Grants) -> bool {
+        if tool.remote_origin().is_some() {
+            return grants.trusted_read(tool);
+        }
+        matches!(
+            tool.name(),
+            "read" | "grep" | "glob" | "exec_command" | "write_stdin" | "task" | kit::SEARCH_TOOL
+        )
+    }
+    if std::env::temp_dir()
+        .canonicalize()?
+        .starts_with(workspace.canonicalize()?)
+    {
+        bail!("read-only access needs a scratch directory outside the workspace");
+    }
+    let sandbox = Sandbox::new(Local::new(workspace)?)?.read_only()?;
+    let remove: Vec<_> = agent
+        .tool_list()
+        .iter()
+        .filter(|t| !permitted(t, grants))
+        .map(|t| t.name().to_owned())
+        .collect();
+    let agent = remove
+        .into_iter()
+        .fold(agent, |a, name| a.without_tool(&name));
+    let grants = grants.clone();
+    Ok(agent.env(sandbox).hooks_first(manifatura::Hooks::new().on(
+        move |e: manifatura::hook::ToolCall, cx| {
+            let target = if e.call.name == kit::CALL_TOOL {
+                kit::unwrap_call(&e.call).ok()
+            } else {
+                Some(e.call.clone())
+            };
+            let ok = target.as_ref().is_some_and(|call| {
+                cx.tool(&call.name).is_some_and(|t| permitted(t, &grants))
+                    && !manifatura::exec::is_escalation(call)
+            });
+            async move {
+                if ok {
+                    manifatura::hook::Decision::Run(e)
+                } else {
+                    manifatura::hook::Decision::Deny("not available with read-only access".into())
+                }
+            }
+        },
+    )))
 }
 
 /// The session whose turn last failed because its context no longer fit the window.
@@ -392,12 +454,11 @@ pub(crate) fn with_server_tools(
     skills: &SkillSet,
     cwd: &Path,
 ) -> Agent {
-    let prefix = format!("{server}__");
     let old: Vec<String> = agent
         .tool_list()
         .iter()
+        .filter(|tool| tool.remote_origin().is_some_and(|(s, _)| s == server))
         .map(|tool| tool.name().to_owned())
-        .filter(|name| name.starts_with(&prefix))
         .collect();
     let agent = old
         .iter()
@@ -499,7 +560,7 @@ fn policy(
         .map_err(|e| anyhow::anyhow!("[rules] in {}: {e}", config_path.display()))?;
     if !project.allow.is_empty() {
         problems.push(format!(
-            "{} allows {}: a project's rules may only ask and deny, so these were left out; add them under [rules] \
+            "{} allows {}: workspace rules may only ask and deny, so these were left out; add them under [rules] \
              in {} to allow them",
             paths::PROJECT_CONFIG,
             project.allow.join(", "),
@@ -662,6 +723,76 @@ mod tests {
             name: name.into(),
             input,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn nested_read_only_agents_can_inspect_but_not_change_a_plain_workspace() {
+        use manifatura::{Content, testing::ScriptedProvider};
+        let root = std::env::temp_dir().join(manifatura::new_id());
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("notes"), "original").unwrap();
+        let grants = crate::mcp::Grants::new(&root.join("config"), &workspace, &[]).unwrap();
+        let reviewer = Definition::parse(
+            "---\nname: reviewer\ndescription: Inspect\naccess: read_only\n---\n",
+        )
+        .unwrap();
+        let subs = Subagents::new([
+            Subagent::from_definition(reviewer),
+            Subagent::like_parent("helper", "Inspect"),
+        ])
+        .max_depth(2)
+        .with_read_only(move |agent| {
+            read_only_agent(agent, &workspace, &grants).map_err(|e| e.to_string())
+        });
+        let provider = ScriptedProvider::new()
+            .call("task",json!({"agent":"reviewer","prompt":"inspect"}))
+            .call("task",json!({"agent":"helper","prompt":"inspect"}))
+            .calls(&[
+                ("exec_command",json!({"cmd":"cat notes"})),
+                ("exec_command",json!({"cmd":"echo changed > notes"})),
+                ("exec_command",json!({"cmd":"echo escalated > notes","sandbox_permissions":"require_escalated"})),
+                ("apply_patch",json!({"input":"*** Begin Patch\n*** Delete File: notes\n*** End Patch"})),
+            ])
+            .text("inspected").text("reviewed").text("done");
+        let agent = Agent::new("test")
+            .tools(Exec::new().escalation(true).tools())
+            .tool(
+                manifatura::tools::by_name(&["apply_patch"])
+                    .unwrap()
+                    .remove(0),
+            )
+            .tool(subs.tool());
+        let rt = Runtime::builder().provider(provider.clone()).build();
+        rt.session(&agent, SessionId::new())
+            .prompt("Go")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let responses = &provider.requests()[3].messages;
+        let output: Vec<_> = responses
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|c| match c {
+                Content::ToolResult { output, .. } => Some(output.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(output.iter().any(|s| s.contains("original")), "{output:?}");
+        assert!(
+            output
+                .iter()
+                .any(|s| s.contains("not available with read-only access")),
+            "{output:?}"
+        );
+        assert_eq!(
+            std::fs::read(root.join("workspace/notes")).unwrap(),
+            b"original"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

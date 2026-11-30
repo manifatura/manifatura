@@ -113,19 +113,27 @@ The `rules.toml` and `mcp.toml` of earlier versions are moved into it on first s
 
 ### Optional subagents
 
-Rho ships without subagents. To add one, copy the [read-only explorer example](docs/examples/explore.md) into `.rho/agents/explore.md` for this project or `$XDG_CONFIG_HOME/rho/agents/explore.md` for all projects (`~/.config/rho/agents` by default). On the next launch, `/explore <question>` starts it directly, and the main agent can delegate to it through `task`. A project file replaces the entire personal definition with the same `name`.
+Rho ships without subagents. To add one, copy the [read-only explorer example](docs/examples/explore.md) into `.rho/agents/explore.md` for this workspace or `$XDG_CONFIG_HOME/rho/agents/explore.md` for all workspaces (`~/.config/rho/agents` by default). On the next launch, `/explore <question>` starts it directly, and the main agent can delegate to it through `task`. A workspace file replaces the entire personal definition with the same `name`.
 
 The Markdown body supplies the instructions. Frontmatter sets `name`, `description`, and optionally `model`, `effort`, `max_steps`, and `tools`. Omit `model` and `effort` to inherit the session's choices. Omit `tools` or use `tools: ["*"]` for all available tools; `tools: [read, "mcp__github__*"]` allows only `read` and tools from the connected `github` server. `mcp__*__*` matches every MCP tool. Normal sandbox and approval rules still apply.
+
+Set `access: read_only` to restrict a subagent and its descendants. This does not add tools. Include `exec_command` in `tools` if the subagent needs shell commands such as `git diff`. On macOS, those commands cannot write to the workspace, reach network or local services, or escalate. On platforms without this isolation, the subagent refuses to start. Omit `access` to keep the existing behavior.
+
+### Workspace MCP approvals
+
+Choose **Always allow this tool in this workspace** at an MCP prompt to allow later calls with any arguments to that exact tool on the same configured connection. A workspace is the folder you opened; it need not be a Git repository. Opening a nested folder separately does not inherit the grant.
+
+Use `/mcp grants` to see this workspace's grants and `/mcp revoke <grant-id>` to remove one. To make a remote tool available to read-only subagents, separately use `/mcp trust-read <tool-name>` with the name shown by `/mcp`. This is your assertion that the tool only reads for **all** arguments. Prefer a connection with read-only credentials. Remembering an approval does not mark a tool read-only, and trusting a tool as read-only does not approve its calls.
 
 ## Files
 
 | Path | What |
 | --- | --- |
 | `~/.config/rho/config.toml` | Everything rho is configured with (below) |
-| `.rho/config.toml` | A project's `[rules]` (`ask` and `deny` only) and `[skills]` visibility |
-| `~/.config/rho/agents/*.md`, `.rho/agents/*.md` | Personal and project [subagent definitions](#optional-subagents) |
-| `.agents/skills`, `~/.config/rho/skills`, `skill_dirs`, `~/.agents/skills` | Skills, one folder each with a `SKILL.md`. For duplicate names, project skills win, then rho's, then `skill_dirs` (later entries win), then shared user skills. Relative `skill_dirs` entries resolve from the directory containing rho's `config.toml`; `~/` resolves from your home directory. `$XDG_CONFIG_HOME` overrides `~/.config`. `/skill:<name> [request]` starts one; `/skills` lists them and sets their project visibility. |
-| `~/.config/rho/AGENTS.md`, `AGENTS.md` | Instructions, with the project's from its root down |
+| `.rho/config.toml` | Workspace `[rules]` (`ask` and `deny` only) and `[skills]` visibility |
+| `~/.config/rho/agents/*.md`, `.rho/agents/*.md` | Personal and workspace [subagent definitions](#optional-subagents) |
+| `.agents/skills`, `~/.config/rho/skills`, `skill_dirs`, `~/.agents/skills` | Skills, one folder each with a `SKILL.md`. For duplicate names, workspace skills win, then rho's, then `skill_dirs` (later entries win), then shared user skills. Relative `skill_dirs` entries resolve from the directory containing rho's `config.toml`; `~/` resolves from your home directory. `$XDG_CONFIG_HOME` overrides `~/.config`. `/skill:<name> [request]` starts one; `/skills` lists them and sets their workspace visibility. |
+| `~/.config/rho/AGENTS.md`, `AGENTS.md` | Instructions, with the workspace's from its root down |
 | `~/.local/share/rho/sessions/<directory>` | Sessions, one JSON-lines file each, with its title beside it in a `.label` file: rho names a session from its first message with the plan's `gpt-5.6-luna`, as Codex does, and `/resume` lists them by it; Ctrl-D there deletes one, with its subagents, once you say so |
 | `~/.local/share/rho/snapshots/<directory>.git` | The workspace as each turn found it |
 | `~/.local/share/rho/mcp-tokens.json` | The tokens of MCP servers signed in to, owner-only |

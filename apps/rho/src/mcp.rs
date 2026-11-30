@@ -20,6 +20,9 @@
 
 use std::sync::Arc;
 
+mod grants;
+pub(crate) use grants::Grants;
+
 use anyhow::Result;
 use manifatura::Tool;
 use manifatura::mcp::oauth::{self, Tokens};
