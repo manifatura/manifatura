@@ -162,6 +162,18 @@ pub(crate) struct Start {
     pub(crate) mcp: Vec<(String, crate::mcp::Entry)>,
 }
 
+/// A sign-in to an MCP server, waiting for the browser or for the address it ended on to be pasted.
+pub(super) struct McpSignIn {
+    pub(super) name: String,
+    pub(super) url: String,
+    pub(super) paste: manifatura::mcp::oauth::Paste,
+    /// What is typed or pasted, and why the last one was refused.
+    pub(super) address: String,
+    pub(super) problem: Option<String>,
+    pub(super) started: std::time::Instant,
+    task: tokio::task::JoinHandle<()>,
+}
+
 struct App {
     transcript: Transcript,
     connect: Option<Dialog>,
@@ -218,8 +230,8 @@ struct App {
         mpsc::UnboundedSender<McpEvent>,
         mpsc::UnboundedReceiver<McpEvent>,
     ),
-    /// A sign-in to an MCP server under way: its name, and where a pasted address goes.
-    mcp_paste: Option<(String, manifatura::mcp::oauth::Paste)>,
+    /// A sign-in to an MCP server under way, waiting as a block by the composer.
+    mcp_sign: Option<McpSignIn>,
     /// The `/models` grid, or `/effort`'s row of it, while it is open.
     model_pick: Option<ModelPicker>,
     /// The model and effort `/new` starts on: the last chosen, else the config's.
@@ -624,7 +636,7 @@ impl App {
             skills_pick: None,
             mcp_pick: None,
             mcp_events: mpsc::unbounded_channel(),
-            mcp_paste: None,
+            mcp_sign: None,
             model_pick: None,
             start_with: (
                 options
@@ -962,6 +974,12 @@ impl App {
                     self.act(action).await;
                 }
             }
+            // A pasted address goes into the sign-in that waits for it.
+            Input::Paste(text) if self.mcp_sign.is_some() && self.asks.is_empty() => {
+                if let Some(sign) = &mut self.mcp_sign {
+                    sign.address.push_str(text.trim());
+                }
+            }
             Input::Paste(text)
                 if self.asks.is_empty()
                     && self.resume_pick.is_none()
@@ -987,6 +1005,9 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if !(ctrl && key.code == KeyCode::Char('c')) {
             self.armed = false;
+        }
+        if self.mcp_sign.is_some() && self.asks.is_empty() {
+            return self.sign_in_key(key);
         }
         if let Some(ask) = self.asks.front_mut() {
             let answer = if ctrl && key.code == KeyCode::Char('c') {
@@ -1235,7 +1256,6 @@ impl App {
                     let text = self.text();
                     if !text.trim().is_empty()
                         && !text.trim_start().starts_with('/')
-                        && !(self.mcp_paste.is_some() && crate::mcp::is_callback(&text))
                         && !self.can_send().await
                     {
                         return; // Keep the draft and cursor until it can actually be sent.
@@ -1411,20 +1431,63 @@ impl App {
             }
         };
         self.mcp_pick = None;
-        self.view.notice(
-            Level::Info,
-            format!(
-                "Sign in to {name} in your browser: {}\nOn another machine, sign in there and paste the address it ends on here.",
-                login.url()
-            ),
-        );
         crate::cli::open_browser(login.url());
-        self.mcp_paste = Some((name.to_owned(), login.paste()));
-        let (send, name) = (self.mcp_events.0.clone(), name.to_owned());
-        tokio::spawn(async move {
+        let (url, paste) = (login.url().to_owned(), login.paste());
+        let (send, owner) = (self.mcp_events.0.clone(), name.to_owned());
+        let task = tokio::spawn(async move {
             let done = login.finish().await.map_err(String::from);
-            let _ = send.send(McpEvent::SignedIn(name, done));
+            let _ = send.send(McpEvent::SignedIn(owner, done));
         });
+        self.mcp_sign = Some(McpSignIn {
+            name: name.to_owned(),
+            url,
+            paste,
+            address: String::new(),
+            problem: None,
+            started: std::time::Instant::now(),
+            task,
+        });
+    }
+
+    /// A key while a sign-in waits: the address is typed or pasted into its block, Enter uses it, Esc cancels.
+    fn sign_in_key(&mut self, key: KeyEvent) {
+        let Some(sign) = &mut self.mcp_sign else {
+            return;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                sign.task.abort();
+                let name = sign.name.clone();
+                self.mcp_sign = None;
+                self.view
+                    .notice(Level::Info, format!("stopped signing in to {name}"));
+            }
+            KeyCode::Char('c') if ctrl => {
+                sign.task.abort();
+                self.mcp_sign = None;
+            }
+            KeyCode::Enter if !sign.address.trim().is_empty() => {
+                let address = sign.address.trim().to_owned();
+                if !crate::mcp::is_callback(&address) {
+                    sign.problem = Some(
+                        "that is not the address the sign-in ends on: it starts http://127.0.0.1: or \
+                         http://localhost: and has a code"
+                            .into(),
+                    );
+                    return;
+                }
+                match sign.paste.submit(&address) {
+                    Ok(()) => sign.problem = None,
+                    Err(problem) => sign.problem = Some(problem.to_string()),
+                }
+            }
+            KeyCode::Backspace => {
+                sign.address.pop();
+            }
+            KeyCode::Char(c) if !ctrl => sign.address.push(c),
+            _ => {}
+        }
     }
 
     /// Sets where `name` stands, and gives the agent its tools, or takes them away.
@@ -1481,13 +1544,16 @@ impl App {
                 self.view.notice(level, words);
             }
             McpEvent::SignedIn(name, done) => {
-                if self.mcp_paste.as_ref().is_some_and(|(n, _)| *n == name) {
-                    self.mcp_paste = None;
+                if self.mcp_sign.as_ref().is_some_and(|s| s.name == name) {
+                    self.mcp_sign = None;
                 }
                 match done {
                     Ok(()) => {
-                        self.view
-                            .notice(Level::Info, format!("Signed in to {name}; connecting"));
+                        self.view.push(Item::Record {
+                            kind: "sign in".into(),
+                            text: name.clone(),
+                            note: "connecting".into(),
+                        });
                         self.reconnect(&name);
                     }
                     Err(problem) => self.view.notice(Level::Error, problem),
@@ -1657,17 +1723,6 @@ impl App {
     }
 
     async fn submit(&mut self, text: String) {
-        if crate::mcp::is_callback(&text)
-            && let Some((name, paste)) = &self.mcp_paste
-        {
-            match paste.submit(&text) {
-                Ok(()) => self
-                    .view
-                    .notice(Level::Info, format!("Finishing the sign-in to {name}…")),
-                Err(problem) => self.view.notice(Level::Warn, problem),
-            }
-            return;
-        }
         if self.history.last() != Some(&text) {
             self.history.push(text.clone());
         }

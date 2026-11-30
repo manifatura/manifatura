@@ -251,6 +251,42 @@ impl App {
         let inner = super::block::inner(width);
         let (block, keys) = if let (Some(dialog), Some(ready)) = (&self.connect, &self.ready) {
             connect_block(dialog, &ready.connection, inner)
+        } else if let Some(sign) = &self.mcp_sign {
+            let mut body = vec![
+                Line::default(),
+                Line::raw(
+                    "Opened the sign-in in your browser. On another machine, open this there:",
+                ),
+                Line::styled(clip(&sign.url, inner), Style::new().fg(theme.info)),
+                Line::default(),
+                Line::raw("then paste the address the browser ends on:"),
+                Line::from(vec![
+                    Span::styled(
+                        clip(&sign.address, inner.saturating_sub(2)),
+                        Style::new().fg(theme.bright),
+                    ),
+                    Span::styled(" ", Style::new().bg(theme.text)),
+                ]),
+            ];
+            if let Some(problem) = &sign.problem {
+                body.push(Line::styled(
+                    clip(problem, inner),
+                    Style::new().fg(theme.error),
+                ));
+            }
+            let block = super::block::Block::new(
+                "sign in",
+                theme.accent,
+                vec![
+                    Span::styled(sign.name.clone(), Style::new().fg(theme.bright)),
+                    Span::styled("  ›  waiting for your browser", dim()),
+                ],
+            )
+            .fill(theme.waiting)
+            .facts(super::tasks::duration(sign.started.elapsed().as_secs()))
+            .status(super::block::Status::Running)
+            .body(body);
+            (block, "Enter use the pasted address · Esc cancel")
         } else if self.resume_delete {
             let found = self.resume_found();
             let session = found
@@ -716,7 +752,7 @@ impl App {
             .filter(|_| viewing.is_none())
             .map(|i| at(&parts, i));
         let tasks = self.tasks_button.is_some() || !self.children.is_empty();
-        let hint = if self.connect.is_some() || self.resume_delete {
+        let hint = if self.connect.is_some() || self.resume_delete || self.mcp_sign.is_some() {
             "Esc cancel"
         } else if self.transcript.selected.is_some() {
             "Enter open · c copy · @ attach · Alt-↑↓ next · Esc back"

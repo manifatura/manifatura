@@ -173,8 +173,8 @@ impl McpPicker {
             }
             Status::NeedsSignIn => Some(Line::styled(
                 format!(
-                    "Enter opens the sign-in in your browser; on another machine, paste the address it ends on in \
-                     the composer, or run `rho mcp login {}`",
+                    "Enter signs in, in your browser; from another machine, paste the address it ends on into the \
+                     sign-in, or run `rho mcp login {}`",
                     server.name
                 ),
                 dim(),

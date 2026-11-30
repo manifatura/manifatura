@@ -144,7 +144,7 @@ commands and subagents, `/rules`, `/rewind`, `/resume`, `/theme`, `/verbosity`, 
 agent works steers it before its next step; Esc stops it.
 
 Every list opens in the command bar at the top of the screen: sessions, models, servers, skills, tasks, messages to
-rewind to, `/help`, `/status` and `/rules`. Actions that need you (`/connect`, deleting a session, approvals) wait instead as a block by the composer and leave a
+rewind to, `/help`, `/status` and `/rules`. Actions that need you (`/connect`, signing in to an MCP server, deleting a session, approvals) wait instead as a block by the composer and leave a
 one-line record when done. Typing `/` on an empty composer opens it on the commands, and Ctrl-K,
 Ctrl-R, ↓ on an empty composer and a list command such as `/models` open it on their list; Esc gives back what you
 typed. Typing searches it, the matched letters underlined; ↑↓ move, ←→ change the selected row's value (an
