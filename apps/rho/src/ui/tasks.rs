@@ -28,6 +28,7 @@ const TAIL_BYTES: u64 = 64 * 1024;
 pub(crate) struct Child {
     pub(crate) id: SessionId,
     pub(crate) agent: String,
+    pub(crate) status: manifatura::SessionStatus,
     /// What it was asked, in short.
     pub(crate) label: String,
     pub(crate) started: Instant,

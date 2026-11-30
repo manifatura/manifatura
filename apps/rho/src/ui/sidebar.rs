@@ -46,11 +46,20 @@ impl App {
         let heading = |name: String| Line::styled(name, dim().add_modifier(Modifier::BOLD));
         let more = |hidden: usize| Line::styled(format!("⋯ {hidden} more"), dim());
         let mut out = vec![heading("SESSION".into())];
+        let (model, effort, context) = match self.viewing.and_then(|i| self.children.get(i)) {
+            Some(child) => (
+                child.status.model.as_deref().unwrap_or(""),
+                child.status.reasoning,
+                Some((child.status.context_tokens, child.status.context_window)),
+            ),
+            None => (self.model.as_str(), self.effort, self.context),
+        };
+        let effort = format!(" · {}", crate::agent::effort_label(effort));
         out.push(Line::from(vec![
-            Span::raw(clip(&self.model, width.saturating_sub(10))),
-            Span::styled(format!(" · {}", self.effort_label()), dim()),
+            Span::raw(clip(model, width.saturating_sub(effort.chars().count()))),
+            Span::styled(effort, dim()),
         ]));
-        match self.context {
+        match context {
             Some((used, Some(window))) => {
                 let (bar, style) = meter(used, window, 16);
                 out.push(Line::styled(bar, style));

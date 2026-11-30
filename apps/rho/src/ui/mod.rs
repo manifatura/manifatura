@@ -745,7 +745,10 @@ impl App {
     /// A subagent's event: a new one joins the task list, and the one shown follows it.
     fn progress(&mut self, progress: Progress) {
         let at = match self.children.iter().position(|c| c.id == progress.child) {
-            Some(at) => at,
+            Some(at) => {
+                self.children[at].status = progress.status;
+                at
+            }
             None => {
                 let main = self.ready.as_ref().map(|ready| ready.session.id());
                 if main != Some(&progress.parent) {
@@ -759,6 +762,7 @@ impl App {
                 self.children.push(Child {
                     id: progress.child.clone(),
                     agent: progress.agent.clone(),
+                    status: progress.status,
                     label,
                     started: std::time::Instant::now(),
                     doing: String::new(),
@@ -2828,6 +2832,7 @@ mod tests {
         app.children.push(Child {
             doing: String::new(),
             id: SessionId::from("s.explore-1"),
+            status: Default::default(),
             agent: "explore".into(),
             label: "where is the approval prompt drawn?".into(),
             started: std::time::Instant::now(),
@@ -2899,6 +2904,32 @@ mod tests {
         assert!(!app.has_agents() && app.strip_rows() == 0);
         app.input(Input::Key(KeyEvent::from(KeyCode::Down))).await;
         assert!(app.tasks.is_some() && app.strip.is_none());
+    }
+
+    #[test]
+    fn sidebar_and_footer_show_the_focused_sessions_model() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = loading_app();
+        app.sidebar = true;
+        let mut status = manifatura::SessionStatus::default();
+        status.model = Some("openai/gpt-6-luna".into());
+        status.reasoning = Some(Effort::Low);
+        app.children.push(Child {
+            status,
+            id: SessionId::from("s.explore-1"),
+            agent: "explore".into(),
+            label: String::new(),
+            started: std::time::Instant::now(),
+            doing: String::new(),
+            finished: None,
+        });
+        let mut term = Terminal::new(TestBackend::new(110, 16)).unwrap();
+        for (target, model) in [(Some(0), "openai/gpt-6-luna"), (None, "gpt-test")] {
+            app.viewing = target;
+            term.draw(|f| app.draw(f)).unwrap();
+            let screen = term.backend().to_string();
+            assert_eq!(screen.matches(model).count(), 2, "{screen}");
+        }
     }
 
     #[test]
@@ -2984,6 +3015,7 @@ mod tests {
             app.children.push(Child {
                 doing: String::new(),
                 id: SessionId::from(format!("s.{agent}")),
+                status: Default::default(),
                 agent: agent.into(),
                 label: String::new(),
                 started: now - std::time::Duration::from_secs(ago),
@@ -3017,6 +3049,7 @@ mod tests {
             app.children.push(Child {
                 doing: String::new(),
                 id: SessionId::from(format!("s.{i}")),
+                status: Default::default(),
                 agent: format!("a{i}"),
                 label: String::new(),
                 started,
@@ -3027,6 +3060,7 @@ mod tests {
         app.children.push(Child {
             doing: String::new(),
             id: SessionId::from("s.8"),
+            status: Default::default(),
             agent: "a8".into(),
             label: String::new(),
             started: now - secs(700),
@@ -3041,6 +3075,7 @@ mod tests {
             app.children.push(Child {
                 doing: String::new(),
                 id: SessionId::from(format!("s.{i}")),
+                status: Default::default(),
                 agent: format!("a{i}"),
                 label: String::new(),
                 started: now,

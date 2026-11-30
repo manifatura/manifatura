@@ -472,11 +472,15 @@ impl App {
         // A subagent shown: where you are, and how to get back.
         let viewing = self.viewing.and_then(|i| self.children.get(i));
         if let Some(child) = viewing {
-            parts = vec![
+            parts.clear();
+            if let Some(model) = &child.status.model {
+                parts.push(model.clone());
+            }
+            parts.extend([
                 "‹ main".into(),
                 format!("{} subagent", child.agent),
                 child.state(),
-            ];
+            ]);
         }
         let mut left = parts.join(" · ");
         let at = |parts: &[String], at: usize| {
@@ -523,7 +527,8 @@ impl App {
             left.push_str(&" ".repeat(gap));
             left.push_str(hint);
         }
-        let replaced = gap == 0 && (self.view.is_busy() || self.files.active());
+        let replaced =
+            gap == 0 && viewing.is_none() && (self.view.is_busy() || self.files.active());
         if replaced {
             left = hint.to_owned();
             self.tasks_button = None;
