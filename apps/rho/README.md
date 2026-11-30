@@ -74,6 +74,7 @@ theme = "dark"            # dark, light, terminal or one below; unset: dark or l
 sidebar = false           # start with the sidebar open (Ctrl-B toggles it)
 verbosity = "minimal"     # minimal, normal or verbose: how much of each call shows (/verbosity)
 compat = ["claude"]       # also read .claude/skills and ~/.claude/skills
+skill_dirs = ["~/shared/skills", "/opt/team/skills"]  # additional folders containing <name>/SKILL.md
 
 [themes.mine]             # a theme of your own: a base and colours over it
 base = "dark"             # text bright dim accent ok warn error info agent band select added removed rule
@@ -105,7 +106,7 @@ The `rules.toml` and `mcp.toml` of earlier versions are moved into it on first s
 | `~/.config/rho/config.toml` | Everything rho is configured with (below) |
 | `.rho/config.toml` | A project's `[rules]` (`ask` and `deny` only) and `[agents]` |
 | `~/.config/rho/agents/*.md`, `.rho/agents/*.md` | Subagents of your own, and the project's, for the `task` tool: frontmatter with `name`, `description` and optionally `tools` (`mcp__server__*` for a server's tools), `model` and `effort`, then what it should do. A later one replaces an earlier one of the same name, `explore` included. Each runs on the session's model unless it says, and stops after 50 steps with a report |
-| `.agents/skills`, `$XDG_CONFIG_HOME/rho/skills`, `$XDG_CONFIG_HOME/agents/skills`, `~/.agents/skills` | Skills, one folder each with a `SKILL.md`. For duplicate names, the nearest project skill wins, then rho's, then the shared XDG skill, then `~/.agents/skills`. `XDG_CONFIG_HOME` defaults to `~/.config`. `/skill:<name> [request]` starts one; `/skills` lists them with their cost in the prompt and sets who sees each in this project (on, name-only, user-only, off; saved under `[skills]` in `.rho/config.toml`) |
+| `.agents/skills`, `~/.config/rho/skills`, `skill_dirs`, `~/.agents/skills` | Skills, one folder each with a `SKILL.md`. For duplicate names, project skills win, then rho's, then `skill_dirs` (later entries win), then shared user skills. Relative `skill_dirs` entries resolve from the directory containing rho's `config.toml`; `~/` resolves from your home directory. `$XDG_CONFIG_HOME` overrides `~/.config`. `/skill:<name> [request]` starts one; `/skills` lists them and sets their project visibility. |
 | `~/.config/rho/AGENTS.md`, `AGENTS.md` | Instructions, with the project's from its root down |
 | `~/.local/share/rho/sessions/<directory>` | Sessions, one JSON-lines file each, with its title beside it in a `.label` file: rho names a session from its first message with the plan's `gpt-5.6-luna`, as Codex does, and `/resume` lists them by it; Ctrl-D there deletes one, with its subagents, once you say so |
 | `~/.local/share/rho/snapshots/<directory>.git` | The workspace as each turn found it |

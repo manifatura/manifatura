@@ -92,6 +92,7 @@ pub(crate) struct ChatOptions {
     /// Your rules, other agents' folders to read, and settings for subagents, from `config.toml`.
     pub(crate) rules: Rules,
     pub(crate) compat: Vec<paths::Compat>,
+    pub(crate) skill_dirs: Vec<PathBuf>,
     pub(crate) agents: std::collections::BTreeMap<String, paths::AgentConfig>,
     /// What starting up changed, such as old config files folded into `config.toml`, for the screen.
     pub(crate) notices: Vec<String>,
@@ -238,8 +239,9 @@ pub(crate) async fn prepare(
         .user_file(paths::config_dir().join("AGENTS.md"));
     let skills = skill_sources(
         home.as_deref().map(Path::new),
-        &paths::config_home(),
+        &paths::config_dir(),
         &options.compat,
+        &options.skill_dirs,
     );
     if let Some(home) = &home {
         files = files.home(home);
@@ -408,9 +410,13 @@ pub(crate) fn with_server_tools(
     agent.with_instructions(text)
 }
 
-/// Where skills come from, a later source hiding an earlier one of the same name: other agents' folders when
-/// `compat` asks for them, `~/.agents/skills`, the shared XDG agents skills, rho's own, then project skills.
-fn skill_sources(home: Option<&Path>, config_home: &Path, compat: &[paths::Compat]) -> Skills {
+/// Later sources override earlier ones: shared skills, configured directories, rho's own, then project skills.
+fn skill_sources(
+    home: Option<&Path>,
+    config_dir: &Path,
+    compat: &[paths::Compat],
+    extra: &[PathBuf],
+) -> Skills {
     let claude = compat.contains(&paths::Compat::Claude);
     let mut skills = Skills::new();
     if let Some(home) = home {
@@ -419,9 +425,20 @@ fn skill_sources(home: Option<&Path>, config_home: &Path, compat: &[paths::Compa
         }
         skills = skills.dir(home.join(AGENTS_DIR)).home(home);
     }
-    skills = skills
-        .dir(config_home.join("agents/skills"))
-        .dir(config_home.join("rho/skills"));
+    for dir in extra {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let path = match dir.strip_prefix("~") {
+            Ok(rest) => {
+                let Some(home) = home else { continue };
+                home.join(rest)
+            }
+            Err(_) => config_dir.join(dir),
+        };
+        skills = skills.dir(path);
+    }
+    skills = skills.dir(config_dir.join("skills"));
     if claude {
         skills = skills.project(".claude/skills");
     }
@@ -866,16 +883,24 @@ mod tests {
         };
         skill(home.join(".agents/skills"), "a", "Yours.");
         skill(home.join(".claude/skills"), "b", "Claude's.");
-        let config_home = home.join("custom-config");
-        skill(config_home.join("agents/skills"), "a", "Shared.");
-        skill(config_home.join("agents/skills"), "c", "Shared only.");
-        skill(config_home.join("agents/skills"), "d", "Shared default.");
-        skill(config_home.join("rho/skills"), "d", "Rho's override.");
+        let config_dir = home.join("custom-config/rho");
+        let absolute = home.join("team/skills");
+        skill(absolute.clone(), "c", "Absolute.");
+        skill(absolute.clone(), "e", "Overridden.");
+        skill(home.join("workflow/skills"), "d", "Shared default.");
+        skill(home.join("workflow/skills"), "e", "Configured.");
+        skill(config_dir.join("skills"), "d", "Rho's override.");
+        skill(config_dir.join("relative-skills"), "f", "Config relative.");
+        let config: paths::Config = toml::from_str(&format!(
+            "skill_dirs = [{:?}, '~/workflow/skills', 'relative-skills']",
+            absolute
+        ))
+        .unwrap();
         let project = home.join("proj");
         skill(project.join(".agents/skills"), "a", "The project's.");
         let env = Local::new(&project).unwrap();
 
-        let found = skill_sources(Some(&home), &config_home, &[])
+        let found = skill_sources(Some(&home), &config_dir, &[], &config.skill_dirs)
             .load(&env)
             .await;
         let names: Vec<(&str, &str)> = found
@@ -887,16 +912,23 @@ mod tests {
             names,
             [
                 ("a", "The project's."),
-                ("c", "Shared only."),
-                ("d", "Rho's override.")
+                ("c", "Absolute."),
+                ("d", "Rho's override."),
+                ("e", "Configured."),
+                ("f", "Config relative."),
             ]
         );
         assert!(found.warnings().iter().any(|w| w.contains("hides")));
 
-        let found = skill_sources(Some(&home), &config_home, &[paths::Compat::Claude])
-            .load(&env)
-            .await;
-        assert_eq!(found.skills().len(), 4);
+        let found = skill_sources(
+            Some(&home),
+            &config_dir,
+            &[paths::Compat::Claude],
+            &config.skill_dirs,
+        )
+        .load(&env)
+        .await;
+        assert_eq!(found.skills().len(), 6);
         let _ = std::fs::remove_dir_all(&home);
     }
 

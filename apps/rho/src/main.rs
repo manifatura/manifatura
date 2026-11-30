@@ -132,6 +132,7 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
         context_window: config.context_window,
         rules: config.rules,
         compat: config.compat,
+        skill_dirs: config.skill_dirs,
         agents: config.agents,
         notices,
     };

@@ -30,11 +30,7 @@ fn base(name: &str, fallback: &str) -> PathBuf {
 
 /// rho's config directory.
 pub(crate) fn config_dir() -> PathBuf {
-    config_home().join("rho")
-}
-
-pub(crate) fn config_home() -> PathBuf {
-    base("XDG_CONFIG_HOME", ".config")
+    base("XDG_CONFIG_HOME", ".config").join("rho")
 }
 
 /// Where this directory's sessions are kept.
@@ -95,6 +91,9 @@ pub(crate) struct Config {
     /// Other agents' folders to read too: `claude` reads `.claude/skills` and `~/.claude/skills`.
     #[serde(default)]
     pub(crate) compat: Vec<Compat>,
+    /// Additional user skill directories, relative to this config file unless absolute or under `~/`.
+    #[serde(default)]
+    pub(crate) skill_dirs: Vec<PathBuf>,
     /// What may run without asking, what asks, what never runs.
     #[serde(default)]
     pub(crate) rules: Rules,

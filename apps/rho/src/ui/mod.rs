@@ -2085,7 +2085,7 @@ impl App {
                 if ready.skills.is_empty() {
                     self.view.notice(
                         Level::Info,
-                        format!("no skills; add .agents/skills/<name>/SKILL.md in this project or a shared skill in {}/<name>/SKILL.md", crate::paths::config_home().join("agents/skills").display()),
+                        "no skills; add .agents/skills/<name>/SKILL.md in this project or ~/.agents/skills/<name>/SKILL.md to share it across projects",
                     );
                 } else {
                     self.skills_pick = Some(SkillsPicker::new(&ready.skills));
@@ -2576,6 +2576,7 @@ mod tests {
             verbosity: Default::default(),
             rules: Default::default(),
             compat: Vec::new(),
+            skill_dirs: Vec::new(),
             agents: Default::default(),
             notices: Vec::new(),
             logs: false,
