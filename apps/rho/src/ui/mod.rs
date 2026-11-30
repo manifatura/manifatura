@@ -2754,7 +2754,8 @@ mod tests {
                     "the model in the footer"
                 );
                 if draft == "/" {
-                    assert_eq!(buf[(0, height - 3)].symbol(), "›");
+                    let margin = if width < 80 { 1 } else { 2 };
+                    assert_eq!(buf[(margin, height - 3)].symbol(), "›");
                     assert!(term.backend().to_string().contains("/new"));
                 }
             }
@@ -2781,37 +2782,40 @@ mod tests {
         let mut app = loading_app();
         let draft = "short\n12345678901";
         app.input.insert_str(draft);
-        let (width, height) = (13, 20);
+        let (width, height) = (15, 20);
         let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
         term.draw(|f| {
-            let sent = Item::User(draft.into()).lines(width.into());
-            f.render_widget(Paragraph::new(sent), f.area());
+            let area = layout::conversation_area(f.area());
+            let sent = Item::User(draft.into()).lines(area.width.into());
+            f.render_widget(Paragraph::new(sent), area);
             app.draw(f);
         })
         .unwrap();
         let buf = term.backend().buffer();
-        let surface = buf[(0, 1)].bg;
+        let surface = buf[(1, 1)].bg;
         assert_ne!(surface, Color::Reset);
         for top in [1, height - 6] {
             for y in top..top + 5 {
                 assert!(
-                    (0..width).all(|x| buf[(x, y)].bg == surface),
+                    (1..width - 1).all(|x| buf[(x, y)].bg == surface),
                     "missing shading on row {y}"
                 );
-                assert_eq!(buf[(width - 1, y)].symbol(), " ");
+                assert_eq!(buf[(0, y)].bg, Color::Reset);
+                assert_eq!(buf[(width - 1, y)].bg, Color::Reset);
+                assert_eq!(buf[(width - 2, y)].symbol(), " ");
             }
             for y in [top, top + 4] {
                 assert!((0..width).all(|x| buf[(x, y)].symbol() == " "));
             }
-            assert_eq!(buf[(0, top + 1)].symbol(), "›");
-            assert_eq!(buf[(2, top + 1)].symbol(), "s");
-            assert!(!buf[(2, top + 1)].modifier.contains(Modifier::BOLD));
-            assert_eq!(buf[(2, top + 2)].symbol(), "1");
-            assert_eq!(buf[(2, top + 3)].symbol(), "1");
+            assert_eq!(buf[(1, top + 1)].symbol(), "›");
+            assert_eq!(buf[(3, top + 1)].symbol(), "s");
+            assert!(!buf[(3, top + 1)].modifier.contains(Modifier::BOLD));
+            assert_eq!(buf[(3, top + 2)].symbol(), "1");
+            assert_eq!(buf[(3, top + 3)].symbol(), "1");
         }
         // Sent and draft, the chevron is rho's colour.
-        assert_eq!(buf[(0, 2)].fg, theme::theme().accent);
-        assert!(buf[(0, height - 5)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(1, 2)].fg, theme::theme().accent);
+        assert!(buf[(1, height - 5)].modifier.contains(Modifier::BOLD));
     }
 
     #[tokio::test]

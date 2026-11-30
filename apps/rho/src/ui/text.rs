@@ -126,8 +126,9 @@ impl StyleSheet for ChatMarkdown {
 
 /// Markdown as wrapped lines: headings, lists, quotes, code and inline styles, as `tui-markdown` renders them.
 pub(crate) fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
+    let prose_width = width.min(100);
     let options = Options::new(ChatMarkdown)
-        .table_width(width.min(u16::MAX as usize) as u16)
+        .table_width(prose_width as u16)
         .table_row_dividers(true);
     let rendered = tui_markdown::from_str_with_options(text, &options);
     let mut out = Vec::new();
@@ -147,13 +148,17 @@ pub(crate) fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
         }
         // Continuation lines of a list item or quote keep its indent.
         let indent: String = spans.first().map_or(String::new(), |s| {
+            // tui-markdown emits the entire ordered marker, including its trailing space.
+            if s.style == ChatMarkdown.list_marker() && s.content.ends_with(". ") {
+                return " ".repeat(s.width());
+            }
             let lead = s.content.len()
                 - s.content
                     .trim_start_matches([' ', '>', '-', '*', '•'])
                     .len();
             " ".repeat(s.content[..lead].width())
         });
-        out.extend(wrap(spans, width, &indent));
+        out.extend(wrap(spans, prose_width, &indent));
     }
     out
 }
@@ -192,6 +197,27 @@ mod tests {
     }
 
     #[test]
+    fn ordered_list_continuations_align_with_the_first_word() {
+        assert_eq!(
+            text(&markdown("10. **First** word on another line", 15)),
+            ["10. First word", "    on another", "    line"]
+        );
+    }
+
+    #[test]
+    fn wide_terminals_keep_prose_short_and_leave_code_room() {
+        assert!(
+            markdown(&"word ".repeat(40), 160)
+                .iter()
+                .all(|row| row.width() <= 100)
+        );
+        assert_eq!(
+            markdown(&format!("```\n{}\n```", "x".repeat(140)), 160).len(),
+            1
+        );
+    }
+
+    #[test]
     fn table_dividers_separate_rows_without_splitting_wrapped_cells() {
         let table = "| Issue | Why it matters |\n| --- | --- |\n\
                      | [First issue](https://example.org/issues/123) | Check the release notes before publishing. |\n\
@@ -204,7 +230,7 @@ mod tests {
                 .unwrap();
             assert!(rows[second - 1].starts_with('├'), "{rows:?}");
             assert_eq!(rows.iter().filter(|row| row.starts_with('├')).count(), 2);
-            assert!(rows.iter().all(|row| row.width() <= width));
+            assert!(rows.iter().all(|row| row.width() <= width.min(100)));
             if width == 40 {
                 assert!(second > 5, "the first issue should wrap: {rows:?}");
             }

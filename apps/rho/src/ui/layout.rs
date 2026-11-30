@@ -13,6 +13,19 @@ use super::theme::{error, selected, warn};
 use super::view::{accent, clip, dim, prompt_text_width, tokens, user_message_style};
 use super::{Activity, App, LOG_BUTTON, LOG_PANEL, SPINNER, ago};
 
+pub(super) fn conversation_area(area: Rect) -> Rect {
+    let margin = match area.width {
+        0..=4 => 0,
+        5..=79 => 1,
+        _ => 2,
+    };
+    Rect {
+        x: area.x + margin,
+        width: area.width - 2 * margin,
+        ..area
+    }
+}
+
 /// Take rows from the top of the remaining area.
 fn take(area: &mut Rect, count: u16) -> Rect {
     let height = count.min(area.height);
@@ -69,7 +82,11 @@ impl App {
         if let Some(pick) = &self.model_pick {
             return pick.height(width, limit);
         }
-        let editor = self.editor_rows(width);
+        let mut editor_width = conversation_area(Rect::new(0, 0, width, height)).width;
+        if self.sidebar_shown(width) {
+            editor_width -= SIDEBAR + 1;
+        }
+        let editor = self.editor_rows(editor_width);
         let logs = if self.logs_open {
             self.log.len().clamp(1, LOG_PANEL) + 1
         } else {
@@ -163,7 +180,9 @@ impl App {
                 ..rows
             }
         });
-        if self.sidebar_shown(rows.width) {
+        let show_sidebar = self.sidebar_shown(rows.width);
+        rows = conversation_area(rows);
+        if show_sidebar {
             let side = Rect {
                 x: rows.right() - SIDEBAR,
                 width: SIDEBAR,

@@ -13,6 +13,7 @@ use ratatui::widgets::{Paragraph, Widget};
 use ratatui::{DefaultTerminal, TerminalOptions, Viewport};
 use ratatui_crossterm::CrosstermBackend;
 
+use super::layout::conversation_area;
 use super::{App, Item};
 
 pub(super) struct ChatScreen {
@@ -89,7 +90,10 @@ impl ChatScreen {
         let dock = app.pane_height(width, height);
         self.position_pane(Rect::new(0, height - dock, width, dock))?;
         let items = app.view.take_committed();
-        let live = app.transcript_preview(width.into(), self.pane.y.into());
+        let live = app.transcript_preview(
+            conversation_area(self.pane).width.into(),
+            self.pane.y.into(),
+        );
         if self.pane.y < 2
             && (!items.is_empty() || live.len() > usize::from(self.pane.y - self.transcript.next))
         {
@@ -135,7 +139,11 @@ impl Transcript {
             self.paint_preview(backend, pane.width, Vec::new())?;
         }
         for item in items {
-            self.write_history(backend, pane, item.lines(pane.width.into()))?;
+            self.write_history(
+                backend,
+                pane,
+                item.lines(conversation_area(pane).width.into()),
+            )?;
         }
         self.make_room(backend, pane, height)?;
         self.paint_preview(backend, pane.width, live)
@@ -176,7 +184,7 @@ impl Transcript {
         let area = Rect::new(0, self.next, width, rows);
         self.preview.resize(area);
         let mut frame = Buffer::empty(area);
-        Paragraph::new(live).render(area, &mut frame);
+        Paragraph::new(live).render(conversation_area(area), &mut frame);
         backend.draw(self.preview.diff_iter(&frame))?;
         frame.resize(Rect { height, ..area });
         self.preview = frame;
@@ -196,7 +204,7 @@ impl Transcript {
             let area = Rect::new(0, self.next, pane.width, count);
             let empty = Buffer::empty(area);
             let mut written = empty.clone();
-            Paragraph::new(chunk.to_vec()).render(area, &mut written);
+            Paragraph::new(chunk.to_vec()).render(conversation_area(area), &mut written);
             backend.draw(empty.diff_iter(&written))?;
             if room == 0 {
                 backend.set_cursor_position(Position::new(0, pane.bottom() - 1))?;
@@ -230,20 +238,20 @@ mod tests {
         let mut backend = TestBackend::new(80, 24);
         let mut transcript = Transcript::default();
         let mut draw = |app: &mut App, backend: &mut TestBackend| {
-            let live = app.transcript_preview(80, 20);
+            let live = app.transcript_preview(conversation_area(pane).width.into(), 20);
             transcript
                 .draw(backend, pane, app.view.take_committed(), live)
                 .unwrap();
         };
         let user = Item::User("question".into());
-        let first = user.lines(80).len() as u16 + 1;
+        let first = user.lines(conversation_area(pane).width.into()).len() as u16 + 1;
         app.view.push(user);
         app.view.apply(&Event::ReasoningDelta {
             turn: "t".into(),
             text: "start\nsecond\nthird".into(),
         });
         draw(&mut app, &mut backend);
-        assert_eq!(row(backend.buffer(), first), "∴ start");
+        assert_eq!(row(backend.buffer(), first), "  ∴ start");
 
         app.view.apply(&Event::TextDelta {
             turn: "t".into(),
@@ -252,9 +260,9 @@ mod tests {
         draw(&mut app, &mut backend);
         // The reasoning stays whole: its heading, then its three lines.
         assert!(row(backend.buffer(), first).contains("Thought for"));
-        assert_eq!(row(backend.buffer(), first + 3), "  third");
+        assert_eq!(row(backend.buffer(), first + 3), "    third");
         let answer = first + 5;
-        assert_eq!(row(backend.buffer(), answer), "The answer");
+        assert_eq!(row(backend.buffer(), answer), "  The answer");
         assert_eq!(row(backend.buffer(), first + 4), "");
 
         app.view.apply(&Event::TextDelta {
@@ -262,15 +270,15 @@ mod tests {
             text: " is here.\n\nNext".into(),
         });
         draw(&mut app, &mut backend);
-        assert_eq!(row(backend.buffer(), answer), "The answer is here.");
-        assert_eq!(row(backend.buffer(), answer + 2), "Next");
+        assert_eq!(row(backend.buffer(), answer), "  The answer is here.");
+        assert_eq!(row(backend.buffer(), answer + 2), "  Next");
         app.view.apply(&Event::MessageAppended {
             turn: "t".into(),
             message: Message::assistant("The answer is here.\n\nNext"),
             usage: None,
         });
         draw(&mut app, &mut backend);
-        assert_eq!(row(backend.buffer(), answer + 2), "Next");
+        assert_eq!(row(backend.buffer(), answer + 2), "  Next");
         backend.assert_scrollback_empty();
     }
 
@@ -285,7 +293,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n\n"),
         );
-        let lines = item.lines(50);
+        let lines = item.lines(conversation_area(pane).width.into());
         let tail = lines[lines.len() - 5..].to_vec();
         transcript
             .draw(
@@ -295,19 +303,21 @@ mod tests {
                 tail,
             )
             .unwrap();
-        assert_eq!(row(backend.buffer(), 4), "code line 8");
-        assert_eq!(row(backend.scrollback(), 1), "earlier");
+        assert_eq!(row(backend.buffer(), 4), " code line 8");
+        assert_eq!(row(backend.scrollback(), 1), " earlier");
         transcript
             .draw(&mut backend, pane, vec![item], Vec::new())
             .unwrap();
         let saved: Vec<_> = (0..backend.scrollback().area.height)
             .map(|y| row(backend.scrollback(), y))
             .chain((0..pane.y).map(|y| row(backend.buffer(), y)))
-            .filter(|s| s.starts_with("code line"))
+            .filter(|s| s.starts_with(" code line"))
             .collect();
         assert_eq!(
             saved,
-            (0..9).map(|i| format!("code line {i}")).collect::<Vec<_>>()
+            (0..9)
+                .map(|i| format!(" code line {i}"))
+                .collect::<Vec<_>>()
         );
     }
 }
