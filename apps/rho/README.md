@@ -113,6 +113,8 @@ effort = "low"
 mcp = ["exa"]
 ```
 
+In an `[agents.<name>]` table, `tools = ["*"]` allows every tool available to the parent, including tools from all connected MCP servers. To keep the agent's existing local tool restrictions and add every MCP server, use `mcp = ["*"]` instead. Both forms still go through the normal approval rules.
+
 The `rules.toml` and `mcp.toml` of earlier versions are moved into it on first start, and kept as `.bak`.
 
 ## Files
