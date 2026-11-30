@@ -151,7 +151,7 @@ pub(crate) struct Start {
     pub(crate) store: Arc<manifatura::store::JsonlStore>,
     pub(crate) options: ChatOptions,
     /// The MCP servers to start beside it.
-    pub(crate) mcp: Vec<(String, manifatura::mcp::ServerConfig)>,
+    pub(crate) mcp: Vec<(String, crate::mcp::Entry)>,
 }
 
 struct App {
@@ -1219,7 +1219,7 @@ impl App {
                     );
                 } else {
                     if let Some(server) = self.server_mut(&name) {
-                        server.config.disabled = false;
+                        server.disabled = false;
                     }
                     self.reconnect(&name);
                 }
@@ -1282,7 +1282,7 @@ impl App {
         self.mcp_paste = Some((name.to_owned(), login.paste()));
         let (send, name) = (self.mcp_events.0.clone(), name.to_owned());
         tokio::spawn(async move {
-            let done = login.finish().await;
+            let done = login.finish().await.map_err(String::from);
             let _ = send.send(McpEvent::SignedIn(name, done));
         });
     }
@@ -1294,7 +1294,7 @@ impl App {
             return;
         };
         if matches!(status, crate::mcp::Status::Disabled) {
-            server.config.disabled = true;
+            server.disabled = true;
         }
         server.status = status;
         let tools = match &server.status {
@@ -1323,10 +1323,7 @@ impl App {
         match event {
             McpEvent::Started(name, status) => {
                 // A server turned off while it was starting stays off.
-                if self
-                    .server(&name)
-                    .is_some_and(|server| server.config.disabled)
-                {
+                if self.server(&name).is_some_and(|server| server.disabled) {
                     return;
                 }
                 let (level, words) = match &status {
@@ -2850,11 +2847,11 @@ mod tests {
 
         let mut app = loading_app();
         app.sessions = (0..12)
-            .map(|i| SessionMeta {
-                id: SessionId::from(format!("session-{i:02}").as_str()),
-                agent: None,
-                updated: 0,
-                label: (i == 11).then(|| "Fix the login redirect".into()),
+            .map(|i| {
+                let mut session =
+                    SessionMeta::new(SessionId::from(format!("session-{i:02}").as_str()));
+                session.label = (i == 11).then(|| "Fix the login redirect".into());
+                session
             })
             .collect();
         app.resume_pick = Some(0);

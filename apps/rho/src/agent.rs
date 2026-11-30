@@ -154,7 +154,7 @@ pub(crate) async fn prepare(
     cwd: PathBuf,
     store: Arc<JsonlStore>,
     options: ChatOptions,
-    mcp: Vec<(String, manifatura::mcp::ServerConfig)>,
+    mcp: Vec<(String, crate::mcp::Entry)>,
 ) -> Result<Prepared> {
     let sign_in = sign_in();
     let Some(account) = sign_in.account() else {

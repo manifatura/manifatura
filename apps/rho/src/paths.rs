@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use manifatura::mcp::ServerConfig;
 use manifatura::policy::{Rule, Rules};
 use manifatura::skills::Visibility;
 use serde::Deserialize;
@@ -97,7 +96,7 @@ pub(crate) struct Config {
     pub(crate) rules: Rules,
     /// MCP servers, by name.
     #[serde(default)]
-    pub(crate) mcp: BTreeMap<String, ServerConfig>,
+    pub(crate) mcp: BTreeMap<String, crate::mcp::Entry>,
     /// Settings for subagents, by name, over what their files say.
     #[serde(default)]
     pub(crate) agents: BTreeMap<String, AgentConfig>,
@@ -499,11 +498,11 @@ mcp = ["exa"]
         assert_eq!(config.rules.allow, ["mcp__exa__*"]);
         let exa = &config.mcp["exa"];
         assert_eq!(
-            (exa.url.as_deref(), exa.eager),
+            (exa.config.url.as_deref(), exa.config.eager),
             (Some("https://mcp.exa.ai/mcp"), true)
         );
-        assert_eq!(exa.env_headers["x-api-key"], "EXA_API_KEY");
-        assert_eq!(config.mcp["fs"].command.as_deref(), Some("npx"));
+        assert_eq!(exa.config.env_headers["x-api-key"], "EXA_API_KEY");
+        assert_eq!(config.mcp["fs"].config.command.as_deref(), Some("npx"));
         assert_eq!(
             config.agents["explore"].mcp.as_deref(),
             Some(&["exa".to_string()][..])
@@ -630,19 +629,27 @@ mcp = ["exa"]
         );
         let config: Config = parse(&path).unwrap();
         assert_eq!(
-            config.mcp["exa"].url.as_deref(),
+            config.mcp["exa"].config.url.as_deref(),
             Some("https://mcp.exa.ai/mcp")
         );
-        assert_eq!(config.mcp["exa"].env_headers["x-api-key"], "EXA_API_KEY");
-        assert!(config.mcp["exa"].eager);
-        assert_eq!(config.mcp["fs"].command.as_deref(), Some("npx"));
-        assert_eq!(config.mcp["fs"].args, ["-y", "server-fs"]);
-        assert_eq!(config.mcp["fs"].env["ROOT"], ".");
+        assert_eq!(
+            config.mcp["exa"].config.env_headers["x-api-key"],
+            "EXA_API_KEY"
+        );
+        assert!(config.mcp["exa"].config.eager);
+        assert_eq!(config.mcp["fs"].config.command.as_deref(), Some("npx"));
+        assert_eq!(config.mcp["fs"].config.args, ["-y", "server-fs"]);
+        assert_eq!(config.mcp["fs"].config.env["ROOT"], ".");
 
         assert!(set_mcp_disabled(&path, "fs", true).unwrap());
         assert!(parse::<Config>(&path).unwrap().mcp["fs"].disabled);
         assert!(set_mcp_disabled(&path, "fs", false).unwrap());
         assert!(!parse::<Config>(&path).unwrap().mcp["fs"].disabled);
+        // `disabled` is rho's; anything else unknown is still refused, as manifatura's config refuses it.
+        assert!(toml::from_str::<Config>("[mcp.x]\nurl = \"https://x\"\nbogus = 1\n").is_err());
+        assert!(
+            toml::from_str::<Config>("[mcp.x]\nurl = \"https://x\"\ndisabled = \"yes\"\n").is_err()
+        );
         assert!(!set_mcp_disabled(&path, "nope", true).unwrap());
 
         assert!(remove_mcp(&path, "exa").unwrap());

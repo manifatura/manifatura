@@ -50,10 +50,39 @@ pub(crate) enum Status {
     Disabled,
 }
 
+/// A server under `[mcp.<name>]`: manifatura's [`ServerConfig`], and `disabled`, rho's own, for a server kept in
+/// the config but not started.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Entry {
+    pub(crate) config: ServerConfig,
+    pub(crate) disabled: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for Entry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut table = toml::Table::deserialize(deserializer)?;
+        let disabled = match table.remove("disabled") {
+            None => false,
+            Some(toml::Value::Boolean(off)) => off,
+            Some(other) => {
+                return Err(D::Error::custom(format!(
+                    "disabled is true or false, not {other}"
+                )));
+            }
+        };
+        let config = toml::Value::Table(table)
+            .try_into()
+            .map_err(D::Error::custom)?;
+        Ok(Self { config, disabled })
+    }
+}
+
 /// A server from the config, and where it stands.
 pub(crate) struct Server {
     pub(crate) name: String,
     pub(crate) config: ServerConfig,
+    pub(crate) disabled: bool,
     pub(crate) status: Status,
 }
 
@@ -85,7 +114,7 @@ impl Server {
 
 /// Starts `name`, with its tokens when it was signed in to.
 pub(crate) async fn connect(name: &str, config: ServerConfig, tokens: &Tokens) -> Status {
-    let opened = McpServer::open_signed_in(name, config, tokens).await;
+    let opened = McpServer::start_signed_in(name, config, tokens).await;
     status(opened).await
 }
 
@@ -101,19 +130,20 @@ async fn status(opened: Result<Arc<McpServer>, StartError>) -> Status {
 }
 
 /// Starts every enabled server at once; each comes back with where it stands.
-pub(crate) async fn start(servers: Vec<(String, ServerConfig)>) -> Vec<Server> {
+pub(crate) async fn start(servers: Vec<(String, Entry)>) -> Vec<Server> {
     let tokens = tokens();
-    let starting = servers.into_iter().map(|(name, config)| {
+    let starting = servers.into_iter().map(|(name, entry)| {
         let tokens = tokens.clone();
         async move {
-            let status = if config.disabled {
+            let status = if entry.disabled {
                 Status::Disabled
             } else {
-                connect(&name, config.clone(), &tokens).await
+                connect(&name, entry.config.clone(), &tokens).await
             };
             Server {
                 name,
-                config,
+                config: entry.config,
+                disabled: entry.disabled,
                 status,
             }
         }

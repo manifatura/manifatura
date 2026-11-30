@@ -227,6 +227,7 @@ mod tests {
         Server {
             name: name.into(),
             config: ServerConfig::http(format!("https://{name}.example/mcp")),
+            disabled: matches!(status, Status::Disabled),
             status,
         }
     }

@@ -6,6 +6,7 @@ use std::io::{BufRead, IsTerminal};
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
+use manifatura::mcp::oauth::TokenStore;
 
 use crate::mcp::{self, Status};
 use crate::paths::{self, NewServer};
@@ -189,7 +190,7 @@ fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn server(name: &str) -> Result<manifatura::mcp::ServerConfig> {
+fn server(name: &str) -> Result<mcp::Entry> {
     let mut config = paths::config()?;
     config.mcp.remove(name).with_context(|| {
         format!(
@@ -227,7 +228,7 @@ async fn sign_in_to(name: &str, config: &manifatura::mcp::ServerConfig) -> Resul
         "If the browser runs on another machine, sign in there, then paste the address it ends on here.\n"
     );
     let pasted = login.paste();
-    read_pasted(move |url| pasted.submit(url));
+    read_pasted(move |url| pasted.submit(url).map_err(String::from));
     open_browser(login.url());
     login.finish().await.map_err(anyhow::Error::msg)?;
     println!("Signed in to {name}.");
@@ -271,7 +272,7 @@ pub(crate) async fn mcp(command: Mcp) -> Result<()> {
                 );
             }
             println!("Added {name} to {}.", path.display());
-            let config = server(&name)?;
+            let config = server(&name)?.config;
             match mcp::connect(&name, config.clone(), &mcp::tokens()).await {
                 Status::NeedsSignIn if std::io::stdin().is_terminal() => {
                     println!("{name} asks you to sign in.");
@@ -314,7 +315,8 @@ pub(crate) async fn mcp(command: Mcp) -> Result<()> {
             Ok(())
         }
         Mcp::Get { name } => {
-            let config = server(&name)?;
+            let entry = server(&name)?;
+            let config = &entry.config;
             println!("{name}");
             if let Some(url) = &config.url {
                 println!("  url: {url}");
@@ -354,7 +356,7 @@ pub(crate) async fn mcp(command: Mcp) -> Result<()> {
                 "found with find_tools"
             };
             println!("  tools: {offered}");
-            if config.disabled {
+            if entry.disabled {
                 println!("  disabled");
             }
             println!("  in {}", path.display());
@@ -364,12 +366,15 @@ pub(crate) async fn mcp(command: Mcp) -> Result<()> {
             if !paths::remove_mcp(&path, &name)? {
                 bail!("no MCP server {name} in {}", path.display());
             }
-            mcp::tokens().remove(&name).await?;
+            mcp::tokens()
+                .remove(&name)
+                .await
+                .map_err(anyhow::Error::msg)?;
             println!("Removed {name} from {}.", path.display());
             Ok(())
         }
         Mcp::Login { name } => {
-            let config = server(&name)?;
+            let config = server(&name)?.config;
             if config.url.is_none() {
                 bail!("{name} runs a program; only servers reached at a URL sign in");
             }
@@ -380,7 +385,11 @@ pub(crate) async fn mcp(command: Mcp) -> Result<()> {
         }
         Mcp::Logout { name } => {
             server(&name)?;
-            if mcp::tokens().remove(&name).await? {
+            if mcp::tokens()
+                .remove(&name)
+                .await
+                .map_err(anyhow::Error::msg)?
+            {
                 println!("Signed out of {name}.");
             } else {
                 println!("{name} was not signed in.");
