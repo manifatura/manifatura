@@ -126,9 +126,10 @@ impl StyleSheet for ChatMarkdown {
 
 /// Markdown as wrapped lines: headings, lists, quotes, code and inline styles, as `tui-markdown` renders them.
 pub(crate) fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
-    let prose_width = width.min(100);
+    // Keep ordinary terminals full-width; on wide ones let prose occupy at least 80%.
+    let prose_width = width.min(100).max(width - width / 5);
     let options = Options::new(ChatMarkdown)
-        .table_width(prose_width as u16)
+        .table_width(prose_width.min(u16::MAX as usize) as u16)
         .table_row_dividers(true);
     let rendered = tui_markdown::from_str_with_options(text, &options);
     let mut out = Vec::new();
@@ -205,12 +206,10 @@ mod tests {
     }
 
     #[test]
-    fn wide_terminals_keep_prose_short_and_leave_code_room() {
-        assert!(
-            markdown(&"word ".repeat(40), 160)
-                .iter()
-                .all(|row| row.width() <= 100)
-        );
+    fn prose_grows_with_the_terminal_and_leaves_code_room() {
+        for (width, expected) in [(80, 80), (120, 100), (160, 128), (220, 176)] {
+            assert_eq!(markdown(&"x".repeat(240), width)[0].width(), expected);
+        }
         assert_eq!(
             markdown(&format!("```\n{}\n```", "x".repeat(140)), 160).len(),
             1
@@ -222,7 +221,7 @@ mod tests {
         let table = "| Issue | Why it matters |\n| --- | --- |\n\
                      | [First issue](https://example.org/issues/123) | Check the release notes before publishing. |\n\
                      | Second issue | Done. |";
-        for width in [40, 120] {
+        for (width, max_width) in [(40, 40), (120, 100), (200, 160)] {
             let rows = text(&markdown(table, width));
             let second = rows
                 .iter()
@@ -230,7 +229,7 @@ mod tests {
                 .unwrap();
             assert!(rows[second - 1].starts_with('├'), "{rows:?}");
             assert_eq!(rows.iter().filter(|row| row.starts_with('├')).count(), 2);
-            assert!(rows.iter().all(|row| row.width() <= width.min(100)));
+            assert!(rows.iter().all(|row| row.width() <= max_width));
             if width == 40 {
                 assert!(second > 5, "the first issue should wrap: {rows:?}");
             }
