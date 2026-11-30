@@ -298,7 +298,7 @@ impl ToolOutput {
     /// What the call's line says after the mark: a command as it ran, otherwise the tool and what it worked on.
     fn label(&self) -> Vec<Span<'static>> {
         match (self.name.as_str(), self.subagent) {
-            ("exec_command" | "bash", false) => vec![Span::raw(self.summary.clone())],
+            ("exec_command", false) => vec![Span::raw(self.summary.clone())],
             (_, true) => vec![
                 Span::styled(self.name.clone(), Style::new().add_modifier(Modifier::BOLD)),
                 Span::styled(format!(" {}", self.summary), dim()),
@@ -442,7 +442,7 @@ fn glyph(name: &str, subagent: bool) -> (&'static str, Style) {
     }
     match name {
         "read" | "grep" | "glob" => ("◇", info()),
-        "exec_command" | "bash" | "write_stdin" => ("$", ok()),
+        "exec_command" | "write_stdin" => ("$", ok()),
         "apply_patch" => ("✎", accent()),
         "update_plan" => ("☰", agent()),
         "skill" => ("◆", info()),
@@ -822,7 +822,7 @@ fn title(name: &str) -> &str {
         "read" => "Read",
         "grep" => "Search",
         "glob" => "Find",
-        "exec_command" | "bash" => "Run",
+        "exec_command" => "Run",
         "write_stdin" => "Input",
         "apply_patch" => "Patch",
         "update_plan" => "Plan",
@@ -921,7 +921,6 @@ pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
                 false => cmd.to_owned(),
             }
         }),
-        "bash" => input["command"].as_str().map(str::to_owned),
         "write_stdin" => {
             let id = &input["session_id"];
             Some(match input["chars"].as_str().unwrap_or_default() {
@@ -1194,7 +1193,7 @@ impl View {
             "read" => "Reading",
             "grep" => "Searching",
             "glob" => "Finding",
-            "exec_command" | "bash" => "Running",
+            "exec_command" => "Running",
             "write_stdin" => "Waiting on",
             "apply_patch" => "Patching",
             "explore" => "Exploring",
@@ -1219,7 +1218,7 @@ impl View {
         for call in &self.running {
             let (glyph, _) = glyph(&call.name, call.subagent);
             let label = match (call.name.as_str(), call.subagent) {
-                ("exec_command" | "bash", false) => call.summary.clone(),
+                ("exec_command", false) => call.summary.clone(),
                 _ => format!("{} {}", title(&call.name), call.summary),
             };
             out.extend(head(

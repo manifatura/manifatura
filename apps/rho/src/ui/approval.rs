@@ -29,7 +29,7 @@ pub(crate) struct Ask {
 impl Ask {
     pub(crate) fn new(request: Request) -> Self {
         let session = match request.call.name.as_str() {
-            "exec_command" | "write_stdin" | "bash" => "Allow this command for the session",
+            "exec_command" | "write_stdin" => "Allow this command for the session",
             _ => "Allow this tool for the session",
         };
         let mut choices = vec![
@@ -108,7 +108,7 @@ impl Ask {
         let escalated = call.input["sandbox_permissions"] == "require_escalated";
         match call.name.as_str() {
             "exec_command" if escalated => "Run this command outside the sandbox?".into(),
-            "exec_command" | "bash" => "Run this command?".into(),
+            "exec_command" => "Run this command?".into(),
             "write_stdin" => format!(
                 "Type into command {}, which runs outside the sandbox?",
                 call.input["session_id"]
@@ -123,7 +123,6 @@ impl Ask {
         let input = &self.request.call.input;
         let field = match self.request.call.name.as_str() {
             "exec_command" => "cmd",
-            "bash" => "command",
             "write_stdin" => "chars",
             "apply_patch" => "input",
             "read" => "path",
