@@ -126,7 +126,9 @@ impl StyleSheet for ChatMarkdown {
 
 /// Markdown as wrapped lines: headings, lists, quotes, code and inline styles, as `tui-markdown` renders them.
 pub(crate) fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
-    let options = Options::new(ChatMarkdown).table_width(width.min(u16::MAX as usize) as u16);
+    let options = Options::new(ChatMarkdown)
+        .table_width(width.min(u16::MAX as usize) as u16)
+        .table_row_dividers(true);
     let rendered = tui_markdown::from_str_with_options(text, &options);
     let mut out = Vec::new();
     for line in rendered.lines {
@@ -187,6 +189,26 @@ mod tests {
         );
         assert_eq!(text(&markdown("Use `count`.", 20)), ["Use count."]);
         assert_eq!(text(&markdown("# Heading", 20)), ["Heading"]);
+    }
+
+    #[test]
+    fn table_dividers_separate_rows_without_splitting_wrapped_cells() {
+        let table = "| Issue | Why it matters |\n| --- | --- |\n\
+                     | [First issue](https://example.org/issues/123) | Check the release notes before publishing. |\n\
+                     | Second issue | Done. |";
+        for width in [40, 120] {
+            let rows = text(&markdown(table, width));
+            let second = rows
+                .iter()
+                .position(|row| row.contains("Second issue"))
+                .unwrap();
+            assert!(rows[second - 1].starts_with('├'), "{rows:?}");
+            assert_eq!(rows.iter().filter(|row| row.starts_with('├')).count(), 2);
+            assert!(rows.iter().all(|row| row.width() <= width));
+            if width == 40 {
+                assert!(second > 5, "the first issue should wrap: {rows:?}");
+            }
+        }
     }
 
     #[test]
