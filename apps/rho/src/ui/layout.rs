@@ -494,7 +494,7 @@ impl App {
             "Enter steer · Esc interrupt"
         } else if !self.completions().is_empty() {
             "↑↓ select · Tab complete · Esc close"
-        } else if tasks && !self.children.is_empty() {
+        } else if self.has_agents() {
             "← → agents · ↓ list · / commands"
         } else if tasks {
             "↓ tasks · @ files · / commands"

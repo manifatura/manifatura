@@ -1109,16 +1109,14 @@ impl App {
             }
             // On an empty composer, ← → step through this session and its subagents, ↓ selects in the agents strip
             // (or, with no subagents, opens the background tasks).
-            (KeyCode::Left, false) if self.text().is_empty() && !self.children.is_empty() => {
+            (KeyCode::Left, false) if self.text().is_empty() && self.has_agents() => {
                 self.cycle(-1).await
             }
-            (KeyCode::Right, false) if self.text().is_empty() && !self.children.is_empty() => {
+            (KeyCode::Right, false) if self.text().is_empty() && self.has_agents() => {
                 self.cycle(1).await
             }
             (KeyCode::Down, false)
-                if self.text().is_empty()
-                    && self.browsing.is_none()
-                    && !self.children.is_empty() =>
+                if self.text().is_empty() && self.browsing.is_none() && self.has_agents() =>
             {
                 let shown = self
                     .agents()
@@ -2621,6 +2619,16 @@ mod tests {
         assert!(term.backend().to_string().contains("done in 40s"));
         app.input(Input::Key(KeyEvent::from(KeyCode::Esc))).await;
         assert!(app.tasks.is_none());
+        // Finished, it leaves the strip and ← →; the task list keeps it, and ↓ opens that.
+        term.draw(|f| app.draw(f)).unwrap();
+        let screen = term.backend().to_string();
+        assert!(
+            !screen.contains("● main") && !screen.contains("explore"),
+            "{screen}"
+        );
+        assert!(!app.has_agents() && app.strip_rows() == 0);
+        app.input(Input::Key(KeyEvent::from(KeyCode::Down))).await;
+        assert!(app.tasks.is_some() && app.strip.is_none());
     }
 
     #[test]

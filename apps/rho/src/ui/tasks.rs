@@ -507,15 +507,27 @@ impl App {
 
     /// The sessions ← → step through and the agents strip lists: this one, then its subagents as
     /// [`subagent_order`](Self::subagent_order) has them, taken afresh so a subagent finishing moves it.
+    /// Only running subagents are in it, and the one shown: a finished one leaves when you do, and stays in the
+    /// task list.
     pub(super) fn agents(&self) -> Vec<Option<usize>> {
         std::iter::once(None)
-            .chain(self.subagent_order().into_iter().map(Some))
+            .chain(
+                self.subagent_order()
+                    .into_iter()
+                    .filter(|&i| self.children[i].finished.is_none() || self.viewing == Some(i))
+                    .map(Some),
+            )
             .collect()
+    }
+
+    /// Whether there are subagents to step through: one running, or one shown.
+    pub(super) fn has_agents(&self) -> bool {
+        self.agents().len() > 1
     }
 
     /// Shows the session after (`step` 1) or before (-1) the one shown, in [`agents`](Self::agents) order.
     pub(super) async fn cycle(&mut self, step: isize) {
-        if self.children.is_empty() {
+        if !self.has_agents() {
             return;
         }
         let order = self.agents();
@@ -526,9 +538,9 @@ impl App {
 
     /// How many rows the agents strip takes: none without subagents.
     pub(super) fn strip_rows(&self) -> usize {
-        match self.children.len() {
-            0 => 0,
-            n => (n + 1).min(STRIP_ROWS),
+        match self.agents().len() {
+            1 => 0,
+            n => n.min(STRIP_ROWS),
         }
     }
 

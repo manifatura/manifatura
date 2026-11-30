@@ -135,9 +135,9 @@ and context, the plan, the files changed, the background commands and subagents,
 unless `sidebar = true`. `/theme <name>` switches the colours and saves the choice; lines already in the scrollback keep
 theirs.
 
-While the session has subagents, the agents strip over the composer lists them under `main`, each with what it is doing
-now or how it ended: running ones first, newest first, then finished ones, the last to finish first. ← → on an empty
-composer step through main and the subagents: the screen switches to the one chosen, its conversation drawn again and
+While subagents run, the agents strip over the composer lists them under `main`, newest first, each with what it is
+doing now; one that finishes leaves the strip (unless it is the one shown) and stays in the task list. ← → on an empty
+composer step through main and the running subagents: the screen switches to the one chosen, its conversation drawn again and
 followed live, with `‹ main` and the subagent in the footer. ↓ selects in the strip (↑↓, Enter shows the selected one).
 While a subagent is shown, what you type is sent to it before its next step; a finished one only reads. Esc, ← back to
 main, or Enter on its row in the strip goes back to the session, and any command does too.
