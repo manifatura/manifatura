@@ -311,6 +311,7 @@ impl App {
                 ..screen
             },
         );
+        self.draw_bar(f, screen, area.bottom());
     }
 }
 

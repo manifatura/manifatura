@@ -4,8 +4,6 @@
 //! search, then closes.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::Frame;
-use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -126,7 +124,7 @@ impl McpPicker {
         None
     }
 
-    fn lines(&self, servers: &[Server], width: u16, height: u16) -> Vec<Line<'static>> {
+    pub(super) fn lines(&self, servers: &[Server], width: u16, height: u16) -> Vec<Line<'static>> {
         let (width, height) = (usize::from(width), usize::from(height));
         let connected = servers
             .iter()
@@ -214,25 +212,6 @@ impl McpPicker {
             },
         }
         .lines(width, height)
-    }
-
-    pub(super) fn height(&self, servers: &[Server], width: u16, limit: u16) -> u16 {
-        self.lines(servers, width, limit).len() as u16
-    }
-
-    pub(super) fn draw(&self, servers: &[Server], f: &mut Frame, area: Rect) {
-        let lines = self.lines(servers, area.width, area.height);
-        let top = area.bottom() - lines.len() as u16;
-        for (i, line) in lines.into_iter().enumerate() {
-            f.render_widget(
-                line,
-                Rect {
-                    y: top + i as u16,
-                    height: 1,
-                    ..area
-                },
-            );
-        }
     }
 }
 

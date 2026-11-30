@@ -1,7 +1,8 @@
 //! The palette: the one list every choice in rho is made from. Each picker (sessions, models, servers, skills,
 //! tasks, rewind, commands, keys) keeps its own state and keys, and draws through here, so every list reads the
 //! same: a search line with its scope and how many match, column names, rows as one-line blocks, the selected
-//! row's detail, and one line of keys. Typing always searches; the matched letters are underlined.
+//! row's detail, and one line of keys. Typing always searches; the matched letters are underlined. Every list shows
+//! in the command bar at the top of the screen.
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -167,16 +168,20 @@ impl List<'_> {
             .fg(theme.bright)
             .bg(theme.select)
             .add_modifier(Modifier::BOLD);
-        let mut spans = vec![
-            Span::styled(
-                " ⌕ ",
-                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!(" {} ", self.scope), chip),
-            Span::raw(" "),
-            Span::styled(self.query.to_owned(), Style::new().fg(theme.bright)),
-            Span::styled(" ", Style::new().bg(theme.text)),
-        ];
+        // The command so far, a token for each step (`connect › OpenAI`), then what is typed.
+        let mut spans = vec![Span::styled(
+            " › ",
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        )];
+        for step in self.scope.split(" › ").filter(|s| !s.is_empty()) {
+            spans.push(Span::styled(format!(" {step} "), chip));
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(
+            self.query.to_owned(),
+            Style::new().fg(theme.bright),
+        ));
+        spans.push(Span::styled(" ", Style::new().bg(theme.text)));
         if self.query.is_empty() {
             spans.push(Span::styled(" type to search", dim()));
         }

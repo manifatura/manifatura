@@ -3,11 +3,8 @@
 //! Backspace on an empty search widens again; Enter does the row's thing; Esc clears the search, then closes.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::Frame;
-use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 
 use super::palette;
 use super::theme::theme;
@@ -274,23 +271,6 @@ impl Listing {
             empty: format!("Nothing matches \"{}\"", self.query),
         }
         .lines(width, height)
-    }
-
-    pub(super) fn height(&self, width: u16, limit: u16) -> u16 {
-        self.lines(width, limit).len() as u16
-    }
-
-    pub(super) fn draw(&self, f: &mut Frame, area: Rect) {
-        let lines = self.lines(area.width, area.height);
-        let top = area.height.saturating_sub(lines.len() as u16);
-        f.render_widget(
-            Paragraph::new(lines),
-            Rect {
-                y: area.y + top,
-                height: area.height - top,
-                ..area
-            },
-        );
     }
 }
 

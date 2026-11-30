@@ -13,8 +13,6 @@ use std::time::{Instant, SystemTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use manifatura::tools::exec::ProcessInfo;
 use manifatura::{Outcome, SessionId};
-use ratatui::Frame;
-use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -342,23 +340,13 @@ impl App {
     }
 
     /// The panel's height: the list, or an opened command's output, which may take most of the screen.
-    pub(super) fn tasks_height(&self, tasks: &Tasks, height: u16, limit: u16) -> u16 {
-        if tasks.open.is_some() {
-            (height * 2 / 3)
-                .max(limit)
-                .min(height.saturating_sub(2).max(1))
-        } else {
-            let _ = (tasks, limit);
-            let list = (height * 2 / 3).max(6).min(height.saturating_sub(2).max(1));
-            self.tasks_list(usize::from(list), list.into()).0.len() as u16
-        }
-    }
-
-    pub(super) fn draw_tasks(&mut self, f: &mut Frame, area: Rect) {
+    /// The task list, or the command opened from it, as the command bar shows it; each row's line, for clicks,
+    /// goes to `task_rows` as an offset into these lines.
+    pub(super) fn tasks_lines(&mut self, width: usize, height: usize) -> Vec<Line<'static>> {
         self.task_rows.clear();
-        let Some(tasks) = &self.tasks else { return };
-        let width = usize::from(area.width);
-        let height = usize::from(area.height);
+        let Some(tasks) = &self.tasks else {
+            return Vec::new();
+        };
         let list = self.task_list();
         let mut rows: Vec<Line<'static>> = Vec::new();
         let open = tasks.open.and_then(|id| {
@@ -386,8 +374,7 @@ impl App {
                     ),
                     accent(),
                 ));
-                let room = height.saturating_sub(2);
-                let output = tail(&p.output, room);
+                let output = tail(&p.output, height.saturating_sub(2));
                 if output.is_empty() {
                     rows.push(Line::styled("  no output yet", dim()));
                 }
@@ -409,28 +396,13 @@ impl App {
             None => {
                 let (lines, placed) = self.tasks_list(width, height);
                 for (line, row) in placed {
-                    self.task_rows.push((area.y + line as u16, row));
+                    self.task_rows.push((line as u16, row));
                 }
                 rows = lines;
             }
         }
         rows.truncate(height);
-        // The rows sit at the bottom of the pane.
-        let top = area.bottom() - rows.len() as u16;
-        let shift = top - area.y;
-        for (y, _) in &mut self.task_rows {
-            *y += shift;
-        }
-        for (i, line) in rows.into_iter().enumerate() {
-            f.render_widget(
-                line,
-                Rect {
-                    y: top + i as u16,
-                    height: 1,
-                    ..area
-                },
-            );
-        }
+        rows
     }
 
     /// The list, in the palette, and which line each row is on.

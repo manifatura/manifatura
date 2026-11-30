@@ -6,8 +6,6 @@
 use crate::provider::Model;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use manifatura::Effort;
-use ratatui::Frame;
-use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -164,7 +162,7 @@ impl ModelPicker {
             .collect()
     }
 
-    fn lines(&self, width: u16, height: u16) -> Vec<Line<'static>> {
+    pub(super) fn lines(&self, width: u16, height: u16) -> Vec<Line<'static>> {
         let (width, height) = (usize::from(width), usize::from(height));
         let theme = theme();
         let columns = self.columns();
@@ -276,25 +274,6 @@ impl ModelPicker {
             empty: format!("No model matches \"{}\"", self.query),
         }
         .lines(width, height)
-    }
-
-    pub(super) fn height(&self, width: u16, limit: u16) -> u16 {
-        self.lines(width, limit).len() as u16
-    }
-
-    pub(super) fn draw(&self, f: &mut Frame, area: Rect) {
-        let lines = self.lines(area.width, area.height);
-        let top = area.bottom() - lines.len() as u16;
-        for (i, line) in lines.into_iter().enumerate() {
-            f.render_widget(
-                line,
-                Rect {
-                    y: top + i as u16,
-                    height: 1,
-                    ..area
-                },
-            );
-        }
     }
 }
 

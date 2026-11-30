@@ -2965,9 +2965,10 @@ mod tests {
                     "the model in the footer"
                 );
                 if draft == "/" {
+                    // The commands show in the command bar; the composer says so.
                     let margin = if width < 80 { 1 } else { 2 };
                     assert_eq!(buf[(margin, height - 3)].symbol(), "›");
-                    assert!(term.backend().to_string().contains("/new"));
+                    assert!(term.backend().to_string().contains("command bar above"));
                 }
             }
         }
@@ -3073,7 +3074,7 @@ mod tests {
         app.input(Input::Key(KeyEvent::from(KeyCode::Char('t'))))
             .await;
         assert!(app.strip.is_none());
-        term.draw(|f| app.draw(f)).unwrap();
+        term.draw(|f| app.draw_screen(f)).unwrap();
         let screen = term.backend().to_string();
         assert!(
             screen.contains("tasks") && screen.contains("RUNNING"),
@@ -3088,7 +3089,7 @@ mod tests {
             app.children[0].started + std::time::Duration::from_secs(40),
             manifatura::Outcome::Completed,
         ));
-        term.draw(|f| app.draw(f)).unwrap();
+        term.draw(|f| app.draw_screen(f)).unwrap();
         assert!(term.backend().to_string().contains("done in 40s"));
         app.input(Input::Key(KeyEvent::from(KeyCode::Esc))).await;
         assert!(app.tasks.is_none());
@@ -3392,8 +3393,8 @@ mod tests {
             app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
                 .await;
         }
-        let mut term = Terminal::new(TestBackend::new(60, 8)).unwrap();
-        term.draw(|f| app.draw(f)).unwrap();
+        let mut term = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        term.draw(|f| app.draw_screen(f)).unwrap();
         let rendered = term.backend().to_string();
         assert!(
             rendered.contains("Fix the login redirect")
@@ -3407,7 +3408,7 @@ mod tests {
         // Ctrl-D asks first, and any key but Enter or y keeps the session.
         app.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
             .await;
-        term.draw(|f| app.draw(f)).unwrap();
+        term.draw(|f| app.draw_screen(f)).unwrap();
         let rendered = term.backend().to_string();
         assert!(rendered.contains("Delete session-10?"), "{rendered}");
         app.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))

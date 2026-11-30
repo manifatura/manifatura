@@ -143,8 +143,10 @@ In the chat, `/help` lists the keys and the commands: `/models` and `/effort`, `
 commands and subagents, `/rules`, `/rewind`, `/resume`, `/theme`, `/verbosity`, `/sidebar` and more. Enter while the
 agent works steers it before its next step; Esc stops it.
 
-Every list is the palette: sessions, models, servers, skills, tasks, messages to rewind to, `/help`, `/status` and
-`/rules`. Typing searches it, the matched letters underlined; ↑↓ move, ←→ change the selected row's value (an
+Every list opens in the command bar at the top of the screen: sessions, models, servers, skills, tasks, messages to
+rewind to, `/help`, `/status` and `/rules`. Typing `/` on an empty composer opens it on the commands, and Ctrl-K,
+Ctrl-R, ↓ on an empty composer and a list command such as `/models` open it on their list; Esc gives back what you
+typed. Typing searches it, the matched letters underlined; ↑↓ move, ←→ change the selected row's value (an
 effort, a server on or off, who sees a skill), Enter does the row's thing, Ctrl-D deletes or stops, and Esc clears
 the search, then closes. Ctrl-K opens it on everything at once, grouped by kind; Tab narrows it to one kind and
 Backspace on an empty search widens it again. Ctrl-R opens the sessions.

@@ -66,29 +66,6 @@ impl App {
         if let Some(ask) = self.asks.front() {
             return ask.height(width, limit);
         }
-        // A palette takes up to two thirds of the screen.
-        let list = (height * 2 / 3).max(6).min(height.saturating_sub(2).max(1));
-        if self.resume_pick.is_some() {
-            return self.sessions_lines(width.into(), list.into()).len() as u16;
-        }
-        if let Some(rewind) = &self.rewind {
-            return rewind.height(width, list);
-        }
-        if let Some(tasks) = &self.tasks {
-            return self.tasks_height(tasks, height, limit);
-        }
-        if let Some(pick) = &self.skills_pick {
-            return pick.height(width, list);
-        }
-        if let Some(listing) = &self.listing {
-            return listing.height(width, list);
-        }
-        if let (Some(pick), Some(ready)) = (&self.mcp_pick, &self.ready) {
-            return pick.height(&ready.servers, width, list);
-        }
-        if let Some(pick) = &self.model_pick {
-            return pick.height(width, list);
-        }
         let mut editor_width = conversation_area(Rect::new(0, 0, width, height)).width;
         if self.sidebar_shown(width) {
             editor_width -= SIDEBAR + 1;
@@ -103,7 +80,7 @@ impl App {
         let extras = logs
             + strip
             + self
-                .completion_lines(&self.completions(), self.picked, editor_width.into())
+                .completion_lines(&self.dock_completions(), self.picked, editor_width.into())
                 .len()
             + usize::from(self.files.hint().is_some());
         // Leave a blank row between the transcript and the controls when space permits.
@@ -149,49 +126,6 @@ impl App {
             ask.draw(f, rows);
             return;
         }
-        if self.resume_pick.is_some() {
-            self.tasks_button = None;
-            self.task_rows.clear();
-            self.draw_sessions(f, rows);
-            return;
-        }
-        if let Some(rewind) = &self.rewind {
-            self.log_button = None;
-            self.tasks_button = None;
-            rewind.draw(f, rows);
-            return;
-        }
-        self.task_rows.clear();
-        if let Some(pick) = &self.skills_pick {
-            self.log_button = None;
-            self.tasks_button = None;
-            pick.draw(f, rows);
-            return;
-        }
-        if let Some(listing) = &self.listing {
-            self.log_button = None;
-            self.tasks_button = None;
-            listing.draw(f, rows);
-            return;
-        }
-        if let (Some(pick), Some(ready)) = (&self.mcp_pick, &self.ready) {
-            self.log_button = None;
-            self.tasks_button = None;
-            pick.draw(&ready.servers, f, rows);
-            return;
-        }
-        if let Some(pick) = &self.model_pick {
-            self.log_button = None;
-            self.tasks_button = None;
-            pick.draw(f, rows);
-            return;
-        }
-        if self.tasks.is_some() {
-            self.log_button = None;
-            self.tasks_button = None;
-            self.draw_tasks(f, rows);
-            return;
-        }
         // The footer spans the width; the sidebar, when it shows, takes the right of the rows above it.
         let footer_row = (rows.height >= 2).then(|| {
             rows.height -= 1;
@@ -223,7 +157,7 @@ impl App {
             .editor_rows(rows.width)
             .min(rows.height.saturating_sub(reserved));
         let mut spare = rows.height - editor;
-        let completions = self.completions();
+        let completions = self.dock_completions();
         let hint = self.files.hint();
         let picked = self.picked.min(completions.len().saturating_sub(1));
         let menu_lines = self.completion_lines(&completions, picked, width);
@@ -291,6 +225,122 @@ impl App {
         if let Some(footer) = footer_row {
             self.draw_footer(f, footer);
         }
+    }
+
+    /// What the command bar shows, if it is open: the list a command or a shortcut opened, or the commands as you
+    /// type one after `/`. At most `height` lines, `width` wide.
+    pub(super) fn bar_lines(&mut self, width: usize, height: usize) -> Option<Vec<Line<'static>>> {
+        let (w, h) = (width as u16, height as u16);
+        if self.resume_pick.is_some() {
+            return Some(self.sessions_lines(width, height));
+        }
+        if let Some(rewind) = &self.rewind {
+            return Some(rewind.lines(w, h));
+        }
+        if self.tasks.is_some() {
+            return Some(self.tasks_lines(width, height));
+        }
+        if let Some(pick) = &self.skills_pick {
+            return Some(pick.lines(w, h));
+        }
+        if let Some(listing) = &self.listing {
+            return Some(listing.lines(w, h));
+        }
+        if let (Some(pick), Some(ready)) = (&self.mcp_pick, &self.ready) {
+            return Some(pick.lines(&ready.servers, w, h));
+        }
+        if let Some(pick) = &self.model_pick {
+            return Some(pick.lines(w, h));
+        }
+        if self.commanding() {
+            return Some(self.commands_lines(width, height));
+        }
+        None
+    }
+
+    /// The completions drawn over the composer: files after `@`; commands go to the command bar.
+    fn dock_completions(&self) -> Vec<Completion> {
+        match self.commanding() {
+            true => Vec::new(),
+            false => self.completions(),
+        }
+    }
+
+    /// Whether the composer holds a command being typed, which the command bar shows.
+    pub(super) fn commanding(&self) -> bool {
+        self.asks.is_empty()
+            && !self.files.active()
+            && matches!(self.input.lines(), [line] if line.starts_with('/'))
+            && !self.completions().is_empty()
+    }
+
+    /// The commands matching what is typed after `/`, under the line as typed.
+    fn commands_lines(&self, width: usize, height: usize) -> Vec<Line<'static>> {
+        let theme = theme();
+        let completions = self.completions();
+        let picked = self.picked.min(completions.len().saturating_sub(1));
+        let mut out = vec![Line::from(vec![
+            Span::styled(
+                " › ",
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(self.text(), Style::new().fg(theme.bright)),
+            Span::styled(" ", Style::new().bg(theme.text)),
+        ])];
+        out.push(Line::default());
+        let menu = self.completion_lines(&completions, picked, width);
+        let room = height.saturating_sub(4).max(1);
+        let at = menu
+            .iter()
+            .position(|(i, _)| *i == Some(picked))
+            .unwrap_or(0);
+        let first = (at + 1).saturating_sub(room);
+        out.extend(menu.into_iter().skip(first).take(room).map(|(_, l)| l));
+        out.push(Line::default());
+        out.push(Line::from(
+            [Span::raw("   ")]
+                .into_iter()
+                .chain(hint_spans("↑↓ move · Tab complete · Enter run · Esc close"))
+                .collect::<Vec<_>>(),
+        ));
+        out
+    }
+
+    /// The command bar, at the top over the conversation, framed: whatever list is open.
+    pub(super) fn draw_bar(&mut self, f: &mut Frame, screen: Rect, bottom: u16) {
+        if screen.width < 20 || screen.height < 5 {
+            return;
+        }
+        let margin = if screen.width >= 100 { 4 } else { 1 };
+        let width = screen.width - 2 * margin;
+        // Up to two thirds of the screen, above the composer; on a short screen, over it too, above the footer.
+        let most = match bottom >= 8 {
+            true => (screen.height * 2 / 3).min(bottom - 1),
+            false => screen.height - 2,
+        };
+        let inner = usize::from(width.saturating_sub(4));
+        let Some(lines) = self.bar_lines(inner, usize::from(most.saturating_sub(2))) else {
+            return;
+        };
+        let area = Rect {
+            x: screen.x + margin,
+            y: screen.y + 1,
+            width,
+            height: (lines.len() as u16 + 2).min(most),
+        };
+        let theme = theme();
+        f.render_widget(ratatui::widgets::Clear, area);
+        let frame = Block::bordered()
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(Style::new().fg(theme.rule))
+            .padding(Padding::horizontal(1));
+        let body = frame.inner(area);
+        f.render_widget(frame, area);
+        // Clicks on the task list land on its rows.
+        for (y, _) in &mut self.task_rows {
+            *y += body.y;
+        }
+        f.render_widget(ratatui::widgets::Paragraph::new(lines), body);
     }
 
     /// The completions as palette rows under their groups, each with the completion it is.
@@ -406,20 +456,6 @@ impl App {
         .lines(width, height)
     }
 
-    fn draw_sessions(&mut self, f: &mut Frame, rows: Rect) {
-        self.log_button = None;
-        let lines = self.sessions_lines(rows.width.into(), rows.height.into());
-        let top = rows.height.saturating_sub(lines.len() as u16);
-        f.render_widget(
-            ratatui::widgets::Paragraph::new(lines),
-            Rect {
-                y: rows.y + top,
-                height: rows.height - top,
-                ..rows
-            },
-        );
-    }
-
     fn draw_composer(&mut self, f: &mut Frame, area: Rect) {
         let block = Block::new()
             .style(user_message_style())
@@ -444,6 +480,19 @@ impl App {
             None => "Ask rho…".into(),
         };
         self.input.set_placeholder_text(placeholder);
+        // A command being typed shows in the command bar; here, where it went.
+        if self.commanding() {
+            f.render_widget(
+                Line::styled("in the command bar above · Esc gives it back", dim()),
+                Rect {
+                    x: inner.x + gutter,
+                    width,
+                    height: 1,
+                    ..inner
+                },
+            );
+            return;
+        }
         f.render_widget(
             &self.input,
             Rect {
