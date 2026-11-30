@@ -449,10 +449,27 @@ impl App {
             height: most,
         };
         let theme = theme();
+        // Everything behind the bar fades, so the bar is what stands out.
+        let behind = Rect {
+            height: bottom.saturating_sub(screen.y),
+            ..screen
+        };
+        let faded = theme.dim.unwrap_or(theme.rule);
+        let buffer = f.buffer_mut();
+        for y in behind.top()..behind.bottom() {
+            for x in behind.left()..behind.right() {
+                let cell = &mut buffer[(x, y)];
+                cell.set_fg(faded);
+                cell.set_bg(ratatui::style::Color::Reset);
+                cell.modifier = Modifier::empty();
+            }
+        }
         f.render_widget(ratatui::widgets::Clear, area);
+        // Its own fill and rho's colour on its edge.
         let frame = Block::bordered()
             .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(Style::new().fg(theme.rule))
+            .border_style(Style::new().fg(theme.accent))
+            .style(Style::new().bg(theme.band))
             .padding(Padding::horizontal(1));
         let body = frame.inner(area);
         f.render_widget(frame, area);
