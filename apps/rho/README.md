@@ -37,6 +37,9 @@ on, `r` reconnects. A server that comes back while rho is idle is usable at once
 For a pre-registered OAuth client, set the loopback port and path to match its registered URI. For example, `http://127.0.0.1:19876/mcp/oauth/callback` uses:
 
 ```toml
+[mcp.slack]
+url = "https://mcp.slack.com/mcp"
+
 [mcp.slack.oauth]
 client_id = "YOUR_REGISTERED_CLIENT_ID"
 callback_port = 19876
@@ -44,6 +47,8 @@ redirect_path = "/mcp/oauth/callback"
 ```
 
 `rho mcp add <name> --url <url> --redirect-path /mcp/oauth/callback` also sets the path. If omitted, it defaults to `/callback`.
+
+For servers that support OAuth Client ID Metadata Documents (CIMD), set `client_metadata_url` under `[mcp.<name>.oauth]` to the HTTPS URL of your published client document. Its `client_id` must be that same URL, and its `redirect_uris` must allow rho's loopback callback. The authorization server may require the URL to be allowlisted. A pre-registered `client_id` takes precedence; without either setting, rho uses dynamic registration.
 
 ## How it works
 

@@ -394,9 +394,6 @@ pub(crate) async fn mcp(command: Mcp) -> Result<()> {
         }
         Mcp::Login { name } => {
             let config = server(&name)?.config;
-            if config.url.is_none() {
-                bail!("{name} runs a program; only servers reached at a URL sign in");
-            }
             sign_in_to(&name, &config).await?;
             let (mark, text) = describe(&name, &mcp::connect(&name, config, &mcp::tokens()).await);
             println!("{mark} {name}: {text}");
