@@ -34,6 +34,17 @@ session, `/mcp` lists the servers the same way: Enter does what the selected one
 tools, opens the sign-in for one that asks, retries a failed one, turns on a disabled one), Space turns it off or
 on, `r` reconnects. A server that comes back while rho is idle is usable at once.
 
+For a pre-registered OAuth client, set the loopback port and path to match its registered URI. For example, `http://127.0.0.1:19876/mcp/oauth/callback` uses:
+
+```toml
+[mcp.slack.oauth]
+client_id = "YOUR_REGISTERED_CLIENT_ID"
+callback_port = 19876
+redirect_path = "/mcp/oauth/callback"
+```
+
+`rho mcp add <name> --url <url> --redirect-path /mcp/oauth/callback` also sets the path. If omitted, it defaults to `/callback`.
+
 ## How it works
 
 - **Tools**: `read`, `grep`, `glob`, `apply_patch` (Codex's patch format), `exec_command` and `write_stdin`

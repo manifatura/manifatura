@@ -162,5 +162,11 @@ pub(crate) async fn login(name: &str, config: &ServerConfig) -> Result<oauth::Lo
 pub(crate) fn is_callback(text: &str) -> bool {
     let text = text.trim();
     (text.starts_with("http://127.0.0.1:") || text.starts_with("http://localhost:"))
-        && text.contains("/callback?")
+        && text.split_once('?').is_some_and(|(_, query)| {
+            query.split('&').any(|field| {
+                field.starts_with("code=")
+                    || field.starts_with("state=")
+                    || field.starts_with("error=")
+            })
+        })
 }

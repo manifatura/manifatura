@@ -228,6 +228,7 @@ pub(crate) fn save_choice(path: &Path, model: &str, effort: Option<&str>) -> Res
 #[derive(Debug, Default)]
 pub(crate) struct NewServer {
     pub(crate) url: Option<String>,
+    pub(crate) redirect_path: Option<String>,
     pub(crate) command: Vec<String>,
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) headers: BTreeMap<String, String>,
@@ -277,6 +278,11 @@ pub(crate) fn add_mcp(path: &Path, name: &str, server: &NewServer, replace: bool
         let mut table = Table::new();
         if let Some(url) = &server.url {
             table.insert("url", toml_edit::value(url.as_str()));
+        }
+        if let Some(path) = &server.redirect_path {
+            let mut oauth = Table::new();
+            oauth.insert("redirect_path", toml_edit::value(path.as_str()));
+            table.insert("oauth", Item::Table(oauth));
         }
         if let Some((command, args)) = server.command.split_first() {
             table.insert("command", toml_edit::value(command.as_str()));
@@ -615,6 +621,7 @@ mcp = ["exa"]
         .unwrap();
         let exa = NewServer {
             url: Some("https://mcp.exa.ai/mcp".into()),
+            redirect_path: Some("/oauth/return".into()),
             env_headers: BTreeMap::from([("x-api-key".into(), "EXA_API_KEY".into())]),
             eager: true,
             ..NewServer::default()
@@ -640,6 +647,10 @@ mcp = ["exa"]
             "EXA_API_KEY"
         );
         assert!(config.mcp["exa"].config.eager);
+        assert_eq!(
+            config.mcp["exa"].config.oauth.redirect_path.as_deref(),
+            Some("/oauth/return")
+        );
         assert_eq!(config.mcp["fs"].config.command.as_deref(), Some("npx"));
         assert_eq!(config.mcp["fs"].config.args, ["-y", "server-fs"]);
         assert_eq!(config.mcp["fs"].config.env["ROOT"], ".");

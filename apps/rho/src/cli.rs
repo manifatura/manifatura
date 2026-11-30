@@ -31,6 +31,9 @@ pub(crate) enum Mcp {
         /// The server's streamable HTTP endpoint.
         #[arg(long, conflicts_with = "command")]
         url: Option<String>,
+        /// Registered OAuth loopback path (default /callback).
+        #[arg(long, requires = "url")]
+        redirect_path: Option<String>,
         /// A header for every request to the URL (repeatable).
         #[arg(long = "header", value_name = "NAME=VALUE", requires = "url")]
         headers: Vec<String>,
@@ -252,6 +255,7 @@ pub(crate) async fn mcp(command: Mcp) -> Result<()> {
         Mcp::Add {
             name,
             url,
+            redirect_path,
             headers,
             env_headers,
             env,
@@ -269,8 +273,12 @@ pub(crate) async fn mcp(command: Mcp) -> Result<()> {
             if let Some(url) = &url {
                 check_url(url)?;
             }
+            if let Some(path) = &redirect_path {
+                manifatura::mcp::oauth::validate_redirect_path(path)?;
+            }
             let new = NewServer {
                 url,
+                redirect_path,
                 command,
                 env: pairs("--env", &env)?,
                 headers: pairs("--header", &headers)?,
