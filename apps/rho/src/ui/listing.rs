@@ -66,7 +66,7 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct Listing {
-    scope: &'static str,
+    scope: String,
     /// What the search line says on its right.
     reach: String,
     entries: Vec<Entry>,
@@ -120,9 +120,13 @@ pub(crate) const KEYS: [(&str, &str); 17] = [
 ];
 
 impl Listing {
-    pub(crate) fn new(scope: &'static str, reach: impl Into<String>, entries: Vec<Entry>) -> Self {
+    pub(crate) fn new(
+        scope: impl Into<String>,
+        reach: impl Into<String>,
+        entries: Vec<Entry>,
+    ) -> Self {
         Self {
-            scope,
+            scope: scope.into(),
             reach: reach.into(),
             entries,
             selected: 0,
@@ -251,7 +255,7 @@ impl Listing {
         keys.push(("Esc", "close"));
         let scope = match self.narrowed {
             Some(n) => self.scopes[n],
-            None => self.scope,
+            None => self.scope.as_str(),
         };
         let reach = match self.scopes.is_empty() {
             true => self.reach.clone(),

@@ -36,6 +36,24 @@ impl Transcript {
             *self = Self::default();
         }
         for item in view.take_committed() {
+            // A record about the same thing as the latest item replaces it: turning a server off and on again
+            // leaves one line.
+            if let (
+                Item::Record { kind, text, .. },
+                Some(Item::Record {
+                    kind: k, text: t, ..
+                }),
+            ) = (&item, self.items.last())
+                && kind == k
+                && text.split(" · ").next() == t.split(" · ").next()
+            {
+                let at = self.items.len() - 1;
+                self.items[at] = item;
+                if at < self.starts.len() && self.width > 0 {
+                    self.redraw(at);
+                }
+                continue;
+            }
             // A turn keeps one plan block: a later plan replaces it where it is.
             if item.is_plan() {
                 let turn = self
@@ -323,6 +341,32 @@ mod tests {
     };
     use manifatura::{Event, Message};
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn a_record_about_the_same_thing_replaces_the_latest_one() {
+        let mut view = View::new();
+        let mut transcript = Transcript::default();
+        let record = |text: &str| Item::Record {
+            kind: "mcp".into(),
+            text: text.into(),
+            note: String::new(),
+        };
+        view.push(record("exa · off"));
+        view.push(record("exa · connected"));
+        transcript.update(&mut view, 60);
+        view.push(record("exa · off"));
+        view.push(record("fs · off"));
+        transcript.update(&mut view, 60);
+        let texts: Vec<&str> = transcript
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Record { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["exa · off", "fs · off"]);
+    }
 
     #[test]
     fn a_turn_keeps_one_plan_block_brought_up_to_date() {

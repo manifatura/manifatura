@@ -249,8 +249,8 @@ impl App {
     pub(super) fn action_lines(&self, width: usize) -> Option<Vec<Line<'static>>> {
         let theme = theme();
         let inner = super::block::inner(width);
-        let (block, keys) = if let (Some(dialog), Some(ready)) = (&self.connect, &self.ready) {
-            connect_block(dialog, &ready.connection, inner)
+        let (block, keys) = if let Some(crate::connect::Dialog::Key(key)) = &self.connect {
+            key_block(key, inner)
         } else if let Some(sign) = &self.mcp_sign {
             let mut body = vec![
                 Line::default(),
@@ -343,6 +343,11 @@ impl App {
     /// type one after `/`. At most `height` lines, `width` wide.
     pub(super) fn bar_lines(&mut self, width: usize, height: usize) -> Option<Vec<Line<'static>>> {
         let (w, h) = (width as u16, height as u16);
+        if let (Some(dialog), Some(ready)) = (&self.connect, &self.ready)
+            && !matches!(dialog, crate::connect::Dialog::Key(_))
+        {
+            return Some(connect_list(dialog, &ready.connection, width, height));
+        }
         if self.resume_pick.is_some() {
             return Some(self.sessions_lines(width, height));
         }
@@ -408,7 +413,9 @@ impl App {
             .unwrap_or(0);
         let first = (at + 1).saturating_sub(room);
         out.extend(menu.into_iter().skip(first).take(room).map(|(_, l)| l));
-        out.push(Line::default());
+        // Filled to the bar's height, the keys at its bottom.
+        let pad = height.saturating_sub(out.len() + 1);
+        out.extend(std::iter::repeat_n(Line::default(), pad));
         out.push(Line::from(
             [Span::raw("   ")]
                 .into_iter()
@@ -426,8 +433,9 @@ impl App {
         let margin = if screen.width >= 100 { 4 } else { 1 };
         let width = screen.width - 2 * margin;
         // Up to two thirds of the screen, above the composer; on a short screen, over it too, above the footer.
-        let most = match bottom >= 8 {
-            true => (screen.height * 2 / 3).min(bottom - 1),
+        // The same height whatever it holds: two thirds of the screen, 10 to 30 rows, above the composer.
+        let most = match bottom >= 12 {
+            true => (screen.height * 2 / 3).clamp(10, 30).min(bottom - 1),
             false => screen.height - 2,
         };
         let inner = usize::from(width.saturating_sub(4));
@@ -438,7 +446,7 @@ impl App {
             x: screen.x + margin,
             y: screen.y + 1,
             width,
-            height: (lines.len() as u16 + 2).min(most),
+            height: most,
         };
         let theme = theme();
         f.render_widget(ratatui::widgets::Clear, area);
@@ -832,115 +840,114 @@ pub(super) fn hint_spans(hint: &str) -> Vec<Span<'static>> {
     spans
 }
 
-/// `/connect` as a block that waits for you: the step it is at, its choices or the key being typed.
-fn connect_block(
+/// `/connect`'s choices, in the command bar: the providers, then how to reach the one chosen.
+fn connect_list(
     dialog: &crate::connect::Dialog,
     current: &crate::provider::Connection,
-    inner: usize,
-) -> (super::block::Block, &'static str) {
+    width: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
     use crate::connect::{Dialog, METHODS};
     let theme = theme();
     let now = current.label();
-    let head = |step: &str, what: &str| {
+    let (scope, rows, selected, detail, keys): (_, Vec<palette::Row>, _, _, &[(&str, &str)]) =
+        match dialog {
+            Dialog::OpenAi(selected) => {
+                let set = std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.is_empty());
+                let rows = METHODS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, about))| {
+                        let current = match i {
+                            0 => now == "ChatGPT plan",
+                            1 => now.contains("saved key"),
+                            _ => now.contains("environment"),
+                        };
+                        palette::Row {
+                            mark: current.then(|| Span::styled("●", Style::new().fg(theme.ok))),
+                            name: (*name).to_owned(),
+                            rest: vec![Span::raw((*about).to_owned())],
+                            facts: match (current, i, set) {
+                                (true, _, _) => "now".into(),
+                                (false, 2, false) => "not set".into(),
+                                _ => String::new(),
+                            },
+                            ..palette::Row::default()
+                        }
+                    })
+                    .collect();
+                let detail = match selected {
+                    0 => "Signs in in your browser; the session goes on with the new connection.",
+                    1 => "Next: paste the key. rho keeps it in ~/.config/rho, owner-only.",
+                    _ => "Uses OPENAI_API_KEY from rho's environment; nothing is saved.",
+                };
+                (
+                    "connect › OpenAI",
+                    rows,
+                    *selected,
+                    detail,
+                    &[
+                        ("↑↓", "move"),
+                        ("Enter", "connect"),
+                        ("←", "providers"),
+                        ("Esc", "close"),
+                    ][..],
+                )
+            }
+            _ => (
+                "connect",
+                vec![palette::Row {
+                    name: "OpenAI".into(),
+                    rest: vec![Span::raw("models from your ChatGPT plan or an API key")],
+                    facts: now.to_owned(),
+                    ..palette::Row::default()
+                }],
+                0,
+                "The provider rho sends requests to; only OpenAI so far.",
+                &[("↑↓", "move"), ("Enter", "choose"), ("Esc", "close")][..],
+            ),
+        };
+    palette::List {
+        scope,
+        query: "",
+        searches: false,
+        reach: format!("now: {now}"),
+        header: None,
+        rows: &rows,
+        selected,
+        name_width: 16,
+        detail: Some(Line::styled(detail, dim())),
+        keys,
+        empty: String::new(),
+    }
+    .lines(width, height)
+}
+
+/// `/connect`'s last step, the key, as a block that waits for you.
+fn key_block(key: &str, inner: usize) -> (super::block::Block, &'static str) {
+    let theme = theme();
+    let body = vec![
+        Line::default(),
+        Line::raw("Paste a key from platform.openai.com/api-keys. rho keeps it, owner-only."),
+        Line::from(vec![
+            Span::styled(
+                "•".repeat(key.chars().count().min(inner.saturating_sub(2))),
+                Style::new().fg(theme.bright),
+            ),
+            Span::styled(" ", Style::new().bg(theme.text)),
+        ]),
+        Line::styled("Blank keeps the key rho already has.", dim()),
+    ];
+    let block = super::block::Block::new(
+        "connect",
+        theme.accent,
         vec![
-            Span::styled(step.to_owned(), Style::new().fg(theme.bright)),
-            Span::styled(format!("  ›  {what}"), dim()),
-        ]
-    };
-    let row = |at: bool, mark: &str, name: &str, about: &str, fact: &str| {
-        let mut spans = vec![
-            Span::styled(
-                if at { " › " } else { "   " },
-                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("{mark} "), Style::new().fg(theme.ok)),
-            Span::styled(
-                format!("{name:<16}"),
-                match at {
-                    true => Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
-                    false => Style::new().fg(theme.bright),
-                },
-            ),
-            Span::raw(about.to_owned()),
-        ];
-        if !fact.is_empty() {
-            spans.push(Span::styled(format!("   {fact}"), dim()));
-        }
-        let mut line = Line::from(super::block::clip_spans(spans, inner));
-        if at {
-            line = line.style(Style::new().bg(theme.select));
-        }
-        line
-    };
-    let (target, step, body, keys) = match dialog {
-        Dialog::Providers => (
-            head("a provider", "which one should rho use?"),
-            "1 of 3",
-            vec![row(
-                true,
-                " ",
-                "OpenAI",
-                "models from your ChatGPT plan or an API key",
-                now,
-            )],
-            "Enter choose · Esc cancel",
-        ),
-        Dialog::OpenAi(selected) => {
-            let set = std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.is_empty());
-            let rows = METHODS
-                .iter()
-                .enumerate()
-                .map(|(i, (name, about))| {
-                    let current = match i {
-                        0 => now == "ChatGPT plan",
-                        1 => now.contains("saved key"),
-                        _ => now.contains("environment"),
-                    };
-                    let fact = match (current, i, set) {
-                        (true, _, _) => "now",
-                        (false, 2, false) => "not set",
-                        _ => "",
-                    };
-                    row(
-                        i == *selected,
-                        if current { "●" } else { " " },
-                        name,
-                        about,
-                        fact,
-                    )
-                })
-                .collect();
-            (
-                head("OpenAI", "how should rho reach it?"),
-                "2 of 3",
-                rows,
-                "↑↓ move · Enter connect · ← providers · Esc cancel",
-            )
-        }
-        Dialog::Key(key) => (
-            head("OpenAI", "API key"),
-            "3 of 3",
-            vec![
-                Line::raw(
-                    "Paste a key from platform.openai.com/api-keys. rho keeps it, owner-only.",
-                ),
-                Line::from(vec![
-                    Span::styled(
-                        "•".repeat(key.chars().count().min(inner.saturating_sub(2))),
-                        Style::new().fg(theme.bright),
-                    ),
-                    Span::styled(" ", Style::new().bg(theme.text)),
-                ]),
-                Line::styled("Blank keeps the key rho already has.", dim()),
-            ],
-            "Enter save and connect · ← methods · Esc cancel",
-        ),
-    };
-    let mut block = super::block::Block::new("connect", theme.accent, target)
-        .fill(theme.waiting)
-        .facts(format!("? {step}"));
-    let mut body = body;
-    body.insert(0, Line::default());
-    block = block.body(body);
-    (block, keys)
+            Span::styled("OpenAI", Style::new().fg(theme.bright)),
+            Span::styled("  ›  API key", dim()),
+        ],
+    )
+    .fill(theme.waiting)
+    .facts("? 3 of 3")
+    .body(body);
+    (block, "Enter save and connect · ← methods · Esc cancel")
 }

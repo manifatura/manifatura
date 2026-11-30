@@ -101,11 +101,7 @@ impl List<'_> {
         height: usize,
     ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
         let mut top = Vec::new();
-        if self.searches {
-            top.push(self.search_line(width));
-        } else {
-            top.push(Line::default());
-        }
+        top.push(self.search_line(width));
         if let Some(header) = &self.header
             && !self.rows.is_empty()
         {
@@ -157,6 +153,9 @@ impl List<'_> {
             }
             out.push(line);
         }
+        // The list fills the bar, its keys at the bottom wherever the rows end.
+        let pad = height.saturating_sub(out.len() + bottom.len());
+        out.extend(std::iter::repeat_n(Line::default(), pad));
         out.extend(bottom);
         (out, placed)
     }
@@ -177,12 +176,14 @@ impl List<'_> {
             spans.push(Span::styled(format!(" {step} "), chip));
             spans.push(Span::raw(" "));
         }
-        spans.push(Span::styled(
-            self.query.to_owned(),
-            Style::new().fg(theme.bright),
-        ));
-        spans.push(Span::styled(" ", Style::new().bg(theme.text)));
-        if self.query.is_empty() {
+        if self.searches {
+            spans.push(Span::styled(
+                self.query.to_owned(),
+                Style::new().fg(theme.bright),
+            ));
+            spans.push(Span::styled(" ", Style::new().bg(theme.text)));
+        }
+        if self.searches && self.query.is_empty() {
             spans.push(Span::styled(" type to search", dim()));
         }
         let used: usize = spans.iter().map(|s| s.content.width()).sum();

@@ -176,14 +176,17 @@ pub(crate) fn clip_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'s
     out
 }
 
-/// A notice: rho talking to you, not the model, as a grey line centred between rules.
+/// A notice: rho talking to you, not the model, as grey lines at the blocks' left edge, led by `·`.
 pub(crate) fn notice(text: &str, width: usize) -> Vec<Line<'static>> {
-    let text = super::view::clip(text, width.saturating_sub(6));
-    let side = width.saturating_sub(text.width() + 4) / 2;
-    vec![Line::styled(
-        format!("{}┄ {text} ┄", " ".repeat(side)),
-        dim(),
-    )]
+    super::text::plain(text, width.saturating_sub(INSET + 2).max(8), dim())
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut line)| {
+            let lead = if i == 0 { "  · " } else { "    " };
+            line.spans.insert(0, Span::styled(lead, dim()));
+            line
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -91,14 +91,11 @@ pub(crate) struct Server {
 
 impl Server {
     /// Its tools' names, when connected.
-    pub(crate) fn tool_names(&self) -> Vec<String> {
+    /// The tools it offers, while it is connected.
+    pub(crate) fn tools(&self) -> &[Tool] {
         match &self.status {
-            Status::Connected(started) => started
-                .tools
-                .iter()
-                .map(|tool| tool.name().to_owned())
-                .collect(),
-            _ => Vec::new(),
+            Status::Connected(started) => &started.tools,
+            _ => &[],
         }
     }
 

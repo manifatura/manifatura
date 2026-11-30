@@ -341,7 +341,9 @@ mod tests {
         let mut picker = ModelPicker::effort(&models(), "b", Some(Effort::High));
         let rows: Vec<String> = picker.lines(100, 10).iter().map(Line::to_string).collect();
         // One model: no search, its row alone.
-        assert!(rows.len() == 4 && rows[2].contains("‹high›"), "{rows:?}");
+        // It fills the bar, the keys on its last line.
+        assert!(rows.len() == 10 && rows[2].contains("‹high›"), "{rows:?}");
+        assert!(rows[9].contains("Enter switch"), "{rows:?}");
         picker.key(key(KeyCode::Down));
         picker.key(key(KeyCode::Left));
         assert_eq!(

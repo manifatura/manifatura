@@ -1352,13 +1352,27 @@ impl App {
                 let Some(server) = self.server(&name) else {
                     return;
                 };
-                let tools = server.tool_names();
-                let listed = if tools.is_empty() {
-                    "no tools".to_owned()
-                } else {
-                    tools.join(", ")
+                // The server's tools, in the command bar: each by the name its server gives it.
+                let entries: Vec<listing::Entry> = server
+                    .tools()
+                    .iter()
+                    .map(|tool| {
+                        let shown = tool
+                            .remote_origin()
+                            .map_or(tool.name(), |(_, original)| original);
+                        let about = tool.spec().description.lines().next().unwrap_or_default();
+                        listing::Entry::new("tools", shown, about).facts(tool.name())
+                    })
+                    .collect();
+                let reach = match entries.len() {
+                    1 => "1 tool".to_owned(),
+                    n => format!("{n} tools"),
                 };
-                self.view.notice(Level::Info, format!("{name}: {listed}"));
+                self.listing = Some(listing::Listing::new(
+                    format!("servers › {name} › tools"),
+                    reach,
+                    entries,
+                ));
             }
             mcp::Outcome::Reconnect(name) => self.reconnect(&name),
             mcp::Outcome::SignIn(name) => self.mcp_sign_in(&name).await,
@@ -1373,10 +1387,11 @@ impl App {
                 }
                 if off {
                     self.set_status(&name, crate::mcp::Status::Disabled);
-                    self.view.notice(
-                        Level::Info,
-                        format!("Turned {name} off; rho starts without it until it is turned on"),
-                    );
+                    self.view.push(Item::Record {
+                        kind: "mcp".into(),
+                        text: format!("{name} · off"),
+                        note: "until it's turned on".into(),
+                    });
                 } else {
                     if let Some(server) = self.server_mut(&name) {
                         server.disabled = false;
@@ -1529,19 +1544,29 @@ impl App {
                 if self.server(&name).is_some_and(|server| server.disabled) {
                     return;
                 }
-                let (level, words) = match &status {
-                    crate::mcp::Status::Connected(started) => (
-                        Level::Info,
-                        format!("{name} connected: {} tools", started.tools.len()),
-                    ),
-                    crate::mcp::Status::NeedsSignIn => {
-                        (Level::Warn, format!("{name} asks you to sign in: /mcp"))
+                let record = |text: &str, note: String| Item::Record {
+                    kind: "mcp".into(),
+                    text: format!("{name} · {text}"),
+                    note,
+                };
+                let item = match &status {
+                    crate::mcp::Status::Connected(started) => {
+                        let n = started.tools.len();
+                        record(
+                            "connected",
+                            format!("{n} tool{}", if n == 1 { "" } else { "s" }),
+                        )
                     }
-                    crate::mcp::Status::Failed(problem) => (Level::Error, problem.clone()),
+                    crate::mcp::Status::NeedsSignIn => {
+                        record("needs sign-in", "/mcp to sign in".into())
+                    }
+                    crate::mcp::Status::Failed(problem) => {
+                        Item::Notice(Level::Error, problem.clone())
+                    }
                     _ => return,
                 };
                 self.set_status(&name, status);
-                self.view.notice(level, words);
+                self.view.push(item);
             }
             McpEvent::SignedIn(name, done) => {
                 if self.mcp_sign.as_ref().is_some_and(|s| s.name == name) {
