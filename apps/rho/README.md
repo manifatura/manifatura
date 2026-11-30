@@ -1,23 +1,26 @@
 # rho
 
-A coding agent in the terminal, on your ChatGPT plan, built on manifatura. It lives in this repository while
+A coding agent in the terminal, built on manifatura. It lives in this repository while
 manifatura grows the pieces it needs; it is not published.
 
 ```sh
-cargo run -p rho -- auth login       # sign in with ChatGPT, in the browser
-cargo run -p rho                     # a new session in this directory
+cargo run -p rho                     # open the workspace; no sign-in needed
 cargo run -p rho -- --continue       # the latest session here
 cargo run -p rho -- --resume [ID]    # one of them, or the list
-cargo run -p rho -- models           # the models your plan offers
+cargo run -p rho -- models           # models for the active connection
 ```
+
+Use `/connect` → **OpenAI** to enter an API key, use `OPENAI_API_KEY`, or sign in with ChatGPT. Entered keys are masked and saved in `~/.config/rho/openai.json` (under `$XDG_CONFIG_HOME` if set), readable only by your user. Environment keys aren’t saved. An existing ChatGPT login stays active until you switch; the footer shows which connection pays for requests.
+
+Use `/models` to choose a model. ChatGPT lists your plan’s models; API-key mode offers a short list of coding models. For another Responses model available to your key, use `/models openai/<model-id>` or `rho --model openai/<model-id>`. Neither requires permission to list models. Older model settings without a provider prefix still refer to OpenAI.
 
 ### Commands
 
 | Command | What it does |
 | --- | --- |
-| `rho auth login` | Signs in with ChatGPT in the browser. On a machine whose browser cannot reach it (over SSH), sign in on another machine and paste the address the browser ends on |
-| `rho auth logout` | Signs out |
-| `rho auth status` | Who is signed in; exits 1 when no one is |
+| `rho auth login` | Opens the provider and connection picker. For ChatGPT over SSH, sign in on another machine and paste the address the browser ends on |
+| `rho auth logout` | Disconnects the active method. Removes an active saved key or signs out of the active ChatGPT account. Leaves environment variables alone |
+| `rho auth status` | Shows the active connection without printing keys; exits 1 if disconnected |
 | `rho mcp add <name> --url <url>` | Adds a server reached at a URL; `--header NAME=VALUE` and `--env-header NAME=VAR` (the value from the environment) for keys, `--eager` to offer its tools directly. When it asks for a sign-in, it signs in |
 | `rho mcp add <name> -- <command> [args]` | Adds a program; `--env KEY=VALUE` for its environment |
 | `rho mcp list` | Starts every server and says where each stands: `✓` connected with its tools, `!` asks for a sign-in, `✗` failed, `○` disabled |
@@ -48,12 +51,12 @@ on, `r` reconnects. A server that comes back while rho is idle is usable at once
   one's; older ones become a one-line stub it can act on by calling the tool again. A long turn drops its own oldest
   results in batches past 70% of the window. Only past 85% is a summary written, and when the model still finds the
   request too long, the turn ends with your message back in the composer and the footer's context share in red.
-- **Model and effort**: `/models` opens the plan's models: ↑↓ choose one, which starts at its default effort, ←→
+- **Model and effort**: `/models` opens the active connection's models: ↑↓ choose one, which starts at its default effort, ←→
   change the effort, Enter uses them. `/effort` opens the current model's efforts alone; `/effort <level>` and
   `/effort default` set one from the composer. A choice holds for this session and becomes where new ones start: rho writes it to
   `model` and `effort` in your config. A session keeps the model and effort it last ran on, whatever your defaults
   become later; `--model` and `--effort` choose for one run without saving. With no `model` in the config, a new
-  session starts on the plan's first model at its default level.
+  ChatGPT session starts on the plan's first model at its default level; API-key mode asks you to choose.
 - **Rewind**: as each turn starts, rho snapshots the workspace (what `.gitignore` leaves out is left out) in a git
   repository of its own, never your `.git`. `/rewind` goes back to before one of your messages: the code, the
   conversation, or both. A conversation that goes back leaves the screen at that message, with the message back in
@@ -64,7 +67,7 @@ on, `r` reconnects. A server that comes back while rho is idle is usable at once
 One file, `$XDG_CONFIG_HOME/rho/config.toml` (else `~/.config/rho/config.toml`):
 
 ```toml
-model = "gpt-6.2-sol"     # new sessions start on it; `rho models` lists the plan's
+model = "openai/gpt-5.2"  # new sessions start on it
 effort = "medium"         # and on this effort, when the model has it
 mouse = false             # clicks on the footer and task list; the scroll wheel then goes to rho
 theme = "dark"            # dark, light, terminal or one below; unset: dark or light for the terminal
@@ -127,7 +130,7 @@ update while rho works (dim), `◇` reads and searches (grouped while they run b
 a subagent, `☰` the plan, `◆` a skill, `⌁` another tool, an MCP one as `server · tool`. The answer is unmarked and
 brightest. The footer shows the model, effort and a context meter that turns yellow at 80% and red at 95%.
 
-`/models` is a grid of the plan's models and their efforts, with each model's default `◎` and the session's choice `●`: ↑↓
+`/models` is a grid of models and their efforts, with each model's default `◎` and the session's choice `●`: ↑↓
 move to a model at its default, ←→ change the effort, Enter uses them here and for new sessions.
 
 Ctrl-B (or `/sidebar`) opens a sidebar beside the composer on terminals 100 columns or wider: the session's model, effort

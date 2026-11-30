@@ -25,7 +25,6 @@ use super::theme::{agent, bright, error, info, ok, theme, warn};
 pub(crate) enum Item {
     Header {
         directory: String,
-        model: String,
     },
     User(String),
     /// A paragraph of a reply: an update while rho works, or its answer. `opens` marks a message's first.
@@ -716,16 +715,11 @@ impl Item {
     pub(crate) fn lines(&self, width: usize) -> Vec<Line<'static>> {
         let mut out = vec![Line::default()];
         match self {
-            Item::Header { directory, model } => {
-                let mut header = Line::from(vec![
+            Item::Header { directory } => {
+                out.push(Line::from(vec![
                     Span::styled("rho  ", accent()),
                     Span::styled(directory.clone(), dim()),
-                ]);
-                if header.width() + model.width() + 2 <= width {
-                    header.push_span(" ".repeat(width - header.width() - model.width()));
-                    header.push_span(Span::styled(model.clone(), dim()));
-                }
-                out.push(header);
+                ]));
             }
             Item::User(text) => {
                 let style = user_message_style();

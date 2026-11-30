@@ -1,11 +1,13 @@
-//! rho: a coding agent in the terminal, on your ChatGPT plan. Built on manifatura: its commands run in a sandbox,
+//! rho: a coding agent in the terminal. Built on manifatura: its commands run in a sandbox,
 //! and it asks before a command leaves it.
 
 mod agent;
 mod cli;
+mod connect;
 mod mcp;
 mod paths;
 mod plan;
+mod provider;
 mod ui;
 
 use std::io::IsTerminal;
@@ -19,7 +21,7 @@ use manifatura::store::JsonlStore;
 use agent::{ChatOptions, recent_sessions};
 use ui::logs::{LogSink, Logs};
 
-/// A coding agent in the terminal, on your ChatGPT plan.
+/// A coding agent in the terminal.
 #[derive(Parser)]
 #[command(name = "rho", version)]
 struct Cli {
@@ -31,7 +33,7 @@ struct Cli {
     /// Resume a session by ID, or list this directory's sessions without one.
     #[arg(long, value_name = "ID", num_args = 0..=1)]
     resume: Option<Option<String>>,
-    /// The model to use (`rho models` lists them); the plan's first otherwise.
+    /// The model to use for this run, e.g. openai/gpt-5.2 (`rho models` lists suggestions).
     #[arg(short, long)]
     model: Option<String>,
     /// How much the model reasons: off, low, medium or high.
@@ -44,7 +46,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Sign in with ChatGPT, sign out, or see who is signed in.
+    /// Connect a provider, disconnect, or show the active connection.
     Auth {
         #[command(subcommand)]
         command: cli::Auth,
@@ -54,7 +56,7 @@ enum Command {
         #[command(subcommand)]
         command: cli::Mcp,
     },
-    /// The models your plan offers.
+    /// List models for the active connection.
     Models,
     /// `rho auth login`, as it was called before.
     #[command(hide = true)]
@@ -76,7 +78,7 @@ fn main() -> Result<()> {
         Some(Command::Login) => runtime.block_on(cli::auth(cli::Auth::Login)),
         Some(Command::Logout) => runtime.block_on(cli::auth(cli::Auth::Logout)),
         Some(Command::Models) => runtime.block_on(async {
-            for m in agent::sign_in().models().await? {
+            for m in provider::Connection::load()?.models().await? {
                 println!("{:<24}{}", m.slug, m.display_name);
             }
             Ok(())
@@ -102,11 +104,6 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
         "rho needs a terminal"
     );
-    if agent::sign_in().account().is_none() {
-        println!("rho runs on your ChatGPT plan; sign in first.");
-        // No pasting here: a thread left reading the terminal would take the chat's keys. `rho auth login` can.
-        runtime.block_on(cli::login(false))?;
-    }
     let notices = paths::migrate(&cwd);
     let config = paths::config()?;
     // The colours come first, so even a problem starting up shows in them.

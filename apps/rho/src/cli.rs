@@ -13,7 +13,7 @@ use crate::paths::{self, NewServer};
 
 #[derive(Subcommand)]
 pub(crate) enum Auth {
-    /// Sign in with ChatGPT, so rho runs on your plan.
+    /// Choose a provider and connection method.
     Login,
     /// Sign out.
     Logout,
@@ -105,21 +105,19 @@ fn read_pasted(submit: impl Fn(&str) -> Result<(), String> + Send + 'static) {
     });
 }
 
-/// Signs in with ChatGPT. With `paste`, an address pasted in the terminal also finishes it.
-pub(crate) async fn login(paste: bool) -> Result<()> {
-    let sign_in = crate::agent::sign_in();
+/// Signs in with ChatGPT. A pasted callback also works when the browser is on another machine.
+async fn login() -> Result<()> {
+    let sign_in = crate::provider::chatgpt();
     let login = sign_in.login().await?;
     println!(
         "Sign in with ChatGPT in your browser:\n\n  {}\n",
         login.url()
     );
-    if paste {
-        println!(
-            "If the browser runs on another machine, sign in there, then paste the address it ends on here.\n"
-        );
-        let pasted = login.paste();
-        read_pasted(move |url| pasted.submit(url).map_err(|e| e.to_string()));
-    }
+    println!(
+        "If the browser runs on another machine, sign in there, then paste the address it ends on here.\n"
+    );
+    let pasted = login.paste();
+    read_pasted(move |url| pasted.submit(url).map_err(|e| e.to_string()));
     open_browser(login.url());
     let account = login.finish().await?;
     println!(
@@ -127,41 +125,54 @@ pub(crate) async fn login(paste: bool) -> Result<()> {
         account.email.as_deref().unwrap_or(&account.subject)
     );
     if !account.plan_usage {
-        println!("rho may not use your plan yet: sign in again and allow it.");
+        bail!("rho may not use your plan yet: sign in again and allow it");
     }
     Ok(())
 }
 
 pub(crate) async fn auth(command: Auth) -> Result<()> {
-    let sign_in = crate::agent::sign_in();
+    use crate::{
+        connect,
+        provider::{Connection, Method, choose},
+    };
+    let current = Connection::load()?;
     match command {
-        Auth::Login => login(true).await,
-        Auth::Logout => {
-            if sign_in.account().is_none() {
-                println!("Not signed in.");
-            } else {
-                sign_in.logout(false).await?;
-                println!("Signed out.");
+        Auth::Login => {
+            if let connect::Action::Choose(method, key) = connect::terminal(&current)? {
+                if method == Method::ChatGpt {
+                    login().await?;
+                }
+                choose(method, key)?;
+                println!("{}", Connection::load()?.label());
             }
             Ok(())
         }
-        Auth::Status => match sign_in.account() {
-            Some(account) => {
-                let who = account.email.as_deref().unwrap_or(&account.subject);
-                let plan = if account.plan_usage {
-                    "on your plan"
-                } else {
-                    "but plan usage is not allowed: run `rho auth login` again and allow it"
-                };
-                println!("Signed in with ChatGPT as {who}, {plan}.");
-                println!("Tokens: {}", sign_in.path().display());
-                Ok(())
+        Auth::Logout => {
+            if let Connection::ChatGpt(sign_in) = current {
+                sign_in.logout(false).await?;
             }
-            None => {
-                println!("Not signed in: run `rho auth login`.");
+            choose(Method::Disconnected, None)?;
+            println!("Disconnected.");
+            Ok(())
+        }
+        Auth::Status => {
+            println!("{}", current.label());
+            if let Connection::ChatGpt(login) = &current
+                && let Some(account) = login.account()
+            {
+                println!(
+                    "Signed in as {}.",
+                    account.email.as_deref().unwrap_or(&account.subject)
+                );
+                if !account.plan_usage {
+                    println!("Plan usage is not allowed; sign in again and allow it.");
+                }
+            }
+            if matches!(current, Connection::Disconnected) {
                 std::process::exit(1);
             }
-        },
+            Ok(())
+        }
     }
 }
 

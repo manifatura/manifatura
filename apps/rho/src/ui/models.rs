@@ -3,9 +3,9 @@
 //! the session's); ←→ change the effort; Enter uses both, for this session and the ones started after; Esc closes
 //! without changing anything.
 
+use crate::provider::Model;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use manifatura::Effort;
-use manifatura::auth::openai::Model;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;

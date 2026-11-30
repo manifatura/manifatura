@@ -5,17 +5,16 @@
 //! require_escalated`), and that, typing into a command outside it, and MCP tools ask through the agent's
 //! `Approvals`, unless a rule allows them. Reads, patches inside the workspace, plans and skills never ask.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::provider::{Connection, Model, Router, qualified};
 use anyhow::{Context, Result, bail};
-use manifatura::auth::openai::{Model, SignIn};
 use manifatura::exec::Exec;
 use manifatura::kit::context::{ContextFile, ContextFiles, SystemPrompt};
 use manifatura::kit::{self, Approvals, Summarizer};
 use manifatura::policy::{Decision, Policy, Rules};
-use manifatura::providers::responses::Responses;
 use manifatura::sandbox::Sandbox;
 use manifatura::skills::{AGENTS_DIR, SkillSet, Skills, SystemPromptExt};
 use manifatura::snapshots::Snapshots;
@@ -23,8 +22,7 @@ use manifatura::store::JsonlStore;
 use manifatura::subagents::{Definition, Progress, Subagent, Subagents};
 use manifatura::tools::Local;
 use manifatura::{
-    Abort, Agent, BoxStream, Effort, Env, Message, ModelInfo, ModelRequest, Provider, Runtime,
-    Session, SessionId, SessionMeta, Store, StreamEvent, Tool,
+    Agent, Effort, Env, Message, Runtime, Session, SessionId, SessionMeta, Store, Tool,
 };
 
 use crate::paths;
@@ -140,13 +138,8 @@ pub(crate) struct Prepared {
     pub(crate) models: Vec<Model>,
     pub(crate) model: String,
     pub(crate) effort: Option<Effort>,
-    /// Who is signed in.
-    pub(crate) account: Option<String>,
-}
-
-/// Sign in with ChatGPT, as rho.
-pub(crate) fn sign_in() -> SignIn {
-    SignIn::new(AGENT_NAME, SignIn::default_path(AGENT_NAME))
+    pub(crate) connection: Connection,
+    pub(crate) router: Router,
 }
 
 /// Builds the agent: its env, tools, instructions and hooks, the runtime, and the session to open.
@@ -155,17 +148,14 @@ pub(crate) async fn prepare(
     store: Arc<JsonlStore>,
     options: ChatOptions,
     mcp: Vec<(String, crate::mcp::Entry)>,
+    connection: Result<Connection>,
 ) -> Result<Prepared> {
-    let sign_in = sign_in();
-    let Some(account) = sign_in.account() else {
-        bail!("not signed in: run `rho auth login`");
-    };
     let mut problems = options.notices.clone();
+    let connection = connection.unwrap_or_else(|error| {
+        problems.push(format!("could not read the provider connection: {error}"));
+        Connection::Disconnected
+    });
     let servers_starting = tokio::spawn(crate::mcp::start(mcp));
-    let models = sign_in
-        .models()
-        .await
-        .context("listing the models of your ChatGPT plan")?;
     // The session to open, and what it last chose: a session keeps its model and effort, whatever the defaults
     // are now, until one is chosen for it (a flag, /model, /effort).
     let known = recent_sessions(store.as_ref()).await?;
@@ -193,50 +183,16 @@ pub(crate) async fn prepare(
     } else {
         (None, None)
     };
-    let default_model = match &options.default_model {
-        Some(model) if models.iter().any(|m| &m.slug == model) => model.clone(),
-        other => {
-            if let Some(model) = other {
-                problems.push(format!(
-                    "your plan does not list the model {model} in your config; `rho models` lists those it does"
-                ));
-            }
-            models
-                .first()
-                .map(|m| m.slug.clone())
-                .context("your ChatGPT plan lists no models")?
-        }
-    };
-    let model = match (&options.model, recorded_model) {
-        (Some(model), _) => {
-            if !models.iter().any(|m| &m.slug == model) {
-                problems.push(format!(
-                    "your plan does not list the model {model}; `rho models` lists those it does"
-                ));
-            }
-            model.clone()
-        }
-        (None, Some(model)) if models.iter().any(|m| m.slug == model) => model,
-        (None, Some(model)) => {
-            problems.push(format!(
-                "this session's model, {model}, is no longer on your plan; it continues on {default_model}"
-            ));
-            default_model
-        }
-        (None, None) => default_model,
-    };
-    let effort = fit_effort(
-        &models,
-        &model,
-        &[options.effort, recorded_effort, options.default_effort],
-    );
-    if let Some(wanted) = options.effort.filter(|e| Some(*e) != effort) {
-        problems.push(format!(
-            "{model} has no {} effort; it uses {}",
-            effort_label(Some(wanted)),
-            effort_label(effort)
-        ));
-    }
+    let model = options
+        .model
+        .as_ref()
+        .or(recorded_model.as_ref())
+        .or(options.default_model.as_ref())
+        .map_or_else(String::new, |m| qualified(m));
+    let effort = options
+        .effort
+        .or(recorded_effort)
+        .or(options.default_effort);
 
     let local = Local::new(&cwd)?;
     let env = Arc::new(
@@ -252,16 +208,11 @@ pub(crate) async fn prepare(
     tools.push(crate::plan::update_plan());
     let (progress, watched) = tokio::sync::mpsc::unbounded_channel();
     let project = paths::project_config(&cwd)?;
-    let subagents = subagents(
-        &cwd,
-        &options.agents,
-        &project.agents,
-        &models,
-        &mut problems,
-    )?
-    .on_event(move |p: &Progress| {
-        let _ = progress.send(p.clone());
-    });
+    let subagents = subagents(&cwd, &options.agents, &project.agents, &mut problems)?.on_event(
+        move |p: &Progress| {
+            let _ = progress.send(p.clone());
+        },
+    );
     tools.push(subagents.tool());
 
     // MCP tools come after the built-ins. A server's tools are deferred unless it is `eager`: the model finds them
@@ -311,7 +262,8 @@ pub(crate) async fn prepare(
     let approvals = Approvals::new();
     let summarizer = Arc::new(Summarizer::default());
     let overflowed = Overflowed::default();
-    let provider = Catalog::new(sign_in.provider(), &models);
+    let router = Router::default();
+    router.update(&connection, &[]);
     let mut agent = Agent::new(instructions)
         .name(AGENT_NAME)
         .model(model.clone())
@@ -340,7 +292,7 @@ pub(crate) async fn prepare(
         .hooks(kit::system_delta());
 
     let runtime = Runtime::builder()
-        .provider(provider)
+        .provider(router.clone())
         .store(store.clone())
         .env(env.clone())
         .build();
@@ -372,10 +324,11 @@ pub(crate) async fn prepare(
         exec,
         policy,
         config_path,
-        models,
+        models: Vec::new(),
         model,
         effort,
-        account: account.email.or(Some(account.subject)),
+        connection,
+        router,
     })
 }
 
@@ -475,7 +428,6 @@ fn subagents(
     cwd: &Path,
     yours: &BTreeMap<String, paths::AgentConfig>,
     project: &BTreeMap<String, paths::AgentConfig>,
-    models: &[Model],
     problems: &mut Vec<String>,
 ) -> Result<Subagents> {
     let mut list: Vec<Subagent> = Vec::new();
@@ -511,13 +463,6 @@ fn subagents(
                 None
             }
         };
-        if let Some(model) = &config.model
-            && !models.iter().any(|m| &m.slug == model)
-        {
-            problems.push(format!(
-                "[agents.{name}]: your plan does not list the model {model}"
-            ));
-        }
         // A server's tools join the tools it may call; with no list, it may call them all already.
         let base = config
             .tools
@@ -606,45 +551,6 @@ fn policy(
     }))
 }
 
-/// The window to assume for a model the catalog gives none for.
-const DEFAULT_WINDOW: u32 = 272_000;
-
-/// The plan's provider, reporting each model's context window from the plan's catalog, so compaction measures
-/// against the model in use after `/model` too.
-struct Catalog {
-    inner: Responses,
-    windows: HashMap<String, u32>,
-}
-
-impl Catalog {
-    fn new(inner: Responses, models: &[Model]) -> Self {
-        let windows = models
-            .iter()
-            .filter_map(|m| Some((m.slug.clone(), m.context_window?)))
-            .collect();
-        Self { inner, windows }
-    }
-
-    fn window(&self, model: &str) -> Option<u32> {
-        self.windows.get(model).copied()
-    }
-}
-
-impl Provider for Catalog {
-    fn stream(&self, req: ModelRequest, abort: Abort) -> BoxStream<'static, StreamEvent> {
-        self.inner.stream(req, abort)
-    }
-
-    fn model_info(&self, model: &str) -> Option<ModelInfo> {
-        let context_window = self.window(model).unwrap_or(DEFAULT_WINDOW);
-        // Only a summary is held to it.
-        Some(ModelInfo {
-            context_window,
-            max_output: 32_000,
-        })
-    }
-}
-
 /// The model and effort a session last recorded, from its entries.
 fn recorded_choice(entries: &[manifatura::Entry]) -> (Option<String>, Option<Effort>) {
     let (mut model, mut effort) = (None, None);
@@ -681,7 +587,7 @@ pub(crate) fn fit_effort(
 
 /// The effort `model` uses when none is chosen, from the plan's catalog.
 /// The model Codex names sessions with on the plan.
-const TITLE_MODEL: &str = "gpt-5.6-luna";
+const TITLE_MODEL: &str = "openai/gpt-5.6-luna";
 
 /// What names a session: Codex's model at low effort when the plan has it, else the session's own model and
 /// effort.
@@ -859,7 +765,7 @@ mod tests {
             ("ghost".to_string(), setting(None, None)),
         ]);
         let mut problems = Vec::new();
-        let subagents = subagents(&dir, &yours, &BTreeMap::new(), &[], &mut problems).unwrap();
+        let subagents = subagents(&dir, &yours, &BTreeMap::new(), &mut problems).unwrap();
         let tool = subagents.tool();
         assert_eq!(tool.name(), "task");
         let about = &tool.spec().description;

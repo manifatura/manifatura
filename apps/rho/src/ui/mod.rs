@@ -55,11 +55,14 @@ use crate::agent::{
     ChatOptions, Prepared, ago, default_effort, effort_label, efforts, fit_effort, parse_effort,
     recent_sessions,
 };
+use crate::connect::{Action as ConnectAction, Dialog};
+use crate::provider::{Connection, Method, qualified};
 
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 const KEPT_LOG_LINES: usize = 200;
 /// The commands, their argument and what they do, for completion and `/help`.
 const COMMANDS: &[(&str, &str, &str)] = &[
+    ("/connect", "", "choose a provider and connection method"),
     ("/new", "", "start a new session"),
     (
         "/resume",
@@ -155,6 +158,8 @@ pub(crate) struct Start {
 }
 
 struct App {
+    connect: Option<Dialog>,
+    login: Option<tokio::task::JoinHandle<Result<()>>>,
     view: View,
     input: TextArea<'static>,
     files: files::FilePicker,
@@ -390,10 +395,13 @@ async fn screen(
         .unwrap_or_else(|| cwd.clone());
     app.view.push(Item::Header {
         directory: directory.display().to_string(),
-        model: "ChatGPT plan".into(),
     });
     let mut loading = Some(tokio::spawn(crate::agent::prepare(
-        cwd, store, options, mcp,
+        cwd,
+        store,
+        options,
+        mcp,
+        Connection::load(),
     )));
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
 
@@ -404,7 +412,15 @@ async fn screen(
                 return Ok(());
             }
             let connecting = loading.is_some();
+            let signing_in = app.login.is_some();
             tokio::select! {
+                result = async { app.login.as_mut().expect("checked").await }, if signing_in => {
+                    app.login = None;
+                    match result.map_err(anyhow::Error::from).and_then(|v| v) {
+                        Ok(()) => app.activate(Method::ChatGpt, None),
+                        Err(e) => app.view.notice(Level::Error, format!("ChatGPT sign-in: {e}")),
+                    }
+                }
                 input = keys.recv() => match input {
                     Some(input) => app.input(input).await,
                     None => return Ok(()),
@@ -560,6 +576,8 @@ impl App {
         let mut view = View::new();
         view.verbosity = options.verbosity;
         Self {
+            connect: None,
+            login: None,
             view,
             input: composer(),
             files: files::FilePicker::new(cwd),
@@ -627,15 +645,7 @@ impl App {
             );
             self.view.replay(&prepared.history);
         }
-        self.view.notice(
-            Level::Info,
-            format!(
-                "{} · {} effort · {}",
-                self.model,
-                effort_label(self.effort),
-                prepared.sandbox
-            ),
-        );
+        self.view.notice(Level::Info, prepared.sandbox.clone());
         for problem in &prepared.problems {
             self.view.notice(Level::Warn, problem.clone());
         }
@@ -878,6 +888,8 @@ impl App {
     /// Whether an exit in the background starts a turn: only when nothing runs and nobody is being asked.
     fn wakes(&self) -> bool {
         self.ready.is_some()
+            && self.login.is_none()
+            && self.connect.is_none()
             && !self.main_view_ref().is_busy()
             && self.asks.is_empty()
             && self.abort.is_none()
@@ -885,6 +897,15 @@ impl App {
     }
 
     async fn input(&mut self, input: Input) {
+        if let Some(dialog) = &mut self.connect {
+            if let Some(action) = dialog.input(input) {
+                self.connect = None;
+                if let ConnectAction::Choose(method, key) = action {
+                    self.connect_method(method, key).await;
+                }
+            }
+            return;
+        }
         match input {
             Input::Key(key) if key.kind != KeyEventKind::Release => self.key(key).await,
             Input::Mouse(MouseEvent {
@@ -1097,7 +1118,11 @@ impl App {
                     self.input.insert_newline();
                 } else {
                     let text = self.text();
-                    if self.ready.is_none() && !text.trim_start().starts_with('/') {
+                    if !text.trim().is_empty()
+                        && !text.trim_start().starts_with('/')
+                        && !(self.mcp_paste.is_some() && crate::mcp::is_callback(&text))
+                        && !self.can_send().await
+                    {
                         return; // Keep the draft and cursor until it can actually be sent.
                     }
                     if !text.trim().is_empty() {
@@ -1516,12 +1541,6 @@ impl App {
     }
 
     async fn submit(&mut self, text: String) {
-        if self.history.last() != Some(&text) {
-            self.history.push(text.clone());
-        }
-        if text.starts_with('/') {
-            return self.command(&text).await;
-        }
         if crate::mcp::is_callback(&text)
             && let Some((name, paste)) = &self.mcp_paste
         {
@@ -1533,7 +1552,123 @@ impl App {
             }
             return;
         }
+        if self.history.last() != Some(&text) {
+            self.history.push(text.clone());
+        }
+        if text.starts_with('/') {
+            return self.command(&text).await;
+        }
         self.send(text.clone(), text).await;
+    }
+
+    fn activate(&mut self, method: Method, key: Option<String>) {
+        let result = crate::provider::choose(method, key).and_then(|_| Connection::load());
+        match result {
+            Ok(connection) => {
+                if let Some(ready) = &mut self.ready {
+                    ready.models.clear();
+                    ready.router.update(&connection, &[]);
+                    self.view.notice(
+                        Level::Info,
+                        format!("{} · /models to choose a model", connection.label()),
+                    );
+                    ready.connection = connection;
+                }
+            }
+            Err(e) => self.view.notice(Level::Error, e.to_string()),
+        }
+    }
+
+    async fn connect_method(&mut self, method: Method, key: Option<String>) {
+        if method == Method::ChatGpt {
+            let sign_in = crate::provider::chatgpt();
+            if !sign_in.account().is_some_and(|a| a.plan_usage) {
+                match sign_in.login().await {
+                    Ok(login) => {
+                        crate::cli::open_browser(login.url());
+                        self.view.notice(Level::Info, "Finish signing in with ChatGPT in the browser. For remote sign-in, use `rho auth login`.");
+                        self.login = Some(tokio::spawn(async move {
+                            anyhow::ensure!(
+                                login.finish().await?.plan_usage,
+                                "plan usage was not allowed"
+                            );
+                            Ok(())
+                        }));
+                    }
+                    Err(e) => self.view.notice(Level::Error, e.to_string()),
+                }
+                return;
+            }
+        }
+        self.activate(method, key);
+    }
+
+    /// Fetch account-specific metadata only for model actions, never for local history.
+    async fn load_models(&mut self) -> bool {
+        let Some(ready) = &mut self.ready else {
+            return false;
+        };
+        if matches!(ready.connection, Connection::Disconnected) {
+            self.view
+                .notice(Level::Info, "No provider connected · /connect");
+            self.connect = Some(Dialog::Providers);
+            return false;
+        }
+        if ready.models.is_empty() {
+            match ready.connection.models().await {
+                Ok(models) if !models.is_empty() => {
+                    ready.router.update(&ready.connection, &models);
+                    ready.models = models;
+                }
+                Ok(_) => {
+                    self.view
+                        .notice(Level::Warn, "This connection lists no models · /connect");
+                    return false;
+                }
+                Err(e) => {
+                    self.view
+                        .notice(Level::Error, format!("Could not load models: {e}"));
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    async fn can_send(&mut self) -> bool {
+        if self.login.is_some() {
+            self.view.notice(
+                Level::Info,
+                "Waiting for ChatGPT sign-in · /connect to choose again",
+            );
+            return false;
+        }
+        if !self.load_models().await {
+            return false;
+        }
+        let ready = self.ready.as_ref().expect("loaded models");
+        if self.model.is_empty() {
+            if matches!(ready.connection, Connection::ChatGpt(_)) {
+                self.model = ready.models[0].slug.clone();
+            } else {
+                self.model_pick = Some(ModelPicker::new(&ready.models, "", None));
+                return false;
+            }
+        }
+        if !ready.connection.offers(&ready.models, &self.model) {
+            self.view.notice(
+                Level::Warn,
+                format!(
+                    "{} is unavailable on {} · choose a model",
+                    self.model,
+                    ready.connection.label()
+                ),
+            );
+            self.model_pick = Some(ModelPicker::new(&ready.models, &self.model, self.effort));
+            return false;
+        }
+        self.effort = fit_effort(&ready.models, &self.model, &[self.effort]);
+        true
     }
 
     /// Sends `text` to the agent, shown as `shown`: as a new turn, or while it works, before its next step.
@@ -1703,6 +1838,26 @@ impl App {
             self.view.notice(Level::Info, details);
             return;
         }
+        if command == "/connect" && self.ready.is_some() && !self.view.is_busy() {
+            if self.children.iter().any(|child| child.finished.is_none()) {
+                self.view.notice(
+                    Level::Info,
+                    "Wait for the running subagents before changing connection",
+                );
+                return;
+            }
+            if let Some(login) = self.login.take() {
+                login.abort();
+            }
+            self.connect = Some(Dialog::Providers);
+            return;
+        }
+        if matches!(command, "/models" | "/effort")
+            && !self.view.is_busy()
+            && !self.load_models().await
+        {
+            return;
+        }
         let Some(ready) = &mut self.ready else {
             self.view.notice(Level::Info, "still connecting");
             return;
@@ -1758,6 +1913,10 @@ impl App {
         // `/skill:name request` starts a skill; `/name task` hands a task to a subagent.
         if let Some(name) = command.strip_prefix("/skill:") {
             let known = ready.skills.for_user().any(|s| s.name == name);
+            if known && !self.can_send().await {
+                self.input.insert_str(line);
+                return;
+            }
             return match known {
                 true => self.start_skill(name, argument, line).await,
                 false => self
@@ -1769,6 +1928,13 @@ impl App {
             !is_command(command) && ready.subagents.list().iter().any(|s| s.name() == *name)
         });
         if let Some(agent) = agent {
+            if !argument.is_empty() && !self.can_send().await {
+                self.input.insert_str(line);
+                return;
+            }
+            if !argument.is_empty() {
+                self.pin().await;
+            }
             return match argument {
                 "" => self.view.notice(
                     Level::Info,
@@ -1781,13 +1947,12 @@ impl App {
             "/new" => {
                 let session = ready.runtime.session(&ready.agent, SessionId::new());
                 // It starts on the last model and effort chosen, which its first turn records.
-                let wanted = self.start_with.0.as_ref();
-                if let Some(model) = wanted
-                    .filter(|m| ready.models.iter().any(|x| &x.slug == *m))
-                    .or_else(|| ready.models.first().map(|m| &m.slug))
-                {
-                    self.model = model.clone();
-                }
+                self.model = self
+                    .start_with
+                    .0
+                    .as_deref()
+                    .map(qualified)
+                    .unwrap_or_default();
                 self.effort = fit_effort(&ready.models, &self.model, &[self.start_with.1]);
                 self.forget_children();
                 self.view.clear();
@@ -1812,7 +1977,21 @@ impl App {
                 }
             },
             "/models" => {
-                self.model_pick = Some(ModelPicker::new(&ready.models, &self.model, self.effort));
+                if argument.is_empty() {
+                    self.model_pick =
+                        Some(ModelPicker::new(&ready.models, &self.model, self.effort));
+                } else {
+                    let model = qualified(argument);
+                    if ready.connection.offers(&ready.models, &model) {
+                        let effort = default_effort(&ready.models, &model);
+                        self.use_model(model, effort).await;
+                    } else {
+                        self.view.notice(
+                            Level::Warn,
+                            format!("{model} is unavailable on {}", ready.connection.label()),
+                        );
+                    }
+                }
             }
             "/effort" if argument.is_empty() => {
                 self.model_pick =
@@ -1823,7 +2002,7 @@ impl App {
                     None => self.view.notice(
                         Level::Warn,
                         format!(
-                            "{} has no default effort in your plan's catalog",
+                            "{} has no default effort in this connection's catalog",
                             self.model
                         ),
                     ),
@@ -2136,16 +2315,8 @@ impl App {
     fn adopt_choice(&mut self, session: &Session) {
         let Some(ready) = &self.ready else { return };
         let status = session.status();
-        match status.session_model {
-            Some(model) if ready.models.iter().any(|m| m.slug == model) => self.model = model,
-            Some(model) => self.view.notice(
-                Level::Warn,
-                format!(
-                    "this session's model, {model}, is no longer on your plan; it continues on {}",
-                    self.model
-                ),
-            ),
-            None => {}
+        if let Some(model) = status.session_model {
+            self.model = qualified(&model);
         }
         self.effort = fit_effort(
             &ready.models,
@@ -2342,14 +2513,14 @@ impl App {
             if !ready.skills.is_empty() {
                 parts.push(format!("skills: {}", ready.skills.names().join(", ")));
             }
-            if let Some(email) = &ready.account {
-                parts.push(format!("signed in as {email}"));
+            parts.push(ready.connection.label().into());
+            if matches!(ready.connection, Connection::ChatGpt(_)) {
+                parts.push(format!(
+                    "Manage usage: {}",
+                    manifatura::auth::openai::USAGE_URL
+                ));
             }
         }
-        parts.push(format!(
-            "Using ChatGPT plan · Manage usage: {}",
-            manifatura::auth::openai::USAGE_URL
-        ));
         parts.join("\n")
     }
 }
@@ -2360,7 +2531,11 @@ mod tests {
     use super::*;
 
     pub(super) fn loading_app() -> App {
-        let options = ChatOptions {
+        App::new(PathBuf::from("."), &test_options())
+    }
+
+    fn test_options() -> ChatOptions {
+        ChatOptions {
             resume_latest: false,
             resume: None,
             model: Some("gpt-test".into()),
@@ -2377,8 +2552,58 @@ mod tests {
             themes: Default::default(),
             sidebar: false,
             context_window: None,
-        };
-        App::new(PathBuf::from("."), &options)
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_resume_keeps_history_and_an_unsent_draft() {
+        use manifatura::{Agent, Runtime, store::JsonlStore};
+        let id = SessionId::new();
+        let dir = std::env::temp_dir().join(format!("rho-offline-{id}"));
+        let store = Arc::new(JsonlStore::new(dir.join("sessions")).unwrap());
+        let rt = Runtime::builder()
+            .store(store.clone())
+            .provider(crate::provider::Router::default())
+            .build();
+        let session = rt.session(&Agent::new("").name("rho"), id.clone());
+        session.set_model("legacy-model").await.unwrap();
+        // A turn made with no route still records the user message.
+        let _ = session
+            .prompt("an earlier question")
+            .await
+            .unwrap()
+            .wait()
+            .await;
+        let mut options = test_options();
+        options.model = None;
+        options.resume = Some(id.to_string());
+        let mut app = App::new(dir.clone(), &options);
+        let prepared = crate::agent::prepare(
+            dir.clone(),
+            store,
+            options,
+            vec![],
+            Ok(Connection::Disconnected),
+        )
+        .await
+        .unwrap();
+        assert!(
+            prepared
+                .history
+                .iter()
+                .any(|m| m.text() == "an earlier question")
+        );
+        app.ready(prepared).await.unwrap();
+        assert_eq!(app.model, "openai/legacy-model");
+        app.input.insert_str("my draft");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        assert!(app.connect.is_some());
+        app.input(Input::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .await;
+        assert_eq!(app.text(), "my draft");
+        assert!(app.history.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn request(name: &str, input: serde_json::Value) -> manifatura::kit::Request {

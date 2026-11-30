@@ -42,6 +42,9 @@ fn path_label(path: &str, width: usize) -> String {
 
 impl App {
     pub(super) fn pane_height(&self, width: u16, height: u16) -> u16 {
+        if self.connect.is_some() {
+            return 4.min(height);
+        }
         let limit = (height / 2)
             .clamp(6, 12)
             .min(height.saturating_sub(2).max(1));
@@ -99,6 +102,14 @@ impl App {
 
     pub(super) fn draw(&mut self, f: &mut Frame) {
         let mut rows = f.area();
+        if let (Some(dialog), Some(ready)) = (&self.connect, &self.ready) {
+            f.render_widget(
+                ratatui::widgets::Paragraph::new(dialog.prompt(&ready.connection))
+                    .wrap(ratatui::widgets::Wrap { trim: false }),
+                rows,
+            );
+            return;
+        }
         if let Some(ask) = self.asks.front() {
             self.log_button = None;
             self.tasks_button = None;
@@ -384,7 +395,7 @@ impl App {
             return Line::styled("Press Ctrl-C again to quit", warn());
         }
         let label = if self.ready.is_none() {
-            "Connecting to ChatGPT…".into()
+            "Opening workspace…".into()
         } else {
             match self.view.activity {
                 Activity::Idle => return Line::default(),
@@ -430,10 +441,13 @@ impl App {
         } else {
             area
         };
-        let mut parts = vec![
-            self.model.clone(),
-            format!("{} effort", self.effort_label()),
-        ];
+        let mut parts = Vec::new();
+        if !self.model.is_empty() {
+            parts.extend([
+                self.model.clone(),
+                format!("{} effort", self.effort_label()),
+            ]);
+        }
         // The context as a meter, coloured as it fills: from 80% and from 95%.
         let mut warn = None;
         match self.context {
@@ -452,7 +466,9 @@ impl App {
             parts.len() - 1
         });
         // OpenAI asks apps on the plan to say so.
-        parts.push("ChatGPT plan".into());
+        if let Some(ready) = &self.ready {
+            parts.push(ready.connection.label().into());
+        }
         // A subagent shown: where you are, and how to get back.
         let viewing = self.viewing.and_then(|i| self.children.get(i));
         if let Some(child) = viewing {
