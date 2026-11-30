@@ -1423,11 +1423,15 @@ impl App {
         let Some(server) = self.server_mut(name) else {
             return;
         };
-        let config = server.config.clone();
+        let entry = crate::mcp::Entry {
+            config: server.config.clone(),
+            disabled: false,
+            jail: server.jail.clone(),
+        };
         server.status = crate::mcp::Status::Starting;
         let (send, name) = (self.mcp_events.0.clone(), name.to_owned());
         tokio::spawn(async move {
-            let status = crate::mcp::connect(&name, config, &crate::mcp::tokens()).await;
+            let status = crate::mcp::connect(&name, &entry, &crate::mcp::tokens()).await;
             let _ = send.send(McpEvent::Started(name, status));
         });
     }

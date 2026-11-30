@@ -157,6 +157,7 @@ impl McpPicker {
                     hits: hits.clone(),
                     rest: vec![
                         Span::styled(format!("{words}   "), mark_style),
+                        Span::styled(format!("{:<22}", server.runs()), unsandboxed(server)),
                         Span::styled(server.target(), dim()),
                     ],
                     facts: facts.into(),
@@ -215,6 +216,14 @@ impl McpPicker {
     }
 }
 
+/// How a server's `runs` reads: a warning colour when it runs as you, outside the sandbox.
+fn unsandboxed(server: &Server) -> Style {
+    match server.runs() {
+        "unsandboxed" => warn(),
+        _ => dim(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use manifatura::mcp::ServerConfig;
@@ -227,6 +236,7 @@ mod tests {
             name: name.into(),
             config: ServerConfig::http(format!("https://{name}.example/mcp")),
             disabled: matches!(status, Status::Disabled),
+            jail: crate::mcp::Jail::default(),
             status,
         }
     }

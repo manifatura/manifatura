@@ -107,6 +107,14 @@ eager = true              # its tools offered directly, not through find_tools
 url = "https://mcp.linear.app/mcp"
 disabled = true           # kept, not started (`rho mcp enable linear`)
 
+[mcp.fs]                  # a program runs in rho's sandbox, like rho's commands
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+sandbox = "workspace"     # default; "read-only", or "off" to run it as you
+network = true            # default; false keeps it to localhost
+writable = ["~/.npm", "~/.cache"]  # default: where else it may write
+pass_env = ["GITHUB_TOKEN"]        # your variables it may see, beyond `env`
+
 ```
 
 The `rules.toml` and `mcp.toml` of earlier versions are moved into it on first start, and kept as `.bak`.

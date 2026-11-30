@@ -291,13 +291,14 @@ pub(crate) async fn mcp(command: Mcp) -> Result<()> {
                 );
             }
             println!("Added {name} to {}.", path.display());
-            let config = server(&name)?.config;
-            match mcp::connect(&name, config.clone(), &mcp::tokens()).await {
+            let entry = server(&name)?;
+            let config = entry.config.clone();
+            match mcp::connect(&name, &entry, &mcp::tokens()).await {
                 Status::NeedsSignIn if std::io::stdin().is_terminal() => {
                     println!("{name} asks you to sign in.");
                     sign_in_to(&name, &config).await?;
                     let (mark, text) =
-                        describe(&name, &mcp::connect(&name, config, &mcp::tokens()).await);
+                        describe(&name, &mcp::connect(&name, &entry, &mcp::tokens()).await);
                     println!("{mark} {name}: {text}");
                 }
                 status => {
@@ -375,6 +376,9 @@ pub(crate) async fn mcp(command: Mcp) -> Result<()> {
                 "found with find_tools"
             };
             println!("  tools: {offered}");
+            if config.url.is_none() {
+                println!("  runs: {}", entry.jail.describe());
+            }
             if entry.disabled {
                 println!("  disabled");
             }
@@ -393,9 +397,9 @@ pub(crate) async fn mcp(command: Mcp) -> Result<()> {
             Ok(())
         }
         Mcp::Login { name } => {
-            let config = server(&name)?.config;
-            sign_in_to(&name, &config).await?;
-            let (mark, text) = describe(&name, &mcp::connect(&name, config, &mcp::tokens()).await);
+            let entry = server(&name)?;
+            sign_in_to(&name, &entry.config).await?;
+            let (mark, text) = describe(&name, &mcp::connect(&name, &entry, &mcp::tokens()).await);
             println!("{mark} {name}: {text}");
             Ok(())
         }

@@ -346,6 +346,7 @@ mod tests {
                     Entry {
                         config: manifatura::mcp::ServerConfig::http(url),
                         disabled: false,
+                        jail: Default::default(),
                     },
                 )],
             )

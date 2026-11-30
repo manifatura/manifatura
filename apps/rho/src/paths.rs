@@ -416,6 +416,15 @@ fn fold(old: &Path, config: &Path, key: &str, inner: Option<&str>) -> Result<Opt
     )))
 }
 
+/// `path` with a leading `~` as the home directory.
+pub(crate) fn expand_home(path: &str) -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match (path.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
+        _ => PathBuf::from(path),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,6 +641,10 @@ args = ["-y", "server-filesystem"]
 
         assert!(set_mcp_disabled(&path, "fs", true).unwrap());
         assert!(parse::<Config>(&path).unwrap().mcp["fs"].disabled);
+        // A program runs sandboxed unless it says otherwise; rho's keys stay out of ServerConfig.
+        let fs = &parse::<Config>(&path).unwrap().mcp["fs"];
+        assert_eq!(fs.jail, crate::mcp::Jail::default());
+        assert!(fs.config.command.is_some());
         assert!(set_mcp_disabled(&path, "fs", false).unwrap());
         assert!(!parse::<Config>(&path).unwrap().mcp["fs"].disabled);
         // `disabled` is rho's; anything else unknown is still refused, as manifatura's config refuses it.

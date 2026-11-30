@@ -11,7 +11,15 @@
 //! command = "npx"
 //! args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 //! disabled = true                               # kept, not started
+//! sandbox = "workspace"                         # "workspace" (default), "read-only" or "off"
+//! network = true                                # default; false keeps it to localhost
+//! writable = ["~/.npm", "~/.cache"]             # where else it may write (the default shown)
+//! pass_env = ["GITHUB_TOKEN"]                   # your variables it may see, beyond `env`
 //! ```
+//!
+//! A program runs in rho's sandbox, like the commands rho runs: it writes only to the workspace, the scratch
+//! directories and `writable`, and sees only an allowlist of your environment (`PATH`, `HOME`, …), its `env` and
+//! `pass_env`. `sandbox = "off"` runs it as you, with your whole environment.
 //!
 //! `rho mcp add`, `remove`, `enable` and `disable` write these; `rho mcp login <name>` signs in to a server that
 //! asks for OAuth, its tokens kept apart from the config. Servers start while rho connects; one that does not is
@@ -53,18 +61,93 @@ pub(crate) enum Status {
     Disabled,
 }
 
-/// A server under `[mcp.<name>]`: manifatura's [`ServerConfig`], and `disabled`, rho's own, for a server kept in
-/// the config but not started.
+/// A server under `[mcp.<name>]`: manifatura's [`ServerConfig`], and rho's own: `disabled`, for a server kept in
+/// the config but not started, and how a program runs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Entry {
     pub(crate) config: ServerConfig,
     pub(crate) disabled: bool,
+    pub(crate) jail: Jail,
+}
+
+/// How a server that is a program runs: in rho's sandbox, read-only, or as you.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Confine {
+    #[default]
+    Workspace,
+    ReadOnly,
+    Off,
+}
+
+/// What a program's sandbox allows it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct Jail {
+    pub(crate) sandbox: Confine,
+    pub(crate) network: bool,
+    pub(crate) writable: Vec<String>,
+    pub(crate) pass_env: Vec<String>,
+}
+
+impl Default for Jail {
+    fn default() -> Self {
+        Self {
+            sandbox: Confine::Workspace,
+            network: true,
+            // Where npx and uvx keep what they download.
+            writable: vec!["~/.npm".into(), "~/.cache".into()],
+            pass_env: Vec::new(),
+        }
+    }
+}
+
+impl Jail {
+    /// How it runs, in a few words, for `/mcp` and `rho mcp get`.
+    pub(crate) fn describe(&self) -> &'static str {
+        match (self.sandbox, self.network) {
+            (Confine::Off, _) => "unsandboxed",
+            (Confine::ReadOnly, _) => "sandboxed, read-only",
+            (Confine::Workspace, true) => "sandboxed",
+            (Confine::Workspace, false) => "sandboxed, no network",
+        }
+    }
+
+    /// The sandbox it runs in, over this directory.
+    fn env(&self) -> Result<Box<dyn manifatura::Env>> {
+        use manifatura::sandbox::Sandbox;
+        let mut local = manifatura::tools::Local::new(std::env::current_dir()?)?;
+        for name in &self.pass_env {
+            local = local.pass_env(name.clone());
+        }
+        let sandbox = Sandbox::new(local)?;
+        Ok(match self.sandbox {
+            Confine::ReadOnly => Box::new(sandbox.read_only()?),
+            _ => {
+                let mut sandbox = sandbox.network(self.network);
+                for path in &self.writable {
+                    sandbox = sandbox.writable(crate::paths::expand_home(path));
+                }
+                Box::new(sandbox)
+            }
+        })
+    }
 }
 
 impl<'de> serde::Deserialize<'de> for Entry {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
         let mut table = toml::Table::deserialize(deserializer)?;
+        // rho's own keys come out before the rest becomes manifatura's ServerConfig.
+        let mut own = toml::Table::new();
+        for key in ["sandbox", "network", "writable", "pass_env"] {
+            if let Some(value) = table.remove(key) {
+                own.insert(key.into(), value);
+            }
+        }
+        let jail: Jail = toml::Value::Table(own)
+            .try_into()
+            .map_err(D::Error::custom)?;
         let disabled = match table.remove("disabled") {
             None => false,
             Some(toml::Value::Boolean(off)) => off,
@@ -77,7 +160,21 @@ impl<'de> serde::Deserialize<'de> for Entry {
         let config = toml::Value::Table(table)
             .try_into()
             .map_err(D::Error::custom)?;
-        Ok(Self { config, disabled })
+        Ok(Self {
+            config,
+            disabled,
+            jail,
+        })
+    }
+}
+
+impl Server {
+    /// How it runs: `remote` for a URL, else in which sandbox.
+    pub(crate) fn runs(&self) -> &'static str {
+        match self.config.url {
+            Some(_) => "remote",
+            None => self.jail.describe(),
+        }
     }
 }
 
@@ -86,6 +183,7 @@ pub(crate) struct Server {
     pub(crate) name: String,
     pub(crate) config: ServerConfig,
     pub(crate) disabled: bool,
+    pub(crate) jail: Jail,
     pub(crate) status: Status,
 }
 
@@ -113,7 +211,21 @@ impl Server {
 }
 
 /// Starts `name`, with its tokens when it was signed in to.
-pub(crate) async fn connect(name: &str, config: ServerConfig, tokens: &Tokens) -> Status {
+/// Starts `entry`: a program in its sandbox, unless it says `sandbox = "off"`; a URL signed in with `tokens`.
+pub(crate) async fn connect(name: &str, entry: &Entry, tokens: &Tokens) -> Status {
+    let config = entry.config.clone();
+    let program = config.command.is_some() && config.url.is_none();
+    if program && entry.jail.sandbox != Confine::Off {
+        let env = match entry.jail.env() {
+            Ok(env) => env,
+            Err(e) => {
+                return Status::Failed(format!(
+                    "mcp {name}: cannot sandbox it here ({e:#}); sandbox = \"off\" runs it unsandboxed"
+                ));
+            }
+        };
+        return status(McpServer::start_in(name, config, env.as_ref()).await).await;
+    }
     let opened = McpServer::start_signed_in(name, config, tokens).await;
     status(opened).await
 }
@@ -138,12 +250,13 @@ pub(crate) async fn start(servers: Vec<(String, Entry)>) -> Vec<Server> {
             let status = if entry.disabled {
                 Status::Disabled
             } else {
-                connect(&name, entry.config.clone(), &tokens).await
+                connect(&name, &entry, &tokens).await
             };
             Server {
                 name,
                 config: entry.config,
                 disabled: entry.disabled,
+                jail: entry.jail,
                 status,
             }
         }
@@ -169,4 +282,23 @@ pub(crate) fn is_callback(text: &str) -> bool {
                     || field.starts_with("error=")
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_servers_sandbox_settings_come_out_of_its_table() {
+        let entry: Entry = toml::from_str(
+            "command = \"npx\"\nsandbox = \"read-only\"\nnetwork = false\npass_env = [\"TOKEN\"]",
+        )
+        .unwrap();
+        assert_eq!(entry.config.command.as_deref(), Some("npx"));
+        assert_eq!(entry.jail.sandbox, Confine::ReadOnly);
+        assert!(!entry.jail.network);
+        assert_eq!(entry.jail.pass_env, ["TOKEN"]);
+        assert_eq!(entry.jail.writable, Jail::default().writable);
+        assert!(toml::from_str::<Entry>("command = \"x\"\nsandbox = \"maybe\"").is_err());
+    }
 }
