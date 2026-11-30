@@ -34,9 +34,6 @@ const BASE: &str = include_str!("system.md");
 /// The name rho signs in as, and keeps its sessions under.
 pub(crate) const AGENT_NAME: &str = "rho";
 
-/// The built-in tools rho registers, beside `exec_command`, `write_stdin` and `update_plan`. Edits are patches.
-const TOOLS: &[&str] = &["read", "grep", "glob", "apply_patch"];
-
 /// Tools that never ask: reading, patching inside the workspace (the sandbox refuses the rest), commands in the
 /// sandbox, plans and skills.
 const ALLOWED: &[&str] = &[
@@ -200,7 +197,7 @@ pub(crate) async fn prepare(
     );
     let sandbox = env.describe();
     let exec = Exec::new().escalation(true);
-    let mut tools = manifatura::tools::by_name(TOOLS).map_err(anyhow::Error::msg)?;
+    let mut tools = manifatura::tools::file_tools();
     tools.extend(exec.tools());
     tools.push(crate::plan::update_plan());
     let (progress, watched) = tokio::sync::mpsc::unbounded_channel();
@@ -754,11 +751,7 @@ mod tests {
             .text("inspected").text("reviewed").text("done");
         let agent = Agent::new("test")
             .tools(Exec::new().escalation(true).tools())
-            .tool(
-                manifatura::tools::by_name(&["apply_patch"])
-                    .unwrap()
-                    .remove(0),
-            )
+            .tool(manifatura::tools::apply_patch())
             .tool(subs.tool());
         let rt = Runtime::builder().provider(provider.clone()).build();
         rt.session(&agent, SessionId::new())
