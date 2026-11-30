@@ -2,8 +2,8 @@
 
 use std::io::{self, stdout};
 
-use crossterm::execute;
 use crossterm::terminal::Clear;
+use crossterm::{SynchronizedUpdate, execute};
 
 use ratatui::backend::{Backend, ClearType};
 use ratatui::buffer::Buffer;
@@ -73,6 +73,12 @@ impl ChatScreen {
     }
 
     pub(super) fn draw(&mut self, app: &mut App) -> io::Result<()> {
+        // Scrolling or committing a live block clears its old rows before repainting them.
+        // Present the transcript and bottom pane together so that blank intermediate state isn't visible.
+        stdout().sync_update(|_| self.draw_frame(app))?
+    }
+
+    fn draw_frame(&mut self, app: &mut App) -> io::Result<()> {
         let Size { width, height } = self.term.size()?;
         if width == 0 || height == 0 {
             return Ok(());
