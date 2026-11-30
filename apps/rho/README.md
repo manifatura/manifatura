@@ -12,7 +12,7 @@ cargo run -p rho -- models           # models for the active connection
 
 Use `/connect` → **OpenAI** to enter an API key, use `OPENAI_API_KEY`, or sign in with ChatGPT. Entered keys are masked and saved in `~/.config/rho/openai.json` (under `$XDG_CONFIG_HOME` if set), readable only by your user. Environment keys aren’t saved. An existing ChatGPT login stays active until you switch; the footer shows which connection pays for requests.
 
-Use `/models` to choose a model. ChatGPT lists your plan’s models; API-key mode offers a short list of coding models. For another Responses model available to your key, use `/models openai/<model-id>` or `rho --model openai/<model-id>`. Neither requires permission to list models. Older model settings without a provider prefix still refer to OpenAI.
+Use `/models` to choose a model. ChatGPT lists your plan’s models. With an API key, `/models` and `rho models` list the IDs OpenAI returns for that key, including models for other tasks. Choose a Responses model that supports tool calls. If your key cannot list models, use `/models openai/<model-id>` or `rho --model openai/<model-id>` directly. Older model settings without a provider prefix still refer to OpenAI.
 
 ### Commands
 

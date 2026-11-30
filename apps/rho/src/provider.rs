@@ -35,6 +35,17 @@ pub(crate) struct Model {
 }
 
 impl Model {
+    pub fn api(id: &str) -> Self {
+        let mut model = Self::new(format!("openai/{id}"));
+        if matches!(id, "gpt-5.2" | "gpt-5.1") {
+            model.context_window = Some(400_000);
+            model.efforts = [Effort::Low, Effort::Medium, Effort::High]
+                .map(|e| (e, String::new()))
+                .to_vec();
+        }
+        model
+    }
+
     pub fn new(id: impl Into<String>) -> Self {
         let slug = id.into();
         Self {
@@ -201,18 +212,11 @@ impl Connection {
                     efforts: m.efforts,
                 })
                 .collect()),
-            Self::ApiKey { .. } => {
-                // Curated Responses models; an explicit model needs no list-models permission.
-                Ok(["gpt-5.2", "gpt-5.1"]
-                    .map(|id| Model {
-                        context_window: Some(400_000),
-                        efforts: [Effort::Low, Effort::Medium, Effort::High]
-                            .map(|e| (e, String::new()))
-                            .to_vec(),
-                        ..Model::new(qualified(id))
-                    })
-                    .to_vec())
-            }
+            Self::ApiKey { key, .. } => Ok(manifatura::auth::openai::api_models(key)
+                .await?
+                .iter()
+                .map(|id| Model::api(id))
+                .collect()),
             Self::Disconnected => {
                 anyhow::bail!("no provider connected; use /connect or `rho auth login`")
             }

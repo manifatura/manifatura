@@ -33,7 +33,7 @@ struct Cli {
     /// Resume a session by ID, or list this directory's sessions without one.
     #[arg(long, value_name = "ID", num_args = 0..=1)]
     resume: Option<Option<String>>,
-    /// The model to use for this run, e.g. openai/gpt-5.2 (`rho models` lists suggestions).
+    /// The model to use for this run, e.g. openai/gpt-5.2 (`rho models` lists the active connection's models).
     #[arg(short, long)]
     model: Option<String>,
     /// How much the model reasons: off, low, medium or high.

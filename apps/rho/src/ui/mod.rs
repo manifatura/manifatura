@@ -1604,7 +1604,7 @@ impl App {
     }
 
     /// Fetch account-specific metadata only for model actions, never for local history.
-    async fn load_models(&mut self) -> bool {
+    async fn load_models(&mut self, requested: &str) -> bool {
         let Some(ready) = &mut self.ready else {
             return false;
         };
@@ -1614,7 +1614,25 @@ impl App {
             self.connect = Some(Dialog::Providers);
             return false;
         }
-        if ready.models.is_empty() {
+        let api_key = matches!(ready.connection, Connection::ApiKey { .. });
+        // An explicit model must work even when the key has no list-models permission.
+        if api_key && !requested.is_empty() {
+            if !ready.connection.offers(&ready.models, requested) {
+                self.view.notice(
+                    Level::Warn,
+                    format!("Invalid OpenAI model: {requested}; use /models to choose one"),
+                );
+                return false;
+            }
+            if let Some(id) = requested.strip_prefix("openai/")
+                && !ready.models.iter().any(|m| m.slug == requested)
+            {
+                ready.models.push(crate::provider::Model::api(id));
+                ready.router.update(&ready.connection, &ready.models);
+            }
+            return true;
+        }
+        if api_key || ready.models.is_empty() {
             match ready.connection.models().await {
                 Ok(models) if !models.is_empty() => {
                     ready.router.update(&ready.connection, &models);
@@ -1626,8 +1644,13 @@ impl App {
                     return false;
                 }
                 Err(e) => {
+                    let hint = if api_key {
+                        "; select a known model with /models openai/<model-id>"
+                    } else {
+                        ""
+                    };
                     self.view
-                        .notice(Level::Error, format!("Could not load models: {e}"));
+                        .notice(Level::Error, format!("Could not load models: {e}{hint}"));
                     return false;
                 }
             }
@@ -1643,7 +1666,7 @@ impl App {
             );
             return false;
         }
-        if !self.load_models().await {
+        if !self.load_models(&self.model.clone()).await {
             return false;
         }
         let ready = self.ready.as_ref().expect("loaded models");
@@ -1852,11 +1875,15 @@ impl App {
             self.connect = Some(Dialog::Providers);
             return;
         }
-        if matches!(command, "/models" | "/effort")
-            && !self.view.is_busy()
-            && !self.load_models().await
-        {
-            return;
+        if matches!(command, "/models" | "/effort") && !self.view.is_busy() {
+            let requested = if command == "/effort" {
+                self.model.clone()
+            } else {
+                qualified(argument)
+            };
+            if !self.load_models(&requested).await {
+                return;
+            }
         }
         let Some(ready) = &mut self.ready else {
             self.view.notice(Level::Info, "still connecting");
@@ -2553,6 +2580,27 @@ mod tests {
             sidebar: false,
             context_window: None,
         }
+    }
+
+    #[tokio::test]
+    async fn explicit_api_model_works_without_loading_the_inventory() {
+        use manifatura::store::JsonlStore;
+        let dir = std::env::temp_dir().join(format!("rho-explicit-{}", SessionId::new()));
+        let store = Arc::new(JsonlStore::new(dir.join("sessions")).unwrap());
+        let mut options = test_options();
+        options.model = Some("openai/custom-model".into());
+        let connection = Connection::ApiKey {
+            key: "not-a-real-key".into(),
+            environment: false,
+        };
+        let mut app = App::new(dir.clone(), &options);
+        let prepared = crate::agent::prepare(dir.clone(), store, options, vec![], Ok(connection))
+            .await
+            .unwrap();
+        app.ready(prepared).await.unwrap();
+        assert!(app.can_send().await);
+        assert_eq!(app.model, "openai/custom-model");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
