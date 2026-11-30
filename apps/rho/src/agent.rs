@@ -52,11 +52,6 @@ const ALLOWED: &[&str] = &[
     "task",
 ];
 
-/// The subagents built into rho, as Markdown. Each runs rho's own agent (the same prompt and tools, so the
-/// provider's prompt cache serves it) on the session's model, with the file's body as its brief, calling only the
-/// tools its `tools` names and keeping the last of its steps for its report.
-const BUILTIN_AGENTS: &[&str] = &[include_str!("agents/explore.md")];
-
 /// Where a project keeps subagents of its own, beside yours in rho's config directory.
 pub(crate) const PROJECT_AGENTS: &str = ".rho/agents";
 
@@ -89,11 +84,10 @@ pub(crate) struct ChatOptions {
     pub(crate) verbosity: crate::ui::Verbosity,
     /// The context window compaction measures against, instead of the model's own.
     pub(crate) context_window: Option<u32>,
-    /// Your rules, other agents' folders to read, and settings for subagents, from `config.toml`.
+    /// Your rules and skill directories from `config.toml`.
     pub(crate) rules: Rules,
     pub(crate) compat: Vec<paths::Compat>,
     pub(crate) skill_dirs: Vec<PathBuf>,
-    pub(crate) agents: std::collections::BTreeMap<String, paths::AgentConfig>,
     /// What starting up changed, such as old config files folded into `config.toml`, for the screen.
     pub(crate) notices: Vec<String>,
 }
@@ -209,12 +203,17 @@ pub(crate) async fn prepare(
     tools.push(crate::plan::update_plan());
     let (progress, watched) = tokio::sync::mpsc::unbounded_channel();
     let project = paths::project_config(&cwd)?;
-    let subagents = subagents(&cwd, &options.agents, &project.agents, &mut problems)?.on_event(
-        move |p: &Progress| {
-            let _ = progress.send(p.clone());
-        },
-    );
-    tools.push(subagents.tool());
+    let subagents = subagents(
+        &paths::config_dir().join("agents"),
+        &cwd.join(PROJECT_AGENTS),
+        &mut problems,
+    )
+    .on_event(move |p: &Progress| {
+        let _ = progress.send(p.clone());
+    });
+    if !subagents.list().is_empty() {
+        tools.push(subagents.tool());
+    }
 
     // MCP tools come after the built-ins. A server's tools are deferred unless it is `eager`: the model finds them
     // with find_tools, so their schemas stay out of the prompt until it needs them.
@@ -445,62 +444,21 @@ fn skill_sources(
     skills.project(AGENTS_DIR)
 }
 
-/// The subagents: rho's own, yours and the project's, for the `task` tool and `/name task`.
-fn subagents(
-    cwd: &Path,
-    yours: &BTreeMap<String, paths::AgentConfig>,
-    project: &BTreeMap<String, paths::AgentConfig>,
-    problems: &mut Vec<String>,
-) -> Result<Subagents> {
-    let mut list: Vec<Subagent> = Vec::new();
-    let mut add = |sub: Subagent| match list.iter_mut().find(|s| s.name() == sub.name()) {
-        Some(have) => *have = sub,
-        None => list.push(sub),
-    };
-    for text in BUILTIN_AGENTS {
-        let definition = Definition::parse(text)
-            .map_err(anyhow::Error::msg)
-            .context("a built-in subagent")?;
-        add(Subagent::from_definition(definition));
-    }
-    // Yours, then the project's: a later one replaces an earlier one of the same name.
-    for dir in [paths::config_dir().join("agents"), cwd.join(PROJECT_AGENTS)] {
-        for (path, definition) in read_agents(&dir, problems) {
+/// A project definition replaces the entire personal definition of the same name.
+fn subagents(personal: &Path, project: &Path, problems: &mut Vec<String>) -> Subagents {
+    let mut agents = BTreeMap::new();
+    for dir in [personal, project] {
+        for (path, definition) in read_agents(dir, problems) {
             let mut definition = definition;
             definition.body = format!("{AGENT_PREAMBLE}\n\n{}", definition.body.trim());
             tracing::debug!("subagent {} from {}", definition.name, path.display());
-            add(Subagent::from_definition(definition));
+            agents.insert(
+                definition.name.clone(),
+                Subagent::from_definition(definition),
+            );
         }
     }
-    // Then the settings in config.toml over what the files say.
-    for (name, config) in yours.iter().chain(project) {
-        let Some(at) = list.iter().position(|s| s.name() == name) else {
-            problems.push(format!("[agents.{name}]: there is no subagent {name}"));
-            continue;
-        };
-        let effort = match config.effort.as_deref().map(parse_effort).transpose() {
-            Ok(effort) => effort,
-            Err(error) => {
-                problems.push(format!("[agents.{name}]: {error}"));
-                None
-            }
-        };
-        // A server's tools join the tools it may call; with no list, it may call them all already.
-        let base = config
-            .tools
-            .clone()
-            .or_else(|| list[at].allowed_tools().map(<[String]>::to_vec));
-        let tools = match (&config.mcp, base) {
-            (Some(servers), Some(mut tools)) => {
-                tools.extend(servers.iter().map(|server| format!("mcp__{server}__*")));
-                Some(tools)
-            }
-            (_, tools) => tools,
-        };
-        let sub = list[at].clone();
-        list[at] = sub.with(tools, config.model.clone(), effort);
-    }
-    Ok(Subagents::new(list))
+    Subagents::new(agents.into_values())
 }
 
 /// The agents in `dir`, one Markdown file each; a file that does not read is left out with a problem.
@@ -760,16 +718,23 @@ mod tests {
     }
 
     #[test]
-    fn agents_come_from_files_and_settings_change_them() {
-        let explore = Definition::parse(BUILTIN_AGENTS[0]).unwrap();
-        assert_eq!(
-            explore.tools.as_deref(),
-            Some(&["read".to_owned(), "grep".into(), "glob".into()][..])
-        );
-        assert_eq!(explore.max_steps, None, "the default limit applies");
-
+    fn agents_are_opt_in_and_project_files_replace_personal_definitions() {
         let dir = std::env::temp_dir().join(format!("rho-agents-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let personal = dir.join("personal");
+        let project = dir.join(PROJECT_AGENTS);
+        let mut problems = Vec::new();
+        assert!(
+            subagents(&personal, &project, &mut problems)
+                .list()
+                .is_empty()
+        );
+        std::fs::create_dir_all(&personal).unwrap();
+        std::fs::write(
+            personal.join("reviewer.md"),
+            "---\nname: reviewer\ndescription: Personal.\ntools: '*'\n---\nReview.\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(dir.join(PROJECT_AGENTS)).unwrap();
         std::fs::write(
             dir.join(PROJECT_AGENTS).join("reviewer.md"),
@@ -777,40 +742,18 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join(PROJECT_AGENTS).join("broken.md"), "no frontmatter").unwrap();
-        let setting = |mcp: Option<&[&str]>, effort: Option<&str>| paths::AgentConfig {
-            mcp: mcp.map(|m| m.iter().map(|s| s.to_string()).collect()),
-            effort: effort.map(str::to_string),
-            ..Default::default()
-        };
-        let yours = BTreeMap::from([
-            ("explore".to_string(), setting(Some(&["exa"]), Some("low"))),
-            ("ghost".to_string(), setting(None, None)),
-        ]);
-        let mut problems = Vec::new();
-        let subagents = subagents(&dir, &yours, &BTreeMap::new(), &mut problems).unwrap();
+        let subagents = subagents(&personal, &project, &mut problems);
+        assert_eq!(subagents.list().len(), 1);
         let tool = subagents.tool();
         assert_eq!(tool.name(), "task");
         let about = &tool.spec().description;
-        assert!(
-            about.contains("- explore: Read-only. Answers one question")
-                && about.contains("- reviewer: Reviews a diff."),
-            "{about}"
-        );
-        let explore = subagents
-            .list()
-            .iter()
-            .find(|s| s.name() == "explore")
-            .unwrap();
+        assert!(about.contains("- reviewer: Reviews a diff."), "{about}");
         assert_eq!(
-            explore.allowed_tools().unwrap(),
-            ["read", "grep", "glob", "mcp__exa__*"]
+            subagents.list()[0].allowed_tools().unwrap(),
+            ["read", "exec_command"]
         );
         assert!(
             problems.iter().any(|p| p.contains("broken.md")),
-            "{problems:?}"
-        );
-        assert!(
-            problems.iter().any(|p| p.contains("no subagent ghost")),
             "{problems:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);

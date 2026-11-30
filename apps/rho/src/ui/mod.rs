@@ -2577,7 +2577,6 @@ mod tests {
             rules: Default::default(),
             compat: Vec::new(),
             skill_dirs: Vec::new(),
-            agents: Default::default(),
             notices: Vec::new(),
             logs: false,
             mouse: false,

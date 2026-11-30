@@ -1,4 +1,4 @@
-//! Where rho keeps things: `config.toml` (settings, rules, MCP servers, subagent settings), its own `AGENTS.md`,
+//! Where rho keeps things: `config.toml` (settings, rules, MCP servers), its own `AGENTS.md`,
 //! skills and agents in `$XDG_CONFIG_HOME/rho` (or `~/.config/rho`), and each directory's sessions in `$XDG_DATA_HOME/rho/sessions` (or `~/.local/share/rho`).
 
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use manifatura::skills::Visibility;
 use serde::Deserialize;
 use toml_edit::{Array, DocumentMut, Item, Table};
 
-/// A project's own config: its rules, which may only ask and deny, and settings for subagents.
+/// A project's own config: rules (ask and deny only) and skill visibility.
 pub(crate) const PROJECT_CONFIG: &str = ".rho/config.toml";
 
 fn home() -> PathBuf {
@@ -100,9 +100,6 @@ pub(crate) struct Config {
     /// MCP servers, by name.
     #[serde(default)]
     pub(crate) mcp: BTreeMap<String, crate::mcp::Entry>,
-    /// Settings for subagents, by name, over what their files say.
-    #[serde(default)]
-    pub(crate) agents: BTreeMap<String, AgentConfig>,
 }
 
 /// Another agent whose folders rho also reads.
@@ -112,26 +109,12 @@ pub(crate) enum Compat {
     Claude,
 }
 
-/// A subagent's settings in `config.toml`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct AgentConfig {
-    /// The only tools it may call (`mcp__server__*` patterns for MCP tools).
-    pub(crate) tools: Option<Vec<String>>,
-    /// The MCP servers whose tools it gets.
-    pub(crate) mcp: Option<Vec<String>>,
-    pub(crate) model: Option<String>,
-    pub(crate) effort: Option<String>,
-}
-
-/// A project's `.rho/config.toml`: its rules, which may only ask and deny, and settings for subagents.
+/// A project's `.rho/config.toml`: rules and skill visibility.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectConfig {
     #[serde(default)]
     pub(crate) rules: Rules,
-    #[serde(default)]
-    pub(crate) agents: BTreeMap<String, AgentConfig>,
     /// Who sees each skill in this project (`/skills` writes it): `name-only`, `user-only` or `off`.
     #[serde(default)]
     pub(crate) skills: BTreeMap<String, Visibility>,
@@ -478,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn one_file_holds_settings_rules_servers_and_agents() {
+    fn one_file_holds_settings_rules_and_servers() {
         let config: Config = toml::from_str(
             r#"
 model = "m"
@@ -497,9 +480,6 @@ eager = true
 command = "npx"
 args = ["-y", "server-filesystem"]
 
-[agents.explore]
-effort = "low"
-mcp = ["exa"]
 "#,
         )
         .unwrap();
@@ -512,11 +492,7 @@ mcp = ["exa"]
         );
         assert_eq!(exa.config.env_headers["x-api-key"], "EXA_API_KEY");
         assert_eq!(config.mcp["fs"].config.command.as_deref(), Some("npx"));
-        assert_eq!(
-            config.agents["explore"].mcp.as_deref(),
-            Some(&["exa".to_string()][..])
-        );
-        // A project may set rules and agents, nothing else.
+        // Model defaults belong in the user's config.
         assert!(toml::from_str::<ProjectConfig>("model = \"m\"\n").is_err());
     }
 

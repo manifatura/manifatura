@@ -53,8 +53,7 @@ For servers that support OAuth Client ID Metadata Documents (CIMD), set `client_
 ## How it works
 
 - **Tools**: `read`, `grep`, `glob`, `apply_patch` (Codex's patch format), `exec_command` and `write_stdin`
-  (commands that keep running in the background), `update_plan`, `task` with an `explore` subagent (read, grep and
-  glob only) and the subagents you define, each also a command (`/explore <question>`, `/<name> <task>`), skills (`/skill:<name>`), and MCP servers. A command left
+  (commands that keep running in the background), `update_plan`, skills (`/skill:<name>`), and MCP servers. When you define subagents, rho also offers the `task` tool and a `/<name> <task>` command for each one. A command left
   in the background that exits while rho is idle wakes it to carry on.
 - **Sandbox**: every command runs in it (macOS Seatbelt, Linux bubblewrap): it writes only in the workspace,
   the scratch directory and `/tmp`, never to `.git`, `.agents` or `.rho`, and has no network beyond localhost.
@@ -108,22 +107,23 @@ eager = true              # its tools offered directly, not through find_tools
 url = "https://mcp.linear.app/mcp"
 disabled = true           # kept, not started (`rho mcp enable linear`)
 
-[agents.explore]          # over what an agent's file says: tools, mcp, model, effort
-effort = "low"
-mcp = ["exa"]
 ```
 
-In an `[agents.<name>]` table, `tools = ["*"]` allows every tool available to the parent, including tools from all connected MCP servers. To keep the agent's existing local tool restrictions and add every MCP server, use `mcp = ["*"]` instead. Both forms still go through the normal approval rules.
-
 The `rules.toml` and `mcp.toml` of earlier versions are moved into it on first start, and kept as `.bak`.
+
+### Optional subagents
+
+Rho ships without subagents. To add one, copy the [read-only explorer example](docs/examples/explore.md) into `.rho/agents/explore.md` for this project or `$XDG_CONFIG_HOME/rho/agents/explore.md` for all projects (`~/.config/rho/agents` by default). On the next launch, `/explore <question>` starts it directly, and the main agent can delegate to it through `task`. A project file replaces the entire personal definition with the same `name`.
+
+The Markdown body supplies the instructions. Frontmatter sets `name`, `description`, and optionally `model`, `effort`, `max_steps`, and `tools`. Omit `model` and `effort` to inherit the session's choices. Omit `tools` or use `tools: ["*"]` for all available tools; `tools: [read, "mcp__github__*"]` allows only `read` and tools from the connected `github` server. `mcp__*__*` matches every MCP tool. Normal sandbox and approval rules still apply.
 
 ## Files
 
 | Path | What |
 | --- | --- |
 | `~/.config/rho/config.toml` | Everything rho is configured with (below) |
-| `.rho/config.toml` | A project's `[rules]` (`ask` and `deny` only) and `[agents]` |
-| `~/.config/rho/agents/*.md`, `.rho/agents/*.md` | Subagents of your own, and the project's, for the `task` tool: frontmatter with `name`, `description` and optionally `tools` (`mcp__server__*` for a server's tools), `model` and `effort`, then what it should do. A later one replaces an earlier one of the same name, `explore` included. Each runs on the session's model unless it says, and stops after 50 steps with a report |
+| `.rho/config.toml` | A project's `[rules]` (`ask` and `deny` only) and `[skills]` visibility |
+| `~/.config/rho/agents/*.md`, `.rho/agents/*.md` | Personal and project [subagent definitions](#optional-subagents) |
 | `.agents/skills`, `~/.config/rho/skills`, `skill_dirs`, `~/.agents/skills` | Skills, one folder each with a `SKILL.md`. For duplicate names, project skills win, then rho's, then `skill_dirs` (later entries win), then shared user skills. Relative `skill_dirs` entries resolve from the directory containing rho's `config.toml`; `~/` resolves from your home directory. `$XDG_CONFIG_HOME` overrides `~/.config`. `/skill:<name> [request]` starts one; `/skills` lists them and sets their project visibility. |
 | `~/.config/rho/AGENTS.md`, `AGENTS.md` | Instructions, with the project's from its root down |
 | `~/.local/share/rho/sessions/<directory>` | Sessions, one JSON-lines file each, with its title beside it in a `.label` file: rho names a session from its first message with the plan's `gpt-5.6-luna`, as Codex does, and `/resume` lists them by it; Ctrl-D there deletes one, with its subagents, once you say so |
