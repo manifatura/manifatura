@@ -654,7 +654,7 @@ impl App {
         if focused && self.armed {
             return Line::styled("Press Ctrl-C again to quit", warn());
         }
-        let label = if focused && self.opening_workspace() {
+        let label = if focused && !self.startup_complete() {
             "Opening workspace…".into()
         } else {
             match view.activity {

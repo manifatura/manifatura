@@ -90,6 +90,13 @@ pub(crate) struct Start {
 
 type TitleSuggestion = (Session, String);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupReadiness {
+    LoadingWorkspace,
+    WaitingForMcp,
+    Ready,
+}
+
 /// A message held until workspace startup finishes.
 #[derive(Debug, PartialEq, Eq)]
 enum PendingMessage {
@@ -640,23 +647,33 @@ impl App {
 
     /// Whether anything on the screen moves with time: a spinner, or a task's clock and output.
     fn ticking(&self) -> bool {
-        self.opening_workspace()
+        !self.startup_complete()
             || self.view.is_busy()
             || self.main_view_ref().is_busy()
             || self.tasks.is_some()
     }
 
-    fn opening_workspace(&self) -> bool {
-        self.ready.as_ref().is_none_or(|ready| {
-            ready
-                .servers
-                .iter()
-                .any(|server| matches!(server.status, crate::mcp::Status::Starting))
-        })
+    fn startup_readiness(&self) -> StartupReadiness {
+        let Some(ready) = &self.ready else {
+            return StartupReadiness::LoadingWorkspace;
+        };
+        if ready
+            .servers
+            .iter()
+            .any(|server| matches!(server.status, crate::mcp::Status::Starting))
+        {
+            StartupReadiness::WaitingForMcp
+        } else {
+            StartupReadiness::Ready
+        }
+    }
+
+    fn startup_complete(&self) -> bool {
+        self.startup_readiness() == StartupReadiness::Ready
     }
 
     fn subscribe_when_ready(&mut self) {
-        if !self.opening_workspace() && self.events.is_none() {
+        if self.startup_complete() && self.events.is_none() {
             self.events = self.ready.as_mut().map(Prepared::subscribe);
         }
     }
@@ -1432,7 +1449,7 @@ impl App {
             return;
         };
         // Built-in commands such as /sessions and /mcp stay interactive during startup.
-        if self.opening_workspace() && !is_command(first) {
+        if !self.startup_complete() && !is_command(first) {
             if self.pending_message.is_some() {
                 self.view.notice(
                     Level::Info,
@@ -1475,7 +1492,7 @@ impl App {
     }
 
     async fn send_pending(&mut self) {
-        if self.pending_message.is_none() || self.opening_workspace() {
+        if self.pending_message.is_none() || !self.startup_complete() {
             return;
         }
         let Some(PendingMessage::ForSession { id, text }) = self.pending_message.take() else {
@@ -1601,7 +1618,7 @@ impl App {
     }
 
     async fn can_send(&mut self) -> bool {
-        if self.opening_workspace() {
+        if !self.startup_complete() {
             self.view
                 .notice(Level::Info, "Still opening workspace; message not sent");
             return false;
@@ -2191,7 +2208,7 @@ impl App {
             .as_ref()
             .map(|ready| crate::paths::save_verbosity(&ready.config_path, level.name()));
         // A turn under way is left as it is drawn; what comes next shows at the new level.
-        let redrawn = !self.opening_workspace()
+        let redrawn = self.startup_complete()
             && self.viewing.is_none()
             && !self.view.is_busy()
             && self.redraw().await;
@@ -2652,7 +2669,7 @@ mod tests {
             .wait()
             .await;
         app.ready(prepared).await.unwrap();
-        assert!(app.opening_workspace());
+        assert_eq!(app.startup_readiness(), StartupReadiness::WaitingForMcp);
         assert!(matches!(
             app.server("slow").unwrap().status,
             Status::Starting
@@ -2711,7 +2728,7 @@ mod tests {
         );
         let done = app.opening_mcp.join_next_with_id().await.unwrap();
         app.initial_mcp_finished(done);
-        assert!(!app.opening_workspace());
+        assert_eq!(app.startup_readiness(), StartupReadiness::Ready);
         assert!(app.can_send().await);
         assert_eq!(app.ready.as_ref().unwrap().id, from_palette);
         assert!(app.abort.is_none());
@@ -2813,6 +2830,7 @@ mod tests {
         use ratatui::{Terminal, TerminalOptions, Viewport};
 
         let mut app = loading_app();
+        assert_eq!(app.startup_readiness(), StartupReadiness::LoadingWorkspace);
         app.input(Input::Paste("draft\r\nsecond line".into())).await;
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .await;

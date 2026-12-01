@@ -3,7 +3,7 @@
 use manifatura::{Session, SessionId};
 
 use super::{
-    App, PendingMessage, palette,
+    App, PendingMessage, StartupReadiness, palette,
     view::{Item, Level},
 };
 use crate::agent::{fit_effort, recent_sessions, recorded_choice};
@@ -170,7 +170,7 @@ impl App {
         let Some(ready) = &self.ready else {
             return false;
         };
-        if self.opening_workspace() {
+        if self.startup_readiness() == StartupReadiness::WaitingForMcp {
             use manifatura::Store;
             match ready.store.load(&id).await {
                 Ok(entries) => {
