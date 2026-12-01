@@ -181,7 +181,7 @@ it and draws the conversation again:
 
 In `normal`, temporary activity appears on one status line above the composer. Reads and searches show their target
 there; completed exploration adds one `explored` row to the transcript. Select it and
-press Enter to see the paths and queries. Failed calls stay visible. Waiting for background output updates the
+press Enter to see the paths and queries. Successful lookups from Slack, KnowledgeBase, and Atlassian also group into expandable rows. Failed calls, writes, and unrecognized calls stay visible individually. Waiting for background output updates the
 original command row; typing into a command or interrupting it gets a separate entry. Thinking shows only while
 the model is working.
 

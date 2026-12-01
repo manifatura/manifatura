@@ -222,10 +222,17 @@ impl ToolOutput {
                     .count();
                 vec![Span::raw(format!("{done} of {} steps", steps.len()))]
             }
-            (_, Some((_, tool))) => vec![
-                Span::styled(tool.to_owned(), bright()),
-                Span::raw(format!(" {}", self.summary)),
-            ],
+            (_, Some((_, tool))) => {
+                let label = if self.verbosity == Verbosity::Normal {
+                    mcp_label(&self.name)
+                } else {
+                    tool
+                };
+                vec![
+                    Span::styled(label.to_owned(), bright()),
+                    Span::raw(format!(" {}", self.summary)),
+                ]
+            }
             _ => vec![Span::raw(self.summary.clone())],
         }
     }
@@ -394,7 +401,10 @@ impl ToolOutput {
             .filter(|l| !l.trim().is_empty())
             .collect();
         if mcp_name(&self.name).is_some() {
-            return (mcp_result(&lines), false);
+            return (
+                mcp_result(&lines, self.verbosity == Verbosity::Verbose),
+                false,
+            );
         }
         (count(&self.name, lines.len()), false)
     }
@@ -558,10 +568,25 @@ fn explored(
     let mut read = BTreeSet::new();
     let mut missing = BTreeSet::new();
     let (mut finds, mut searches) = (0, 0);
+    let mut servers = BTreeSet::new();
+    let mut lookups = 0;
     for run in
         calls.chunk_by(|a, b| a.name == "read" && b.name == "read" && a.missed() == b.missed())
     {
         let first = &run[0];
+        if let Some((server, _)) = mcp_name(&first.name) {
+            servers.insert(server);
+            lookups += 1;
+            if expanded {
+                let label = format!("{server} · {}", mcp_label(&first.name));
+                let mut row = vec![Span::styled(label, Style::new().fg(theme.info))];
+                if !first.summary.is_empty() {
+                    row.push(Span::raw(format!("  {}", first.summary)));
+                }
+                body.push(Line::from(block::clip_spans(row, inner)));
+            }
+            continue;
+        }
         match first.name.as_str() {
             "read" if first.missed() => missing.extend(run.iter().map(|c| &c.summary)),
             "read" => read.extend(run.iter().map(|c| &c.summary)),
@@ -631,11 +656,25 @@ fn explored(
     if !missing.is_empty() {
         facts.push(format!("{} not found", missing.len()));
     }
+    let only_mcp = lookups > 0 && lookups == calls.len();
+    if lookups > 0 {
+        facts.push(if only_mcp {
+            counted(lookups, "call", "calls")
+        } else {
+            counted(lookups, "MCP call", "MCP calls")
+        });
+    }
     let (word, status) = match live && (verbose || !running.is_empty()) {
         true => ("exploring", Status::Running),
+        false if only_mcp => ("looked up", Status::Done),
         false => ("explored", Status::Done),
     };
-    let block = Block::new(word, theme.info, Vec::new())
+    let servers = servers.into_iter().collect::<Vec<_>>().join(", ");
+    let target = (!servers.is_empty())
+        .then(|| Span::raw(servers))
+        .into_iter()
+        .collect();
+    let block = Block::new(word, theme.info, target)
         .facts(facts.join(" · "))
         .status(status)
         .body(body);
@@ -668,15 +707,21 @@ fn exec_tail(report: &str) -> Vec<String> {
     lines.split_off(lines.len().saturating_sub(TAIL_LINES))
 }
 
-/// What an MCP tool returned, in a line: its one line, or how many, with the images and resources among them.
-fn mcp_result(lines: &[&str]) -> String {
+/// Counts of MCP output lines, images, and resources, or a preview of a single line.
+fn mcp_result(lines: &[&str], verbose: bool) -> String {
     let images = lines.iter().filter(|l| l.starts_with("[image ")).count();
     let resources = lines.iter().filter(|l| l.starts_with("[resource ")).count();
     let text = lines.len() - images - resources;
     let mut parts = Vec::new();
     match text {
         0 => {}
-        1 if images + resources == 0 => return lines[0].trim().to_owned(),
+        1 if images + resources == 0 => {
+            let line = lines[0].trim();
+            if verbose || (line.width() <= 60 && !line.starts_with(['{', '['])) {
+                return line.to_owned();
+            }
+            parts.push("1 line".to_owned());
+        }
         1 => parts.push("1 line".to_owned()),
         n => parts.push(format!("{n} lines")),
     }
@@ -1116,6 +1161,78 @@ fn mcp_name(name: &str) -> Option<(&str, &str)> {
         .filter(|(server, tool)| !server.is_empty() && !tool.is_empty())
 }
 
+/// Known lookups for display grouping. Names are scoped to their server; this has no effect on approvals.
+fn mcp_lookup(name: &str) -> Option<&'static str> {
+    Some(match mcp_name(name)? {
+        ("slack", "slack_search_public" | "slack_search") => "Search",
+        ("slack", "slack_read_thread") => "Read thread",
+        ("slack", "slack_read_channel") => "Read channel",
+        ("KnowledgeBase", "search") => "Search knowledge",
+        ("KnowledgeBase", "search_spaces") => "Find spaces",
+        ("KnowledgeBase", "get_document") => "Read source",
+        ("KnowledgeBase", "get_skill" | "read_skill_file") => "Read skill",
+        ("KnowledgeBase", "list_spaces") => "List spaces",
+        ("KnowledgeBase", "list_skills") => "List skills",
+        ("atlassian", "searchJiraIssuesUsingJql") => "Search Jira",
+        ("atlassian", "getJiraIssue") => "Read Jira issue",
+        ("atlassian", "getAccessibleAtlassianResources") => "List sites",
+        ("atlassian", "executeRead") => "Read",
+        ("atlassian", "discover") => "Discover operations",
+        ("atlassian", "searchConfluence" | "search") => "Search",
+        ("atlassian", "getConfluenceContent") => "Read page",
+        _ => return None,
+    })
+}
+
+fn mcp_label(name: &str) -> &str {
+    match mcp_name(name) {
+        Some(("KnowledgeBase", "assess_answer")) => "Assess answer",
+        Some(("atlassian", "executeWrite")) => "Write",
+        Some(("atlassian", "executeDestructive")) => "Destructive operation",
+        Some((_, tool)) => mcp_lookup(name).unwrap_or(tool),
+        None => name,
+    }
+}
+
+/// Summarize the target in Normal mode without falling back to dumping MCP argument JSON.
+fn display_summary(name: &str, input: &Value, verbosity: Verbosity) -> String {
+    if verbosity == Verbosity::Verbose {
+        return tool_summary(name, input);
+    }
+    if let Some((tool, inner)) = through_catalog(name, input) {
+        return display_summary(&tool, &inner, verbosity);
+    }
+    if mcp_name(name).is_none() {
+        return tool_summary(name, input);
+    }
+    let text = [
+        "keywords",
+        "query",
+        "jql",
+        "issueIdOrKey",
+        "name",
+        "path",
+        "url",
+        "natural_language_query",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        let value = &input[key];
+        let text = if let Some(values) = value.as_array() {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            value.as_str()?.to_owned()
+        };
+        (!text.trim().is_empty()).then_some(text)
+    })
+    .unwrap_or_default();
+    clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), 88)
+}
+
 /// A call through `run_tool` (the catalog's way to a deferred tool): the tool it names and that tool's input.
 fn through_catalog(name: &str, input: &Value) -> Option<(String, Value)> {
     if name != "run_tool" {
@@ -1443,7 +1560,7 @@ impl View {
                 self.start_call(Running {
                     call_id: id.clone(),
                     name: name_shown,
-                    summary: tool_summary(name, input),
+                    summary: display_summary(name, input, self.verbosity),
                     scope: tool_scope(name, input),
                     subagent,
                     children: Vec::new(),
@@ -1507,9 +1624,12 @@ impl View {
             }
         }
         tool.command_started = None;
-        let looked = looks(&tool.name)
-            && (!tool.is_error || (self.verbosity == Verbosity::Verbose && tool.missed()))
-            && !tool.subagent;
+        let local_lookup = looks(&tool.name)
+            && (!tool.is_error || (self.verbosity == Verbosity::Verbose && tool.missed()));
+        let mcp_lookup = self.verbosity == Verbosity::Normal
+            && !tool.is_error
+            && mcp_lookup(&tool.name).is_some();
+        let looked = !tool.subagent && (local_lookup || mcp_lookup);
         let tool = Arc::new(tool);
         if looked {
             self.exploring.push(tool);
@@ -1582,17 +1702,26 @@ impl View {
                 _ => call.name != "exec_command",
             }
         })?;
-        let verb = match call.name.as_str() {
-            "read" => "Reading",
-            "grep" => "Searching",
-            "glob" => "Finding",
-            "exec_command" => "Running",
-            "write_stdin" => "Waiting on",
-            "apply_patch" => "Patching",
-            "explore" => "Exploring",
-            other => other,
+        let mut label = match (self.verbosity, mcp_name(&call.name)) {
+            (Verbosity::Normal, Some((server, _))) => {
+                format!("{server} · {}", mcp_label(&call.name))
+            }
+            _ => match call.name.as_str() {
+                "read" => "Reading",
+                "grep" => "Searching",
+                "glob" => "Finding",
+                "exec_command" => "Running",
+                "write_stdin" => "Waiting on",
+                "apply_patch" => "Patching",
+                "explore" => "Exploring",
+                other => other,
+            }
+            .to_owned(),
         };
-        let mut label = format!("{verb} {}", call.summary);
+        if !call.summary.is_empty() {
+            label.push(' ');
+            label.push_str(&call.summary);
+        }
         if let Some(latest) = call.children.last() {
             label.push_str(&format!(" · {latest}"));
         }
@@ -1762,7 +1891,7 @@ impl View {
                             id.clone(),
                             (
                                 shown_name(name, input),
-                                tool_summary(name, input),
+                                display_summary(name, input, self.verbosity),
                                 tool_scope(name, input),
                                 tool_details(name, input),
                             ),
@@ -1866,7 +1995,7 @@ impl View {
                 input,
                 ..
             } => {
-                let summary = tool_summary(name, input);
+                let summary = display_summary(name, input, self.verbosity);
                 let scope = tool_scope(name, input);
                 let details = tool_details(name, input);
                 let changes = match name.as_str() {
@@ -2776,6 +2905,120 @@ mod tests {
         assert_eq!(items[0].lines(40)[1].spans[1].style.fg, None);
         assert_eq!(items[1], Item::answer("Done."));
         assert_eq!(lines(&items[1])[1..], ["▎", "▎ Done.", "▎"]);
+    }
+
+    #[test]
+    fn normal_groups_known_mcp_lookups_in_live_and_replayed_transcripts() {
+        let calls = [
+            (
+                "slack__slack_search_public",
+                json!({"keywords":["Push","release"],"filters":"after:2026-12-01"}),
+                false,
+            ),
+            (
+                "run_tool",
+                json!({"name":"KnowledgeBase__search","input":{"query":"December release"}}),
+                false,
+            ),
+            (
+                "KnowledgeBase__search",
+                json!({"query":"failed search"}),
+                true,
+            ),
+            (
+                "slack__slack_send_message",
+                json!({"text":"post body"}),
+                false,
+            ),
+            ("custom__search", json!({"query":"unknown lookup"}), false),
+            (
+                "KnowledgeBase__assess_answer",
+                json!({"answer":"full answer"}),
+                false,
+            ),
+        ];
+        let mut live = View::new();
+        let mut history = Vec::new();
+        for (i, (name, input, is_error)) in calls.into_iter().enumerate() {
+            let id = i.to_string();
+            let output = if is_error {
+                "server failed"
+            } else {
+                "{\"result\":\"details\"}"
+            };
+            live.apply(&Event::ActionStarted {
+                turn: "t".into(),
+                call_id: id.clone(),
+                name: name.into(),
+                input: input.clone(),
+            });
+            live.apply(&Event::ActionResult {
+                turn: "t".into(),
+                call_id: id.clone(),
+                name: name.into(),
+                output: output.into(),
+                is_error,
+            });
+            history.push(Message::new(
+                Role::Assistant,
+                vec![Content::ToolCall {
+                    id: id.clone(),
+                    name: name.into(),
+                    input,
+                }],
+            ));
+            history.push(Message::new(
+                Role::Tool,
+                vec![Content::ToolResult {
+                    call_id: id,
+                    output: output.into(),
+                    is_error,
+                }],
+            ));
+        }
+        let mut replayed = View::new();
+        replayed.replay(&history);
+        let items = live.take_committed();
+        assert_eq!(items, replayed.take_committed());
+        let [
+            Item::Explored(group),
+            Item::Tool(failure),
+            Item::Tool(write),
+            Item::Tool(unknown),
+            Item::Tool(assessment),
+        ] = items.as_slice()
+        else {
+            panic!("expected two grouped lookups followed by separate calls");
+        };
+        assert_eq!(group.len(), 2);
+        let collapsed = squash(&items[0].lines(100)).join("\n");
+        assert!(collapsed.contains("looked up") && collapsed.contains("2 calls"));
+        assert!(collapsed.contains("slack") && collapsed.contains("KnowledgeBase"));
+        let expanded = squash(&items[0].open_lines(100)).join("\n");
+        assert!(expanded.contains("slack · Search Push, release"));
+        assert!(expanded.contains("KnowledgeBase · Search knowledge December release"));
+        assert!(!expanded.contains("filters"));
+        assert!(failure.is_error);
+        assert_eq!(write.name, "slack__slack_send_message");
+        assert_eq!(unknown.name, "custom__search");
+        assert!(assessment.summary.is_empty());
+        assert!(
+            squash(&items[4].lines(100))
+                .join("\n")
+                .contains("Assess answer")
+        );
+
+        let mut verbose = View::new();
+        verbose.verbosity = Verbosity::Verbose;
+        verbose.replay(&history);
+        let verbose = verbose.take_committed();
+        assert_eq!(verbose.len(), 6);
+        assert!(verbose.iter().all(|item| matches!(item, Item::Tool(_))));
+        assert!(
+            squash(&verbose[0].lines(100))
+                .join("\n")
+                .contains("filters")
+        );
     }
 
     #[test]
