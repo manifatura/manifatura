@@ -244,10 +244,45 @@ impl App {
         }
     }
 
-    /// A sign-in action that waits for you, with its keys under the block.
+    /// A pending sign-in or session deletion, shown by the composer.
     pub(super) fn action_lines(&self, width: usize) -> Option<Vec<Line<'static>>> {
         let theme = theme();
         let inner = super::block::inner(width);
+        if self.resume_delete {
+            let found = self.resume_found();
+            let (index, _) = found.get(self.resume_pick?)?;
+            let session = &self.sessions[*index];
+            let selected = Style::new().bg(theme.select).add_modifier(Modifier::BOLD);
+            let block = super::block::Block::new(
+                "delete",
+                theme.error,
+                vec![
+                    Span::styled(
+                        session
+                            .label
+                            .as_deref()
+                            .unwrap_or(session.id.as_str())
+                            .to_owned(),
+                        Style::new().fg(theme.bright),
+                    ),
+                    Span::styled("  and its subagents' sessions", dim()),
+                ],
+            )
+            .fill(theme.waiting)
+            .body(vec![Line::from(vec![
+                Span::styled(" Enter/y ", selected.fg(theme.accent)),
+                Span::styled("Delete ", selected.fg(theme.bright)),
+                Span::raw("   "),
+                Span::styled(
+                    "n/Esc ",
+                    Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("Keep it"),
+            ])]);
+            let mut lines = vec![Line::default()];
+            lines.extend(block.lines(width));
+            return Some(lines);
+        }
         let (block, keys) = if let Some(crate::connect::Dialog::Key(key)) = &self.connect {
             key_block(key, inner)
         } else if let Some(sign) = &self.mcp_sign {
@@ -307,7 +342,7 @@ impl App {
             return Some(connect_list(dialog, &ready.connection, width, height));
         }
         if self.resume_pick.is_some() {
-            return Some(self.sessions_lines(width, height));
+            return (!self.resume_delete).then(|| self.sessions_lines(width, height));
         }
         if let Some(rewind) = &self.rewind {
             return Some(rewind.lines(w, h));
@@ -516,17 +551,7 @@ impl App {
             })
             .collect();
         let chosen = found.get(selected).map(|(i, _)| &self.sessions[*i]);
-        let detail = match chosen {
-            Some(session) if self.resume_delete => Some(Line::styled(
-                format!(
-                    "Delete {}? Includes its subagents.",
-                    session.label.as_deref().unwrap_or(session.id.as_str())
-                ),
-                super::theme::warn(),
-            )),
-            Some(session) => Some(Line::styled(session.id.to_string(), dim())),
-            None => None,
-        };
+        let detail = chosen.map(|session| Line::styled(session.id.to_string(), dim()));
         palette::List {
             scope: "sessions",
             query: &self.resume_query,
@@ -537,16 +562,12 @@ impl App {
             selected,
             name_width: width.saturating_sub(30).max(width / 3).min(60),
             detail: detail.into_iter().collect(),
-            keys: if self.resume_delete {
-                &[("Enter/y", "delete"), ("any other key", "keep it")]
-            } else {
-                &[
-                    ("↑↓", "move"),
-                    ("Enter", "resume"),
-                    ("Ctrl-D", "delete"),
-                    ("Esc", "clear, then close"),
-                ]
-            },
+            keys: &[
+                ("↑↓", "move"),
+                ("Enter", "resume"),
+                ("Ctrl-D", "delete"),
+                ("Esc", "clear, then close"),
+            ],
             empty: format!("No session matches \"{}\"", self.resume_query),
         }
         .lines(width, height)
@@ -736,7 +757,9 @@ impl App {
             .filter(|_| viewing.is_none())
             .map(|i| at(&parts, i));
         let tasks = self.tasks_button.is_some() || !self.children.is_empty();
-        let hint = if self.connect.is_some() || self.mcp_sign.is_some() {
+        let hint = if self.resume_delete {
+            ""
+        } else if self.connect.is_some() || self.mcp_sign.is_some() {
             "Esc cancel"
         } else if self.transcript.selected.is_some() {
             "Enter open · c copy · @ attach · Alt-↑↓ next · Esc back"

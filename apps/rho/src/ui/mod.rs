@@ -3515,11 +3515,17 @@ mod tests {
             .await;
         term.draw(|f| app.draw_screen(f)).unwrap();
         let rendered = term.backend().to_string();
-        assert!(rendered.contains("Delete session-10?"), "{rendered}");
-        assert!(rendered.contains("Enter/y delete"), "{rendered}");
-        assert_eq!(rendered.matches("keep it").count(), 1, "{rendered}");
-        assert!(!rendered.contains("Enter resume"), "{rendered}");
-        assert!(app.action_lines(60).is_none());
+        assert!(rendered.contains("session-10"), "{rendered}");
+        assert!(rendered.contains("Enter/y Delete"), "{rendered}");
+        assert_eq!(rendered.matches("Keep it").count(), 1, "{rendered}");
+        assert!(app.bar_lines(60, 10).is_none());
+        let buffer = term.backend().buffer();
+        let delete_key = buffer
+            .content()
+            .windows(7)
+            .find(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>() == "Enter/y")
+            .expect("delete shortcut");
+        assert_eq!(delete_key[0].bg, theme::theme().select);
         app.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
             .await;
         assert!(!app.resume_delete && app.sessions.len() == 12);
