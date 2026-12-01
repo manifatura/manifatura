@@ -59,7 +59,7 @@ const ALLOWED: &[&str] = &[
 pub(crate) const PROJECT_AGENTS: &str = ".rho/agents";
 
 /// What every subagent you define is told before its own instructions.
-const AGENT_PREAMBLE: &str = include_str!("agents/preamble.md");
+const AGENT_PREAMBLE: &str = include_str!("agent/preamble.md");
 
 /// What the screen and the command line ask for.
 #[derive(Clone, Debug)]
