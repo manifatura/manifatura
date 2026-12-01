@@ -8,6 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use manifatura::skills::{SkillSet, Source, Visibility};
 
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 use super::palette;
 use super::theme::{ok, warn};
@@ -145,10 +146,11 @@ impl SkillsPicker {
         let name_width = self
             .rows
             .iter()
-            .map(|r| r.name.chars().count())
+            .map(|r| r.name.width())
             .max()
             .unwrap_or(0)
-            .clamp(8, 28);
+            .clamp(8, 28)
+            .min((width / 3).max(4));
         let rows: Vec<palette::Row> = shown
             .iter()
             .enumerate()
@@ -168,8 +170,8 @@ impl SkillsPicker {
                     name: row.name.clone(),
                     hits: hits.clone(),
                     rest: vec![
-                        Span::styled(format!("{seen:<12}"), style),
-                        Span::styled(format!("{:<10}", row.source), dim()),
+                        Span::styled(palette::field(&seen, 11), style),
+                        Span::styled(palette::field(row.source, 9), dim()),
                         Span::raw(
                             row.description
                                 .lines()
@@ -189,22 +191,24 @@ impl SkillsPicker {
             .filter(|r| r.seen == Visibility::On)
             .count();
         let sort = if self.by_tokens { " · by cost" } else { "" };
+        let columns = format!(
+            "{}{}DESCRIPTION",
+            palette::field("WHO SEES IT", 11),
+            palette::field("FROM", 9),
+        );
         palette::List {
             scope: "skills",
             query: &self.filter,
             searches: true,
             reach: format!("{} of {} · {on} on{sort}", rows.len(), self.rows.len()),
-            header: Some(format!(
-                "  {:<name_width$}  {:<12}{:<10}DESCRIPTION",
-                "SKILL", "WHO SEES IT", "FROM"
-            )),
+            header: Some(palette::header("SKILL", name_width, &columns, "TOKENS", width)),
             rows: &rows,
             selected,
             name_width,
-            detail: Some(Line::styled(
+            detail: vec![Line::styled(
                 "on: you and the model · name-only: the model sees its name · user-only: only /skill:name · off",
                 dim(),
-            )),
+            )],
             keys: &[
                 ("↑↓", "move"),
                 ("←→", "who sees it"),

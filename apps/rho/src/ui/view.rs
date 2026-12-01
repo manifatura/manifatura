@@ -14,7 +14,7 @@ use manifatura::{Content, Event, Message, Outcome, Phase, Role};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use super::block::{self, Block, Status};
 use super::text::{markdown, plain};
@@ -1104,10 +1104,11 @@ pub(crate) fn clip(text: &str, width: usize) -> String {
         return String::new();
     }
     let mut used = 0;
-    let mut clipped: String = text
-        .chars()
-        .take_while(|c| {
-            used += c.width().unwrap_or(0);
+    let mut clipped: String = Span::raw(text)
+        .styled_graphemes(Style::default())
+        .map(|glyph| glyph.symbol)
+        .take_while(|glyph| {
+            used += glyph.width();
             used < width
         })
         .collect();

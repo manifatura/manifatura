@@ -439,7 +439,10 @@ impl App {
                             name: p.command.lines().next().unwrap_or_default().to_owned(),
                             hits: hits.clone(),
                             rest: vec![
-                                Span::styled(format!("{:<14}", format!("command {}", p.id)), dim()),
+                                Span::styled(
+                                    super::palette::field(&format!("command {}", p.id), 12),
+                                    dim(),
+                                ),
                                 Span::raw(command_state(p)),
                             ],
                             facts: if p.escalated {
@@ -464,7 +467,7 @@ impl App {
                             hits: hits.clone(),
                             rest: vec![
                                 Span::styled(
-                                    format!("{:<14}", child.agent),
+                                    super::palette::field(&child.agent, 12),
                                     Style::new().fg(theme.agent),
                                 ),
                                 Span::raw(child.state()),
@@ -496,7 +499,7 @@ impl App {
             rows: &rows,
             selected: selected.min(rows.len().saturating_sub(1)),
             name_width: (width / 3).clamp(16, 60),
-            detail: None,
+            detail: vec![],
             keys: &[
                 ("↑↓", "move"),
                 ("Enter", "open"),

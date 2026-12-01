@@ -6,6 +6,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 use super::palette;
 use super::theme::{error, ok, warn};
@@ -32,33 +33,44 @@ pub(crate) struct McpPicker {
 }
 
 /// The mark and the words for where a server stands.
+fn status(server: &Server) -> (&'static str, Style, &'static str) {
+    match server.status {
+        Status::Connected(_) => ("✓", ok(), "connected"),
+        Status::NeedsSignIn => ("!", warn(), "sign-in"),
+        Status::Failed(_) => ("✗", error(), "failed"),
+        Status::Disabled => ("○", dim(), "disabled"),
+        Status::Starting => ("…", dim(), "starting"),
+    }
+}
+
+fn discovery(server: &Server) -> &'static str {
+    if !matches!(server.status, Status::Connected(_)) {
+        ""
+    } else if server.config.eager {
+        "offered"
+    } else {
+        "found with find_tools"
+    }
+}
+
 pub(crate) fn state(server: &Server) -> (&'static str, Style, String) {
-    match &server.status {
+    let (mark, style, label) = status(server);
+    let words = match &server.status {
         Status::Connected(started) => {
             let n = started.tools.len();
-            let offered = if server.config.eager {
-                "offered"
-            } else {
-                "found with find_tools"
-            };
-            (
-                "✓",
-                ok(),
-                format!(
-                    "connected · {n} tool{} · {offered}",
-                    if n == 1 { "" } else { "s" }
-                ),
+            format!(
+                "connected · {n} tool{} · {}",
+                if n == 1 { "" } else { "s" },
+                discovery(server)
             )
         }
-        Status::NeedsSignIn => ("!", warn(), "asks you to sign in".into()),
-        Status::Failed(problem) => (
-            "✗",
-            error(),
-            format!("failed: {}", problem.lines().next().unwrap_or_default()),
-        ),
-        Status::Disabled => ("○", dim(), "disabled".into()),
-        Status::Starting => ("…", dim(), "starting".into()),
-    }
+        Status::NeedsSignIn => "asks you to sign in".into(),
+        Status::Failed(problem) => {
+            format!("failed: {}", problem.lines().next().unwrap_or_default())
+        }
+        _ => label.into(),
+    };
+    (mark, style, words)
 }
 
 /// What Enter does for `server`, in the hint and in [`McpPicker::key`].
@@ -134,57 +146,127 @@ impl McpPicker {
         let selected = self.selected.min(found.len().saturating_sub(1));
         let name_width = servers
             .iter()
-            .map(|s| s.name.chars().count())
+            .map(|s| s.name.width())
             .max()
             .unwrap_or(0)
-            .clamp(6, 24);
+            .clamp(6, 24)
+            .min(width.saturating_sub(26).max(4));
+        let runtime_width = servers
+            .iter()
+            .map(|s| s.runs().width())
+            .max()
+            .unwrap_or(0)
+            .max(7);
+        // Name and status first; reserve the mark, gaps and enabled toggle on every row.
+        let room = width.saturating_sub(4 + name_width + 2 + 11 + 2 + 7 + 1);
+        let count_width = servers
+            .iter()
+            .map(|s| s.tools().len())
+            .max()
+            .unwrap_or(0)
+            .to_string()
+            .len()
+            .max(5);
+        let tools = room >= count_width + 2;
+        let runtime = room >= count_width + runtime_width + 4;
+        let expanded = room >= count_width + runtime_width + 4 + 23 + 12;
+        let fields = |[status, count, discovery, runs, target]: [&str; 5], style, run_style| {
+            let mut spans = vec![Span::styled(palette::field(status, 9), style)];
+            if tools {
+                spans.push(Span::styled(format!("{count:>count_width$}  "), style));
+            }
+            if expanded {
+                spans.push(Span::styled(palette::field(discovery, 21), style));
+            }
+            if runtime {
+                spans.push(Span::styled(palette::field(runs, runtime_width), run_style));
+            }
+            if expanded {
+                spans.push(Span::styled(target.to_owned(), dim()));
+            }
+            spans
+        };
+        let labels = fields(
+            ["STATUS", "TOOLS", "DISCOVERY", "RUNTIME", "TARGET"],
+            dim(),
+            dim(),
+        );
+        let header = palette::header(
+            "SERVER",
+            name_width,
+            &Line::from(labels).to_string(),
+            "ENABLED",
+            width,
+        );
         let rows: Vec<palette::Row> = found
             .iter()
             .enumerate()
             .map(|(at, (i, hits))| {
                 let server = &servers[*i];
-                let (mark, mark_style, words) = state(server);
+                let (mark, mark_style, label) = status(server);
+                let count = match &server.status {
+                    Status::Connected(started) => started.tools.len().to_string(),
+                    _ => String::new(),
+                };
                 let on = !matches!(server.status, Status::Disabled);
                 let facts = match (at == selected, on) {
                     (true, true) => "‹ on ›",
                     (true, false) => "‹ off ›",
-                    (false, true) => "on",
-                    (false, false) => "off",
+                    (false, true) => "  on  ",
+                    (false, false) => "  off  ",
                 };
                 palette::Row {
                     mark: Some(Span::styled(mark, mark_style)),
                     name: server.name.clone(),
                     hits: hits.clone(),
-                    rest: vec![
-                        Span::styled(format!("{words}   "), mark_style),
-                        Span::styled(format!("{:<22}", server.runs()), unsandboxed(server)),
-                        Span::styled(server.target(), dim()),
-                    ],
-                    facts: facts.into(),
+                    rest: fields(
+                        [
+                            label,
+                            &count,
+                            discovery(server),
+                            server.runs(),
+                            &server.target(),
+                        ],
+                        mark_style,
+                        unsandboxed(server),
+                    ),
+                    facts: format!("{facts:>7}"),
                     ..palette::Row::default()
                 }
             })
             .collect();
         let chosen = found.get(selected).map(|(i, _)| &servers[*i]);
         // What the selected server needs, under the list.
-        let detail = chosen.and_then(|server| match &server.status {
-            Status::Failed(problem) => {
-                let more: Vec<&str> = problem.lines().skip(1).take(1).collect();
-                (!more.is_empty()).then(|| Line::styled(more.join(" "), error()))
+        let mut detail = Vec::new();
+        if let Some(server) = chosen {
+            if !expanded {
+                let target = server.target();
+                let metadata = [discovery(server), server.runs(), &target]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                detail.push(Line::styled(metadata, dim()));
             }
-            Status::NeedsSignIn => Some(Line::styled(
-                format!(
-                    "Enter signs in, in your browser; from another machine, paste the address it ends on into the \
-                     sign-in, or run `rho mcp login {}`",
-                    server.name
+            let hint = match &server.status {
+                Status::Failed(problem) => Line::styled(
+                    problem.lines().take(2).collect::<Vec<_>>().join(" · "),
+                    error(),
                 ),
-                dim(),
-            )),
-            _ => Some(Line::styled(
-                "/mcp grants lists workspace approvals and read-only tools",
-                dim(),
-            )),
-        });
+                Status::NeedsSignIn => Line::styled(
+                    format!(
+                        "Enter opens browser sign-in · for another machine: rho mcp login {}",
+                        server.name
+                    ),
+                    dim(),
+                ),
+                _ => Line::styled(
+                    "/mcp grants lists workspace approvals and read-only tools",
+                    dim(),
+                ),
+            };
+            detail.push(hint);
+        }
         let enter_word = chosen.and_then(enter).map_or("", |(what, _)| what);
         let keys = [
             ("↑↓", "move"),
@@ -199,7 +281,7 @@ impl McpPicker {
             query: &self.query,
             searches: true,
             reach: format!("{connected} of {} connected", servers.len()),
-            header: None,
+            header: Some(header),
             rows: &rows,
             selected,
             name_width,
@@ -254,6 +336,51 @@ mod tests {
     }
 
     #[test]
+    fn headers_and_rows_keep_their_columns_when_filtering_or_selecting() {
+        let mut servers = servers();
+        servers[1].name = "外部サービス👩‍💻-with-a-very-long-name".into();
+        let mut picker = McpPicker::default();
+        let rows = |picker: &McpPicker, width| {
+            picker
+                .lines(&servers, width, 12)
+                .iter()
+                .map(Line::to_string)
+                .collect::<Vec<_>>()
+        };
+        fn column(line: &str, value: &str) -> usize {
+            line.split_once(value).unwrap().0.width()
+        }
+        for width in [108, 116] {
+            let wide = rows(&picker, width);
+            for (row, label, value) in [
+                (2, "STATUS", "connected"),
+                (3, "STATUS", "sign-in"),
+                (2, "RUNTIME", "remote"),
+                (3, "RUNTIME", "remote"),
+                (2, "TARGET", "https:"),
+                (3, "TARGET", "https:"),
+            ] {
+                assert_eq!(column(&wide[1], label), column(&wide[row], value));
+            }
+            picker.query = "外".into();
+            let filtered = rows(&picker, width);
+            assert_eq!(filtered[1], wide[1]);
+            assert_eq!(column(&filtered[2], "on "), column(&wide[3], "on "));
+            assert_eq!(column(&filtered[2], "remote"), column(&wide[3], "remote"));
+            picker.query.clear();
+        }
+        let narrow = rows(&picker, 74);
+        assert!(!narrow[1].contains("TARGET"));
+        assert!(narrow[1].contains("ENABLED"));
+        assert!(narrow[2].contains("connected") && narrow[2].contains("‹ on ›"));
+        assert!(
+            narrow
+                .iter()
+                .any(|line| line.contains("https://exa.example/mcp"))
+        );
+    }
+
+    #[test]
     fn enter_does_what_each_server_needs_and_space_turns_it_off_or_on() {
         let servers = servers();
         let mut picker = McpPicker::default();
@@ -265,19 +392,19 @@ mod tests {
             .collect();
         assert!(rows[0].contains("1 of 4 connected"), "{rows:?}");
         assert!(
-            rows[1].contains("✓ exa") && rows[1].contains("connected · 0 tools"),
+            rows[2].contains("✓ exa") && rows[2].contains("connected") && rows[2].contains("0  "),
             "{rows:?}"
         );
         assert!(
-            rows[2].contains("! linear") && rows[2].contains("asks you to sign in"),
+            rows[3].contains("! linear") && rows[3].contains("sign-in"),
             "{rows:?}"
         );
         assert!(
-            rows[3].contains("✗ broken") && rows[3].contains("failed: mcp broken"),
+            rows[4].contains("✗ broken") && rows[4].contains("failed"),
             "{rows:?}"
         );
         assert!(
-            rows[4].contains("○ old") && rows[4].contains("disabled"),
+            rows[5].contains("○ old") && rows[5].contains("disabled"),
             "{rows:?}"
         );
         assert!(rows.last().unwrap().contains("Enter tools"), "{rows:?}");

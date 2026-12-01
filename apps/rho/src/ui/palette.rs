@@ -65,6 +65,30 @@ pub(crate) struct Row {
     pub(crate) facts: String,
 }
 
+/// A fixed-width field followed by the gap before the next column.
+pub(crate) fn field(text: &str, width: usize) -> String {
+    let mut text = clip(text, width);
+    text.push_str(&" ".repeat(width - text.width() + 2));
+    text
+}
+
+/// Column labels use the same edge, mark, name field and right inset as the rows.
+pub(crate) fn header(
+    name: &str,
+    name_width: usize,
+    rest: &str,
+    facts: &str,
+    width: usize,
+) -> String {
+    let left = format!("    {}{rest}", field(name, name_width));
+    if facts.is_empty() {
+        return clip(&left, width);
+    }
+    let end = width.saturating_sub(1 + facts.width());
+    let left = clip(&left, end.saturating_sub(2));
+    format!("{left}{}{facts}", " ".repeat(end - left.width()))
+}
+
 /// A list to draw.
 pub(crate) struct List<'a> {
     /// The scope, as the chip on the search line: `sessions`, `models`.
@@ -81,7 +105,7 @@ pub(crate) struct List<'a> {
     /// How wide the names are laid out.
     pub(crate) name_width: usize,
     /// The selected row in full, under the list.
-    pub(crate) detail: Option<Line<'static>>,
+    pub(crate) detail: Vec<Line<'static>>,
     /// The key line, `(key, what it does)`, in the order move · change · act · other · Esc.
     pub(crate) keys: &'a [(&'a str, &'a str)],
     /// What an empty list says.
@@ -104,16 +128,22 @@ impl List<'_> {
         top.push(self.search_line(width));
         if let Some(header) = &self.header
             && !self.rows.is_empty()
+            && height >= 4
         {
             top.push(Line::styled(
-                clip(&format!("   {header}"), width),
+                clip(header, width),
                 dim().add_modifier(Modifier::BOLD),
             ));
         }
         let mut bottom = Vec::new();
-        if let Some(detail) = &self.detail {
+        for detail in self
+            .detail
+            .iter()
+            .take(height.saturating_sub(top.len() + 2))
+        {
             let mut detail = detail.clone();
             detail.spans.insert(0, Span::raw("   "));
+            detail.spans = block::clip_spans(detail.spans, width);
             bottom.push(detail);
         }
         bottom.push(keys(self.keys, width));
@@ -220,19 +250,26 @@ pub(crate) fn line(row: &Row, selected: bool, name_width: usize, width: usize) -
         let hit = Style::new()
             .fg(theme.accent)
             .add_modifier(Modifier::UNDERLINED);
-        for (i, c) in name.chars().enumerate() {
-            let style = match row.hits.contains(&(i as u32)) {
+        let mut start = 0;
+        for glyph in Span::raw(&name).styled_graphemes(name_style) {
+            let end = start + glyph.symbol.chars().count() as u32;
+            let style = match row.hits.iter().any(|i| (start..end).contains(i)) {
                 true => name_style.patch(hit),
                 false => name_style,
             };
-            spans.push(Span::styled(c.to_string(), style));
+            spans.push(Span::styled(glyph.symbol.to_owned(), style));
+            start = end;
         }
         spans.push(Span::raw(
             " ".repeat(name_width.saturating_sub(name.width()) + 2),
         ));
         spans.extend(row.rest.iter().cloned());
         let facts = clip(&row.facts, inner / 2);
-        let room = inner.saturating_sub(facts.width() + 2);
+        let room = if facts.is_empty() {
+            inner
+        } else {
+            inner.saturating_sub(facts.width() + 2)
+        };
         let mut spans = block::clip_spans(spans, room);
         if !facts.is_empty() {
             let used: usize = spans.iter().map(|s| s.content.width()).sum();
@@ -326,7 +363,7 @@ mod tests {
             rows: &rows,
             selected: 8,
             name_width: 10,
-            detail: None,
+            detail: vec![],
             keys: &[("Esc", "close")],
             empty: "nothing".into(),
         };

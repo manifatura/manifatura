@@ -8,6 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use manifatura::Effort;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 use super::palette;
 use super::theme::{dim, theme};
@@ -168,16 +169,19 @@ impl ModelPicker {
         let columns = self.columns();
         let cell = columns
             .iter()
-            .map(|e| effort_label(Some(*e)).len() + 3)
+            .map(|e| effort_label(Some(*e)).len() + 2)
             .max()
             .unwrap_or(4);
         let name_width = self
             .models
             .iter()
-            .map(|m| m.slug.chars().count())
+            .map(|m| m.slug.width())
             .max()
             .unwrap_or(0)
-            .clamp(8, 28);
+            .clamp(8, 28)
+            .min((width / 3).max(4));
+        let current = format!("now · {}", effort_label(self.current.1));
+        let compact = name_width + columns.len() * (cell + 2) + current.width() + 9 > width;
         let found = self.found();
         let rows: Vec<palette::Row> = found
             .iter()
@@ -187,7 +191,15 @@ impl ModelPicker {
                 let now = model.slug == self.current.0;
                 let offered = efforts(&self.models, &model.slug);
                 let mut rest = Vec::new();
+                let displayed = if chosen {
+                    self.effort
+                } else {
+                    model.default_effort
+                };
                 for effort in &columns {
+                    if compact && displayed != Some(*effort) {
+                        continue;
+                    }
                     let label = effort_label(Some(*effort));
                     let (text, style) = if !offered.iter().any(|(e, _)| e == effort) {
                         (String::new(), Style::new())
@@ -201,12 +213,9 @@ impl ModelPicker {
                     } else {
                         (label, dim())
                     };
-                    rest.push(Span::styled(format!("{text:<cell$}"), style));
+                    rest.push(Span::styled(palette::field(&text, cell), style));
                 }
-                let facts = match (now, self.current.1) {
-                    (true, effort) => format!("now · {}", effort_label(effort)),
-                    (false, _) => String::new(),
-                };
+                let facts = if now { current.clone() } else { String::new() };
                 palette::Row {
                     mark: now.then(|| Span::styled("●", Style::new().fg(theme.ok))),
                     name: model.slug.clone(),
@@ -236,8 +245,13 @@ impl ModelPicker {
                     Span::styled(about, dim()),
                 ])
             });
-        let mut header = format!("  {:<name_width$}  ", "MODEL");
-        header.push_str("EFFORT · bright: the model's default");
+        let header = palette::header(
+            "MODEL",
+            name_width,
+            "EFFORT · bright: the model's default",
+            "",
+            width,
+        );
         let keys: &[(&str, &str)] = if self.models.len() > 1 {
             &[
                 ("↑↓", "move"),
@@ -269,7 +283,7 @@ impl ModelPicker {
             rows: &rows,
             selected,
             name_width,
-            detail,
+            detail: detail.into_iter().collect(),
             keys,
             empty: format!("No model matches \"{}\"", self.query),
         }
@@ -327,6 +341,8 @@ mod tests {
             rows[3].contains("b") && rows[3].contains("‹medium›"),
             "{rows:?}"
         );
+        let compact = picker.lines(34, 10);
+        assert!(compact[3].to_string().contains("‹medium›"));
         // Typing searches.
         picker.key(key(KeyCode::Char('a')));
         assert_eq!(picker.found().len(), 1);

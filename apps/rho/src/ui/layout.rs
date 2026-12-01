@@ -491,12 +491,7 @@ impl App {
     ) -> Vec<(Option<usize>, Line<'static>)> {
         let typed = self.text();
         let typed = typed.split(' ').next().unwrap_or_default();
-        let name_width = completions
-            .iter()
-            .map(|c| c.label.chars().count())
-            .max()
-            .unwrap_or(0)
-            .clamp(8, 32);
+        let name_width = (width / 3).clamp(8, 32);
         let mut out = Vec::new();
         let mut group = "";
         for (i, completion) in completions.iter().enumerate() {
@@ -582,8 +577,8 @@ impl App {
             header: None,
             rows: &rows,
             selected,
-            name_width: width.saturating_sub(30).min(60),
-            detail,
+            name_width: width.saturating_sub(30).max(width / 3).min(60),
+            detail: detail.into_iter().collect(),
             keys: &[
                 ("↑↓", "move"),
                 ("Enter", "resume"),
@@ -935,7 +930,7 @@ fn connect_list(
         rows: &rows,
         selected,
         name_width: 16,
-        detail: Some(Line::styled(detail, dim())),
+        detail: vec![Line::styled(detail, dim())],
         keys,
         empty: String::new(),
     }

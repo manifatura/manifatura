@@ -5,6 +5,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 use super::palette;
 use super::theme::theme;
@@ -215,7 +216,7 @@ impl Listing {
         let name_width = self
             .entries
             .iter()
-            .map(|e| e.name.chars().count())
+            .map(|e| e.name.width())
             .max()
             .unwrap_or(0)
             .clamp(6, 36);
@@ -270,7 +271,7 @@ impl Listing {
             rows: &rows,
             selected,
             name_width,
-            detail: None,
+            detail: vec![],
             keys: &keys,
             empty: format!("Nothing matches \"{}\"", self.query),
         }
