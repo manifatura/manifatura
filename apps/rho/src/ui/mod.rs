@@ -54,7 +54,7 @@ use self::logs::{LogLine, Logs};
 use self::mcp::McpPicker;
 use self::mcp::lifecycle::{McpEvent, McpSignIn};
 use self::models::ModelPicker;
-use self::rewind::{Outcome, Point, Restore, Rewind};
+use self::rewind::{Outcome, Restore, Rewind, rewind_points};
 use self::screen::Transcript;
 use self::skills::SkillsPicker;
 use self::tasks::{Action, Child, Tasks};
@@ -360,27 +360,6 @@ async fn screen(
     }
     app.transcript.finish(&mut app.view);
     (id, result, app.transcript)
-}
-
-/// Your messages on the session's current branch, newest first, each with the snapshot its turn took.
-async fn rewind_points(session: &Session) -> Result<Vec<Point>> {
-    let path = session.path().await?;
-    let mut points: Vec<Point> = path
-        .iter()
-        .filter_map(|e| match &e.record {
-            manifatura::Record::Message { message } if message.role == manifatura::Role::User => {
-                Some(Point {
-                    id: e.id.clone(),
-                    parent: e.parent_id.clone(),
-                    text: typed(&message.text()),
-                    tree: manifatura::snapshots::before(&path, &e.id),
-                })
-            }
-            _ => None,
-        })
-        .collect();
-    points.reverse();
-    Ok(points)
 }
 
 /// The calls of each subagent `parent` started, by the id of the task call that started it, read from their
@@ -2097,72 +2076,6 @@ impl App {
         if !aborted {
             self.prompt(agent_message(&agent, &task, &report.output))
                 .await;
-        }
-    }
-
-    /// Goes back to before `point`: the files as its turn found them, the conversation as it was before it, or
-    /// both. A conversation that goes back puts the message in the composer, to edit and send again.
-    async fn rewind_to(&mut self, point: Point, restore: Restore) {
-        let Some(ready) = &self.ready else { return };
-        let mut files = None;
-        if restore != Restore::Conversation {
-            let Some(tree) = &point.tree else {
-                self.view.notice(
-                    Level::Warn,
-                    "there is no snapshot of the files for that message",
-                );
-                return;
-            };
-            match ready.snapshots.restore(&*ready.env, tree).await {
-                Ok(r) => {
-                    files = Some(format!(
-                        "files restored: {} written back, {} removed",
-                        r.restored.len(),
-                        r.removed.len()
-                    ))
-                }
-                Err(error) => {
-                    self.view.notice(
-                        Level::Error,
-                        format!("could not restore the files: {error}"),
-                    );
-                    return;
-                }
-            }
-        }
-        if restore != Restore::Code {
-            match ready.session().branch(point.parent.clone()).await {
-                Ok(()) => {
-                    // The transcript goes back too: what came after the message is gone from the screen.
-                    match ready.session().history().await {
-                        Ok(history) => {
-                            self.view.clear();
-                            self.view.replay(&history);
-                        }
-                        Err(error) => self.view.notice(
-                            Level::Warn,
-                            format!("could not redraw the conversation: {error}"),
-                        ),
-                    }
-                    if let Some(files) = files.take() {
-                        self.view.notice(Level::Info, files);
-                    }
-                    let first = point.text.lines().next().unwrap_or_default();
-                    self.view.notice(
-                        Level::Info,
-                        format!("conversation rewound to before: {first}"),
-                    );
-                    self.context = None;
-                    self.input = composer();
-                    self.input.insert_str(&point.text);
-                }
-                Err(error) => self
-                    .view
-                    .notice(Level::Error, format!("could not rewind: {error}")),
-            }
-        }
-        if let Some(files) = files {
-            self.view.notice(Level::Info, files);
         }
     }
 
