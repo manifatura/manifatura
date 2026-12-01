@@ -133,7 +133,7 @@ const FULL_LINES: usize = 200;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Verbosity {
-    /// A line for each call, with a command's last lines, an edit's first changes, a subagent's last calls.
+    /// Grouped exploration, full patch diffs and short command and subagent results.
     #[default]
     Normal,
     /// Each call with its output.
@@ -146,7 +146,7 @@ impl Verbosity {
         (
             Verbosity::Normal,
             "normal",
-            "grouped exploration, edit previews, commands and failures",
+            "grouped exploration, full diffs, commands and failures",
         ),
         (
             Verbosity::Verbose,
@@ -230,7 +230,7 @@ impl ToolOutput {
             if !out.is_empty() {
                 out.push(Line::default());
             }
-            let mut block = file.block(width, self.verbosity, theme(), self.is_error);
+            let mut block = file.block(width, theme(), self.is_error);
             if files.len() == 1 && !self.is_error {
                 block.status = Status::Done;
             }
@@ -845,15 +845,6 @@ fn grey() -> Color {
 }
 
 impl Item {
-    pub(super) fn compact_activity(&self) -> bool {
-        match self {
-            Item::Tool(tool) => tool.verbosity == Verbosity::Normal && tool.quiet_command(),
-            Item::Explored(calls) => calls
-                .first()
-                .is_some_and(|c| c.verbosity == Verbosity::Normal),
-            _ => false,
-        }
-    }
     pub(super) fn command_id(&self) -> Option<&str> {
         match self {
             Item::Tool(tool) => tool.command_id.as_deref(),
@@ -2346,7 +2337,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_patch_previews_pair_only_adjacent_changes_and_budget_each_file() {
+    fn patch_cards_show_all_hunks_in_both_modes() {
         let patch = "*** Update File: a\n-古\n+new\n+extra\n context\n-old\n@@\n+one\n+two\n+three\n*** Add File: b\n+last";
         let tool = ToolOutput {
             name: "apply_patch".into(),
@@ -2364,7 +2355,10 @@ mod tests {
                 "▎ + extra",
                 "▎ context context",
                 "▎ - old",
-                "▎ ⋯ 1 more hunk",
+                "▎",
+                "▎ + one",
+                "▎ + two",
+                "▎ + three",
                 "",
                 "▎ Patched b +1 −0",
                 "▎",
@@ -2372,11 +2366,14 @@ mod tests {
             ]
         );
         assert_eq!(rows[2].width(), 159);
+        let narrow = tool.lines(158);
         let verbose = ToolOutput {
             verbosity: Verbosity::Verbose,
             ..tool
         };
-        let narrow = squash(&verbose.lines(158));
+        assert_eq!(verbose.lines(159), rows);
+        assert_eq!(verbose.lines(158), narrow);
+        let narrow = squash(&narrow);
         assert!(narrow.iter().any(|s| s == "▎ + three"));
         assert!(
             !narrow

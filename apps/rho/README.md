@@ -173,7 +173,7 @@ it and draws the conversation again:
 
 | Level | Shows |
 | --- | --- |
-| `normal` (default) | grouped exploration counts, the first diff hunk per file (up to 24 rows), one row per command with up to three diagnostic lines on failure, and up to three lines per subagent report |
+| `normal` (default) | grouped exploration counts, all diff hunks per file, one row per command with up to three diagnostic lines on failure, and up to three lines per subagent report |
 | `verbose` | each call with its output, up to 200 lines, a subagent's whole report and every call it made |
 
 In `normal`, reads and searches show their target while running, then collapse to one `explored` row. Select it and
@@ -183,12 +183,12 @@ the model is working.
 
 Each edited file has its own card. With at least 156 columns inside the card, updates show old and new code side by side,
 with aligned line numbers and up to three lines of context. Narrow cards use a unified diff. New and deleted files use
-the full width. Enter expands the patch; `verbose` shows every hunk. Older sessions show the context saved in the patch
+the full width. Both verbosity levels show every hunk. Older sessions show the context saved in the patch
 without guessing line numbers. Use `/theme charcoal` for syntax-colored code on charcoal surfaces with muted red and
 green change bands, or `/theme terminal` to keep your terminal's sixteen colors.
 
 The calls running show live under the transcript at every level. Successful commands and completed exploration
-use plain rows; consecutive successes sit together in normal mode. Failures have a red edge, with diagnostics
+use plain rows with a blank line between entries. Failures have a red edge, with diagnostics
 in the body text colour. Counts, time and `✓` `✗` `⠋` appear on the right. The kinds
 are `you`, `read`, `search`, `find`, `edit`, `run`, `input`, `plan`, a subagent's name and an MCP server's name; reads and
 searches made back to back merge into one block of each kind. Updates while rho works are a line led by `rho`, and the answer

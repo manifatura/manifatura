@@ -9,10 +9,9 @@ use ratatui::text::{Line, Span};
 use syntect::{easy::HighlightLines, parsing::SyntaxSet};
 use unicode_width::UnicodeWidthStr;
 
-use super::{Block, Verbosity, block, clip};
+use super::{Block, block, clip};
 use crate::ui::theme::{SYNTAX_THEMES, Theme};
 
-const PREVIEW_ROWS: usize = 24;
 const SPLIT_WIDTH: usize = 156;
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_nonewlines);
 
@@ -150,13 +149,7 @@ impl FileEdit {
             )
     }
 
-    pub(super) fn block(
-        &self,
-        width: usize,
-        verbosity: Verbosity,
-        theme: Theme,
-        failed: bool,
-    ) -> Block {
+    pub(super) fn block(&self, width: usize, theme: Theme, failed: bool) -> Block {
         let file = &self.0;
         let inner = block::inner(width);
         let inset = 2;
@@ -183,20 +176,8 @@ impl FileEdit {
             added += usize::from(line.starts_with('+'));
             removed += usize::from(line.starts_with('-'));
         }
-        let verbose = verbosity == Verbosity::Verbose;
         let mut body = Vec::new();
-        for (index, hunk) in file.hunks.iter().enumerate() {
-            if !verbose && index > 0 {
-                let rest = file.hunks.len() - index;
-                body.push(Line::styled(
-                    format!(
-                        "  ⋯ {rest} more {}",
-                        if rest == 1 { "hunk" } else { "hunks" }
-                    ),
-                    theme.diff().header,
-                ));
-                break;
-            }
+        for hunk in &file.hunks {
             body.push(Line::default());
             let digits = hunk.old.max(hunk.new).map_or(0, |start| {
                 start.saturating_add(hunk.lines.len()).to_string().len()
@@ -217,12 +198,7 @@ impl FileEdit {
                     available
                 },
             );
-            let mut shown = 0;
             let mut row = |old: Option<&String>, new: Option<&String>| {
-                if !verbose && shown >= PREVIEW_ROWS {
-                    return false;
-                }
-                shown += 1;
                 let mut spans = vec![Span::raw(" ".repeat(inset))];
                 if split {
                     spans.extend(left.line(old.map(String::as_str)));
@@ -237,13 +213,11 @@ impl FileEdit {
                     spans.extend(left.line(old.map(String::as_str)));
                 }
                 body.push(Line::from(spans));
-                true
             };
             let mut lines = hunk.lines.as_slice();
-            let mut complete = true;
-            while complete && let Some((first, tail)) = lines.split_first() {
+            while let Some((first, tail)) = lines.split_first() {
                 if first.starts_with(' ') {
-                    complete = row(Some(first), Some(first));
+                    row(Some(first), Some(first));
                     lines = tail;
                 } else {
                     let deletes = lines.iter().take_while(|s| s.starts_with('-')).count();
@@ -251,17 +225,19 @@ impl FileEdit {
                     let adds = tail.iter().take_while(|s| s.starts_with('+')).count();
                     let (after, tail) = tail.split_at(adds);
                     if split {
-                        complete = (0..before.len().max(after.len()))
-                            .all(|i| row(before.get(i), after.get(i)));
+                        for i in 0..before.len().max(after.len()) {
+                            row(before.get(i), after.get(i));
+                        }
                     } else {
-                        complete = before.iter().all(|line| row(Some(line), None))
-                            && after.iter().all(|line| row(None, Some(line)));
+                        for line in before {
+                            row(Some(line), None);
+                        }
+                        for line in after {
+                            row(None, Some(line));
+                        }
                     }
                     lines = tail;
                 }
-            }
-            if !complete {
-                body.push(Line::styled("  ⋯ hunk continues", theme.diff().header));
             }
         }
         Block::new(
@@ -301,7 +277,7 @@ mod tests {
                 .unwrap();
             for width in [80u16, 160] {
                 let rows = files[0]
-                    .block(width.into(), Verbosity::Normal, theme, false)
+                    .block(width.into(), theme, false)
                     .lines(width.into());
                 let area = Rect::new(0, 0, width, rows.len() as u16);
                 let mut buffer = Buffer::empty(area);
