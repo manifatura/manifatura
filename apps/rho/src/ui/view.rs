@@ -1239,6 +1239,28 @@ pub(crate) enum Activity {
     Running,
 }
 
+/// The presentation shared by live calls and calls reconstructed from history.
+struct CallCard {
+    name: String,
+    subagent: bool,
+    summary: String,
+    scope: String,
+    details: Details,
+}
+
+impl CallCard {
+    fn new(name: &str, input: &Value, verbosity: Verbosity) -> Self {
+        let (shown, subagent) = shown_name(name, input);
+        Self {
+            name: shown,
+            subagent,
+            summary: display_summary(name, input, verbosity),
+            scope: tool_scope(name, input),
+            details: tool_details(name, input),
+        }
+    }
+}
+
 struct Running {
     call_id: String,
     /// The tool, or for a task the subagent.
@@ -1768,15 +1790,7 @@ impl View {
                             // A call that failed changed nothing; one in an old session is taken as done.
                             calls_input.insert(id.clone(), (name.clone(), input.clone()));
                         }
-                        calls.insert(
-                            id.clone(),
-                            (
-                                shown_name(name, input),
-                                display_summary(name, input, self.verbosity),
-                                tool_scope(name, input),
-                                tool_details(name, input),
-                            ),
-                        );
+                        calls.insert(id.clone(), CallCard::new(name, input, self.verbosity));
                     }
                     (
                         Role::Tool,
@@ -1789,15 +1803,19 @@ impl View {
                         if !*is_error && let Some((name, input)) = calls_input.remove(call_id) {
                             self.track(&name, &input);
                         }
-                        let ((name, subagent), summary, scope, details) =
-                            calls.remove(call_id).unwrap_or_else(|| {
-                                (
-                                    ("tool".into(), false),
-                                    String::new(),
-                                    String::new(),
-                                    Details::None,
-                                )
-                            });
+                        let CallCard {
+                            name,
+                            subagent,
+                            summary,
+                            scope,
+                            details,
+                        } = calls.remove(call_id).unwrap_or_else(|| CallCard {
+                            name: "tool".into(),
+                            subagent: false,
+                            summary: String::new(),
+                            scope: String::new(),
+                            details: Details::None,
+                        });
                         // A subagent's own calls are in its session, not this one: they show when given.
                         let children = match subagent {
                             true => subagent_calls.remove(call_id).unwrap_or_default(),
@@ -1876,9 +1894,7 @@ impl View {
                 input,
                 ..
             } => {
-                let summary = display_summary(name, input, self.verbosity);
-                let scope = tool_scope(name, input);
-                let details = tool_details(name, input);
+                let card = CallCard::new(name, input, self.verbosity);
                 let changes = match name.as_str() {
                     "apply_patch" => patch::counts(input["input"].as_str().unwrap_or_default()),
                     _ => Vec::new(),
@@ -1886,16 +1902,15 @@ impl View {
                 if name == "update_plan" {
                     self.plan = plan::steps(input);
                 }
-                let (name, subagent) = shown_name(name, input);
                 let started = Instant::now();
                 self.start_call(Running {
                     call_id: call_id.clone(),
-                    name,
-                    summary,
-                    scope,
-                    subagent,
+                    name: card.name,
+                    summary: card.summary,
+                    scope: card.scope,
+                    subagent: card.subagent,
                     children: Vec::new(),
-                    details,
+                    details: card.details,
                     changes,
                     started,
                 });
@@ -2378,6 +2393,15 @@ mod tests {
 
     #[test]
     fn resolved_patch_context_is_identical_live_and_on_replay() {
+        assert_patch_parity(false, "ok");
+    }
+
+    #[test]
+    fn failed_patch_is_identical_live_and_on_replay_without_counting_changes() {
+        assert_patch_parity(true, "patch did not apply");
+    }
+
+    fn assert_patch_parity(is_error: bool, output: &str) {
         let input =
             json!({"input":"*** Begin Patch\n*** Update File: main.rs\n-old\n+new\n*** End Patch"});
         let display = json!({"patch_v1":[{"path":"main.rs","single_side":false,"hunks":[{
@@ -2390,20 +2414,28 @@ mod tests {
             name: "apply_patch".into(),
             input: input.clone(),
         });
-        view.apply(&Event::ActionDisplay {
-            turn: "t".into(),
-            call_id: "p".into(),
-            data: display.clone(),
-        });
+        if !is_error {
+            view.apply(&Event::ActionDisplay {
+                turn: "t".into(),
+                call_id: "p".into(),
+                data: display.clone(),
+            });
+        }
         view.apply(&Event::ActionResult {
             turn: "t".into(),
             call_id: "p".into(),
             name: "apply_patch".into(),
-            output: "ok".into(),
-            is_error: false,
+            output: output.into(),
+            is_error,
         });
         let live = squash(&view.take_committed()[0].lines(80));
-        assert!(live.iter().any(|row| row == "▎ 42 preserved"));
+        assert_eq!(live.iter().any(|row| row == "▎ 42 preserved"), !is_error);
+        let expected_changes = if is_error {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([("main.rs".into(), (1, 1))])
+        };
+        assert_eq!(view.changes(), &expected_changes);
         let call = Message::new(
             Role::Assistant,
             vec![Content::ToolCall {
@@ -2416,8 +2448,8 @@ mod tests {
             Role::Tool,
             vec![Content::ToolResult {
                 call_id: "p".into(),
-                output: "ok".into(),
-                is_error: false,
+                output: output.into(),
+                is_error,
             }],
         );
         result.tool_display.insert("p".into(), display);
@@ -2426,6 +2458,7 @@ mod tests {
         let mut resumed = View::new();
         resumed.replay(&history);
         assert_eq!(squash(&resumed.take_committed()[0].lines(80)), live);
+        assert_eq!(resumed.changes(), &expected_changes);
         assert!(
             manifatura::ModelRequest::new("test", history).messages[1]
                 .tool_display
