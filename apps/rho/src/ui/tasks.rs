@@ -16,7 +16,7 @@ use manifatura::{Outcome, SessionId};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::view::{Verbosity, accent, clip, dim};
+use super::view::{accent, clip, dim};
 use super::{App, Level, View};
 
 /// How much of a command's output the panel reads, from its end.
@@ -551,11 +551,7 @@ impl App {
             Some(i) => {
                 let child = &self.children[i];
                 let mut view = View::new();
-                // A subagent's work shows each call, whatever the session's verbosity.
-                view.verbosity = match self.main_view_ref().verbosity {
-                    Verbosity::Minimal => Verbosity::Normal,
-                    other => other,
-                };
+                view.verbosity = self.main_view_ref().verbosity;
                 view.clear();
                 view.notice(
                     Level::Info,

@@ -36,6 +36,15 @@ impl Transcript {
             *self = Self::default();
         }
         for item in view.take_committed() {
+            if let Some(id) = item.command_id()
+                && let Some(at) = self.items.iter().rposition(|i| i.command_id() == Some(id))
+            {
+                self.items[at] = item;
+                if at < self.starts.len() {
+                    self.redraw(at);
+                }
+                continue;
+            }
             // A record about the same thing as the latest item replaces it: turning a server off and on again
             // leaves one line.
             if let (
@@ -234,12 +243,26 @@ impl Transcript {
         self.bottom = (self.rows.len() + live.len()).saturating_sub(height);
         self.top = self.top.filter(|&top| top < self.bottom);
         let top = self.top.unwrap_or(self.bottom);
-        let visible = self.rows[top.min(self.rows.len())..]
+        let mut visible = self.rows[top.min(self.rows.len())..]
             .iter()
             .chain(live.iter().skip(top.saturating_sub(self.rows.len())))
             .take(height)
             .cloned()
             .collect::<Vec<_>>();
+        let first = self.starts.partition_point(|start| start + 1 < top);
+        for (i, start) in self.starts.iter().enumerate().skip(first) {
+            let Some(row) = visible.get_mut(start + 1 - top) else {
+                break;
+            };
+            if !self.opened.contains(&i)
+                && let Some(mut head) = self.items[i].timed_command_head(self.width)
+            {
+                if self.selected == Some(i) {
+                    super::block::highlight(&mut head, super::theme::theme());
+                }
+                *row = head;
+            }
+        }
         f.render_widget(Paragraph::new(visible), conversation_area(area));
     }
 
@@ -358,6 +381,65 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["exa · off", "fs · off"]);
+    }
+
+    #[test]
+    fn polls_update_the_original_command_even_across_an_exit_notification() {
+        let mut view = View::new();
+        let mut transcript = Transcript::default();
+        let call = |view: &mut View, id: &str, name: &str, input, output: &str| {
+            view.apply(&Event::ActionStarted {
+                turn: "t".into(),
+                call_id: id.into(),
+                name: name.into(),
+                input,
+            });
+            view.apply(&Event::ActionResult {
+                turn: "t".into(),
+                call_id: id.into(),
+                name: name.into(),
+                output: output.into(),
+                is_error: false,
+            });
+        };
+        call(
+            &mut view,
+            "cmd",
+            "exec_command",
+            serde_json::json!({"cmd":"build"}),
+            "Process running with session ID 2\nOutput:\nstart\n",
+        );
+        view.push(Item::answer("Meanwhile."));
+        transcript.update(&mut view, 60);
+        assert!(view.command_exit(2, 1, Vec::new()));
+        for (id, report) in [
+            (
+                "poll1",
+                "Process running with session ID 2\nOutput:\nchecking\n",
+            ),
+            (
+                "poll2",
+                "Process exited with code 1\nOutput:\nbuild failed\n",
+            ),
+        ] {
+            call(
+                &mut view,
+                id,
+                "write_stdin",
+                serde_json::json!({"session_id":2,"chars":""}),
+                report,
+            );
+            transcript.update(&mut view, 60);
+            assert_eq!(transcript.items.len(), 2);
+            assert_eq!(transcript.items[1], Item::answer("Meanwhile."));
+            assert!(transcript.rows[1].to_string().contains("exit 1"));
+        }
+        let lines: Vec<_> = transcript
+            .rows
+            .iter()
+            .map(|row| row.to_string().trim_end().to_owned())
+            .collect();
+        assert_eq!(lines[2..5], ["▎ start", "▎ checking", "▎ build failed"]);
     }
 
     #[test]

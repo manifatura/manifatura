@@ -85,7 +85,7 @@ pub(crate) struct Config {
     pub(crate) themes: crate::ui::theme::Themes,
     /// Start with the sidebar open (Ctrl-B toggles it).
     pub(crate) sidebar: Option<bool>,
-    /// How much of each call the scrollback shows: `minimal` (the default), `normal` or `verbose`.
+    /// How much of each call the scrollback shows: `normal` (the default) or `verbose`.
     pub(crate) verbosity: Option<crate::ui::Verbosity>,
     /// Other agents' folders to read too: `claude` reads `.claude/skills` and `~/.claude/skills`.
     #[serde(default)]

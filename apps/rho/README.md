@@ -87,7 +87,7 @@ effort = "medium"         # and on this effort, when the model has it
 mouse = true              # wheel scrolls the transcript; false leaves the mouse to the terminal
 theme = "dark"            # charcoal, dark, light, terminal or one below; unset: dark or light for the terminal
 sidebar = false           # start with the sidebar open (Ctrl-B toggles it)
-verbosity = "minimal"     # minimal, normal or verbose: how much of each call shows (/verbosity)
+verbosity = "normal"      # normal (default) or verbose: how much of each call shows (/verbosity)
 compat = ["claude"]       # also read .claude/skills and ~/.claude/skills
 skill_dirs = ["~/shared/skills", "/opt/team/skills"]  # additional folders containing <name>/SKILL.md
 
@@ -177,9 +177,13 @@ it and draws the conversation again:
 
 | Level | Shows |
 | --- | --- |
-| `minimal` (default) | the replies, and a block for each turn's calls: `worked  8 calls · edited 2 files +40 −5 · 1 subagent · 2m 10s` |
-| `normal` | the first diff hunk per edited file (up to 24 rows), a failed command's last lines, a subagent's report in three lines |
+| `normal` (default) | grouped exploration counts, the first diff hunk per file (up to 24 rows), one row per command with up to three diagnostic lines on failure, and up to three lines per subagent report |
 | `verbose` | each call with its output, up to 200 lines, a subagent's whole report and every call it made |
+
+In `normal`, reads and searches show their target while running, then collapse to one `explored` row. Select it and
+press Enter to see the paths and queries. Failed calls stay visible. Waiting for background output updates the
+original command row; typing into a command or interrupting it gets a separate entry. Thinking shows only while
+the model is working.
 
 Each edited file has its own card. With at least 156 columns inside the card, updates show old and new code side by side,
 with aligned line numbers and up to three lines of context. Narrow cards use a unified diff. New and deleted files use

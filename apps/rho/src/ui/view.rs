@@ -8,7 +8,7 @@
 
 mod patch;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -45,8 +45,6 @@ pub(crate) enum Item {
     /// Reads and searches made back to back.
     Explored(Vec<Arc<ToolOutput>>),
     Notice(Level, String),
-    /// What a turn's calls came to, in a line, when minimal.
-    Summary(String),
     /// What an action you took came to: `connect` · `OpenAI · ChatGPT plan`, with a note on the right.
     Record {
         kind: String,
@@ -101,6 +99,11 @@ pub(crate) struct ToolOutput {
     details: Details,
     /// How much of it the scrollback shows.
     verbosity: Verbosity,
+    /// Original exec call id, shared by in-place updates to a background command.
+    command_id: Option<String>,
+    command_started: Option<Instant>,
+    /// Last output available when a background exit arrives before its final poll.
+    exit_tail: Vec<String>,
 }
 
 /// Whether a call only looks: reads and searches, which the transcript groups.
@@ -116,6 +119,10 @@ enum Details {
     #[default]
     None,
     Patch(Vec<patch::FileEdit>),
+    Stdin {
+        session: u32,
+        wait: bool,
+    },
     Plan(Vec<(String, Style)>),
 }
 
@@ -126,10 +133,8 @@ const FULL_LINES: usize = 200;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Verbosity {
-    /// The replies, and a line for each turn's calls.
-    #[default]
-    Minimal,
     /// A line for each call, with a command's last lines, an edit's first changes, a subagent's last calls.
+    #[default]
     Normal,
     /// Each call with its output.
     Verbose,
@@ -137,16 +142,11 @@ pub(crate) enum Verbosity {
 
 impl Verbosity {
     /// The levels, by name, and what each shows.
-    pub(crate) const ALL: [(Verbosity, &'static str, &'static str); 3] = [
-        (
-            Verbosity::Minimal,
-            "minimal",
-            "the replies, and a line for each turn's calls",
-        ),
+    pub(crate) const ALL: [(Verbosity, &'static str, &'static str); 2] = [
         (
             Verbosity::Normal,
             "normal",
-            "a line for each call: a command's last lines, an edit's first changes",
+            "grouped exploration, edit previews, commands and failures",
         ),
         (
             Verbosity::Verbose,
@@ -156,10 +156,10 @@ impl Verbosity {
     ];
 
     pub(crate) fn name(self) -> &'static str {
-        Self::ALL
-            .iter()
-            .find(|(level, _, _)| *level == self)
-            .map_or("minimal", |(_, name, _)| name)
+        match self {
+            Self::Normal => "normal",
+            Self::Verbose => "verbose",
+        }
     }
 
     pub(crate) fn parse(name: &str) -> Option<Self> {
@@ -167,52 +167,6 @@ impl Verbosity {
             .iter()
             .find(|(_, n, _)| *n == name)
             .map(|(level, _, _)| *level)
-    }
-}
-
-/// What a turn's calls came to, for its line when minimal.
-#[derive(Debug, Default)]
-struct Tally {
-    calls: usize,
-    failed: usize,
-    subagents: usize,
-    files: std::collections::BTreeSet<String>,
-    added: usize,
-    removed: usize,
-}
-
-impl Tally {
-    /// The line: `8 calls · edited 2 files +40 −5 · 1 subagent · 1 failed · 2m 10s`; `None` without calls.
-    fn line(&self, seconds: Option<u64>) -> Option<String> {
-        if self.calls == 0 {
-            return None;
-        }
-        let plural = |n: usize, one: &str| match n {
-            1 => format!("1 {one}"),
-            n => format!("{n} {one}s"),
-        };
-        let mut parts = vec![plural(self.calls - self.subagents, "call")];
-        if self.calls == self.subagents {
-            parts.clear();
-        }
-        if !self.files.is_empty() {
-            parts.push(format!(
-                "edited {} +{} −{}",
-                plural(self.files.len(), "file"),
-                self.added,
-                self.removed
-            ));
-        }
-        if self.subagents > 0 {
-            parts.push(plural(self.subagents, "subagent"));
-        }
-        if self.failed > 0 {
-            parts.push(format!("{} failed", self.failed));
-        }
-        if let Some(seconds) = seconds {
-            parts.push(duration(seconds));
-        }
-        Some(parts.join(" · "))
     }
 }
 
@@ -321,10 +275,23 @@ impl ToolOutput {
             }
             "exec_command" | "write_stdin" if verbose => body = self.full(inner),
             "exec_command" | "write_stdin" => {
-                if failed || self.is_error || self.background() {
-                    let style = if failed { error() } else { dim() };
-                    for line in exec_tail(&self.output) {
-                        body.push(Line::styled(clip(&line, inner), style));
+                if failed || self.is_error {
+                    let mut tail = if self.exit_tail.is_empty() {
+                        exec_tail(&self.output)
+                    } else {
+                        self.exit_tail.clone()
+                    };
+                    if tail.is_empty() && self.is_error {
+                        tail.extend(
+                            self.output
+                                .lines()
+                                .filter(|l| !l.is_empty())
+                                .take(TAIL_LINES)
+                                .map(str::to_owned),
+                        );
+                    }
+                    for line in tail {
+                        body.push(Line::styled(clip(&line, inner), error()));
                     }
                 }
             }
@@ -344,17 +311,11 @@ impl ToolOutput {
     /// Whether the call left a command running in the background.
     fn background(&self) -> bool {
         matches!(self.name.as_str(), "exec_command" | "write_stdin")
-            && self.output.contains("Process running with session ID ")
+            && exec_session(&self.output).is_some()
     }
 
     /// The facts on the block's first row, and whether they say it failed (a command's exit code).
     fn facts(&self) -> (String, bool) {
-        let lines: Vec<&str> = self
-            .output
-            .lines()
-            .map(str::trim_end)
-            .filter(|line| !line.trim().is_empty())
-            .collect();
         if self.subagent {
             // A replayed subagent may not know its calls.
             let calls = match self.children.len() {
@@ -372,11 +333,29 @@ impl ToolOutput {
         if self.is_error {
             return (String::new(), false);
         }
+        if self.verbosity == Verbosity::Normal
+            && let Some(start) = self.command_started
+            && let Some(id) = exec_session(&self.output)
+        {
+            return (
+                format!(
+                    "task {id} · background · {}",
+                    duration(start.elapsed().as_secs())
+                ),
+                false,
+            );
+        }
         match self.name.as_str() {
-            "exec_command" | "write_stdin" => return exec_facts(&self.output),
+            "exec_command" | "write_stdin" => return exec_facts(&self.output, self.verbosity),
             "apply_patch" | "update_plan" => return (String::new(), false),
             _ => {}
         }
+        let lines: Vec<_> = self
+            .output
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .collect();
         if mcp_name(&self.name).is_some() {
             return (mcp_result(&lines), false);
         }
@@ -528,6 +507,7 @@ fn explored(
     running: &[&Running],
     width: usize,
     live: bool,
+    expanded: bool,
 ) -> Vec<Line<'static>> {
     let theme = theme();
     let inner = block::inner(width);
@@ -538,13 +518,22 @@ fn explored(
     let lines_of = |c: &ToolOutput| c.output.lines().filter(|l| !l.trim().is_empty()).count();
 
     let mut body = Vec::new();
-    let mut read: Vec<&str> = Vec::new();
-    let mut missing: Vec<&str> = Vec::new();
+    let mut read = BTreeSet::new();
+    let mut missing = BTreeSet::new();
     let (mut finds, mut searches) = (0, 0);
     for run in
         calls.chunk_by(|a, b| a.name == "read" && b.name == "read" && a.missed() == b.missed())
     {
         let first = &run[0];
+        match first.name.as_str() {
+            "read" if first.missed() => missing.extend(run.iter().map(|c| &c.summary)),
+            "read" => read.extend(run.iter().map(|c| &c.summary)),
+            "glob" => finds += 1,
+            _ => searches += 1,
+        }
+        if !verbose && !expanded {
+            continue;
+        }
         let mut paths: Vec<&str> = Vec::new();
         for call in run {
             if !paths.contains(&call.summary.as_str()) {
@@ -552,12 +541,6 @@ fn explored(
             }
         }
         let row = if first.missed() {
-            missing.extend(
-                paths
-                    .iter()
-                    .filter(|p| !missing.contains(p))
-                    .collect::<Vec<_>>(),
-            );
             look_row(
                 Span::styled("read", dim()),
                 |room| path_list(&paths, true, room),
@@ -565,12 +548,6 @@ fn explored(
                 inner,
             )
         } else if first.name == "read" {
-            read.extend(
-                paths
-                    .iter()
-                    .filter(|p| !read.contains(p))
-                    .collect::<Vec<_>>(),
-            );
             let total: usize = run.iter().map(|c| lines_of(c)).sum();
             look_row(
                 label("read"),
@@ -579,10 +556,6 @@ fn explored(
                 inner,
             )
         } else {
-            match first.name.as_str() {
-                "glob" => finds += 1,
-                _ => searches += 1,
-            }
             look_row(
                 label(&first.name),
                 |_| pattern_spans(&first.summary, &first.scope),
@@ -621,7 +594,7 @@ fn explored(
     if !missing.is_empty() {
         facts.push(format!("{} not found", missing.len()));
     }
-    let (word, status) = match live {
+    let (word, status) = match live && (verbose || !running.is_empty()) {
         true => ("exploring", Status::Running),
         false => ("explored", Status::Done),
     };
@@ -632,10 +605,8 @@ fn explored(
         .lines(width)
 }
 
-/// What a command's report (`exec_command`, `write_stdin`) says: its exit code and output size, or
-/// that it keeps running.
 /// How many of a command's last lines of output show under it.
-const TAIL_LINES: usize = 3;
+pub(super) const TAIL_LINES: usize = 3;
 
 /// A command's output lines that are not blank, as the terminal last left each.
 fn exec_lines(report: &str) -> Vec<String> {
@@ -682,13 +653,46 @@ fn mcp_result(lines: &[&str]) -> String {
 
 /// A command's facts: how much output, its exit code when it failed, or the task it left running; and whether it
 /// failed.
-fn exec_facts(report: &str) -> (String, bool) {
+fn exec_header(report: &str) -> &str {
+    report
+        .split_once("Output:\n")
+        .map_or(report, |(header, _)| header)
+}
+
+fn exec_session(report: &str) -> Option<u32> {
+    exec_header(report).lines().find_map(|line| {
+        line.strip_prefix("Process running with session ID ")?
+            .trim()
+            .parse()
+            .ok()
+    })
+}
+
+fn exec_exit(report: &str) -> Option<i32> {
+    exec_header(report).lines().find_map(|line| {
+        line.strip_prefix("Process exited with code ")?
+            .trim()
+            .parse()
+            .ok()
+    })
+}
+
+fn exec_facts(report: &str, verbosity: Verbosity) -> (String, bool) {
+    if verbosity == Verbosity::Normal
+        && let Some(code) = exec_exit(report)
+    {
+        return if code == 0 {
+            (String::new(), false)
+        } else {
+            (format!("exit {code}"), true)
+        };
+    }
     let size = match exec_lines(report).len() {
         0 => "no output".to_owned(),
         1 => "1 line".to_owned(),
         n => format!("{n} lines"),
     };
-    for line in report.lines() {
+    for line in exec_header(report).lines() {
         if let Some(code) = line.strip_prefix("Process exited with code ") {
             return match code.trim() {
                 "0" => (size, false),
@@ -713,6 +717,13 @@ fn join(head: String, tail: &str) -> String {
 /// Lines to show under a call, from its input: a patch's changed lines, a plan's steps.
 fn tool_details(name: &str, input: &Value) -> Details {
     match name {
+        "write_stdin" => input["session_id"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map_or(Details::None, |session| Details::Stdin {
+                session,
+                wait: input["chars"].as_str().unwrap_or("").is_empty(),
+            }),
         "apply_patch" => Details::Patch(patch::files(input["input"].as_str().unwrap_or_default())),
         "update_plan" => Details::Plan(
             plan_steps(input)
@@ -810,6 +821,19 @@ fn grey() -> Color {
 }
 
 impl Item {
+    pub(super) fn command_id(&self) -> Option<&str> {
+        match self {
+            Item::Tool(tool) => tool.command_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Only the heading of an ongoing background command changes between events.
+    pub(super) fn timed_command_head(&self, width: usize) -> Option<Line<'static>> {
+        let Item::Tool(tool) = self else { return None };
+        tool.command_started?;
+        tool.block(width).lines(width).into_iter().next()
+    }
     /// Whether it is a plan's block, which a later one in the same turn replaces.
     pub(crate) fn is_plan(&self) -> bool {
         matches!(self, Item::Tool(tool) if tool.name == "update_plan" && !tool.is_error)
@@ -833,9 +857,9 @@ impl Item {
         };
         match self {
             Item::Tool(tool) => Item::Tool(verbose(tool)).lines(width),
-            Item::Explored(calls) => {
-                Item::Explored(calls.iter().map(verbose).collect()).lines(width)
-            }
+            Item::Explored(calls) => std::iter::once(Line::default())
+                .chain(explored(calls, &[], width, false, true))
+                .collect(),
             Item::Reasoning { text, seconds } => {
                 let body = plain(text.trim(), block::inner(width), dim());
                 let mut out = vec![Line::default()];
@@ -937,12 +961,7 @@ impl Item {
                 );
             }
             Item::Tool(tool) => out.extend(tool.lines(width)),
-            Item::Explored(calls) => out.extend(explored(calls, &[], width, false)),
-            Item::Summary(text) => out.extend(
-                Block::new("worked", grey(), vec![Span::raw(text.clone())])
-                    .status(Status::Done)
-                    .lines(width),
-            ),
+            Item::Explored(calls) => out.extend(explored(calls, &[], width, false, false)),
             Item::Record { kind, text, note } => out.extend(
                 Block::new(kind, grey(), vec![Span::raw(text.clone())])
                     .facts(note.clone())
@@ -1193,7 +1212,7 @@ pub(crate) struct View {
     reasoning: String,
     thinking_since: Option<Instant>,
     running: Vec<Running>,
-    tools: Vec<Arc<ToolOutput>>,
+    commands: BTreeMap<u32, Arc<ToolOutput>>,
     /// Reads and searches finished back to back, shown live until something else comes.
     exploring: Vec<Arc<ToolOutput>>,
     /// Whether the message streaming now is an update rather than the answer, whether its first paragraph is
@@ -1210,9 +1229,8 @@ pub(crate) struct View {
     pub(crate) activity: Activity,
     /// When the turn started.
     pub(crate) since: Option<Instant>,
-    /// How much of each call the scrollback shows, and what the turn's calls came to so far.
+    /// How much of each call the scrollback shows.
     pub(crate) verbosity: Verbosity,
-    tally: Tally,
     /// Whether this turn showed a plan, which the transcript keeps as one block, brought up to date.
     planned: bool,
 }
@@ -1226,7 +1244,7 @@ impl View {
             reasoning: String::new(),
             thinking_since: None,
             running: Vec::new(),
-            tools: Vec::new(),
+            commands: BTreeMap::new(),
             exploring: Vec::new(),
             update: false,
             opened: false,
@@ -1238,18 +1256,7 @@ impl View {
             since: None,
             // The app sets its own; a subagent's view shows each call.
             verbosity: Verbosity::Normal,
-            tally: Tally::default(),
             planned: false,
-        }
-    }
-
-    /// The turn's line when minimal, once it has had calls; the tally starts again.
-    fn sum_up(&mut self, seconds: Option<u64>) {
-        let tally = std::mem::take(&mut self.tally);
-        if self.verbosity == Verbosity::Minimal
-            && let Some(line) = tally.line(seconds)
-        {
-            self.push(Item::Summary(line));
         }
     }
 
@@ -1259,6 +1266,16 @@ impl View {
 
     /// Adds a finished item, after the reads and searches before it.
     pub(crate) fn push(&mut self, item: Item) {
+        // During replay several polls can arrive before the transcript drains the queue.
+        if let Some(id) = item.command_id()
+            && let Some(command) = self
+                .committed
+                .iter_mut()
+                .rfind(|c| c.command_id() == Some(id))
+        {
+            *command = item;
+            return;
+        }
         self.flush_explored();
         self.committed.push(item);
     }
@@ -1280,7 +1297,7 @@ impl View {
                 changed = true;
             }
         }
-        if !changed || !self.planned || self.verbosity == Verbosity::Minimal {
+        if !changed || !self.planned {
             return;
         }
         let steps: Vec<Value> = self
@@ -1321,9 +1338,6 @@ impl View {
 
     fn count_changes(&mut self, changes: Vec<(String, usize, usize)>) {
         for (file, added, removed) in changes {
-            self.tally.files.insert(file.clone());
-            self.tally.added += added;
-            self.tally.removed += removed;
             let entry = self.changes.entry(file).or_default();
             entry.0 += added;
             entry.1 += removed;
@@ -1337,9 +1351,8 @@ impl View {
     /// Wipes the transcript: the scrollback is cleared before the next items are written.
     pub(crate) fn clear(&mut self) {
         self.committed.clear();
-        self.tools.clear();
+        self.commands.clear();
         self.exploring.clear();
-        self.tally = Tally::default();
         self.plan.clear();
         self.changes.clear();
         self.cleared = true;
@@ -1392,24 +1405,87 @@ impl View {
         std::mem::take(&mut self.committed)
     }
 
-    fn finish_tool(&mut self, mut tool: ToolOutput) {
-        self.tally.calls += 1;
-        self.tally.failed += usize::from(tool.is_error && !tool.missed());
-        self.tally.subagents += usize::from(tool.subagent);
+    fn finish_tool(&mut self, call_id: &str, mut tool: ToolOutput) {
         tool.verbosity = self.verbosity;
         self.planned |= tool.name == "update_plan" && !tool.is_error;
-        let looked = looks(&tool.name) && (!tool.is_error || tool.missed()) && !tool.subagent;
-        let tool = Arc::new(tool);
-        self.tools.push(tool.clone());
-        // Minimal leaves calls out of the scrollback: the turn's line sums them up.
-        if self.verbosity == Verbosity::Minimal {
-            return;
+        if self.verbosity == Verbosity::Normal && !tool.is_error {
+            if tool.name == "exec_command"
+                && let Some(session) = exec_session(&tool.output)
+            {
+                tool.command_id = Some(call_id.to_owned());
+                let command = Arc::new(tool);
+                self.commands.insert(session, command.clone());
+                self.push(Item::Tool(command));
+                return;
+            }
+            if let Details::Stdin { session, wait } = tool.details
+                && self.update_command(session, &tool.output)
+                && wait
+            {
+                return;
+            }
         }
+        tool.command_started = None;
+        let looked = looks(&tool.name)
+            && (!tool.is_error || (self.verbosity == Verbosity::Verbose && tool.missed()))
+            && !tool.subagent;
+        let tool = Arc::new(tool);
         if looked {
             self.exploring.push(tool);
         } else {
             self.push(Item::Tool(tool));
         }
+    }
+
+    /// Fold a poll into its command. Preserve earlier chunks for Enter and for the final diagnostic.
+    fn update_command(&mut self, session: u32, report: &str) -> bool {
+        let Some((header, chunk)) = report.split_once("Output:\n") else {
+            return false;
+        };
+        let Some(command) = self.commands.get_mut(&session) else {
+            return false;
+        };
+        if chunk.is_empty() && exec_session(header) == Some(session) {
+            return true;
+        }
+        let cmd = Arc::make_mut(command);
+        let (previous, body) = cmd.output.split_once("Output:\n").unwrap_or(("", ""));
+        // An exit notification can arrive before the last read of the process output.
+        let header = if exec_exit(previous).is_some() && exec_session(header).is_some() {
+            previous
+        } else {
+            header
+        };
+        cmd.output = format!("{header}Output:\n{body}{chunk}");
+        if exec_exit(report).is_some() {
+            cmd.command_started = None;
+        }
+        let item = Item::Tool(command.clone());
+        if exec_exit(report).is_some() {
+            self.commands.remove(&session);
+        }
+        self.push(item);
+        true
+    }
+
+    pub(super) fn command_exit(&mut self, session: u32, code: i32, tail: Vec<String>) -> bool {
+        if self.verbosity != Verbosity::Normal {
+            return false;
+        }
+        let Some(command) = self.commands.get_mut(&session) else {
+            return false;
+        };
+        let cmd = Arc::make_mut(command);
+        cmd.exit_tail = tail;
+        cmd.command_started = None;
+        let body = cmd
+            .output
+            .split_once("Output:\n")
+            .map_or("", |(_, body)| body);
+        cmd.output = format!("Process exited with code {code}\nOutput:\n{body}");
+        let item = Item::Tool(command.clone());
+        self.push(item);
+        true
     }
 
     pub(crate) fn running_label(&self) -> String {
@@ -1446,9 +1522,18 @@ impl View {
             .iter()
             .partition(|call| looks(&call.name) && !call.subagent);
         if !self.exploring.is_empty() || !looking.is_empty() {
-            out.extend(explored(&self.exploring, &looking, width, true));
+            out.extend(explored(&self.exploring, &looking, width, true, false));
         }
         for call in others {
+            if self.verbosity == Verbosity::Normal
+                && let Details::Stdin {
+                    session,
+                    wait: true,
+                } = call.details
+                && self.commands.contains_key(&session)
+            {
+                continue;
+            }
             if !out.is_empty() {
                 out.push(Line::default());
             }
@@ -1480,7 +1565,7 @@ impl View {
             .thinking_since
             .take()
             .map(|since| since.elapsed().as_secs());
-        if !reasoning.trim().is_empty() {
+        if self.verbosity == Verbosity::Verbose && !reasoning.trim().is_empty() {
             self.push(Item::Reasoning {
                 text: reasoning.trim().to_owned(),
                 seconds,
@@ -1538,20 +1623,31 @@ impl View {
         messages: &[Message],
         subagent_calls: &mut std::collections::HashMap<String, Vec<String>>,
     ) {
-        self.tools.clear();
+        self.commands.clear();
         self.exploring.clear();
         let mut calls = std::collections::HashMap::new();
         let mut calls_input = std::collections::HashMap::new();
         for message in messages {
-            if message.role == Role::User {
-                self.tools.clear();
-                self.sum_up(None);
-            }
             for content in &message.content {
                 match (message.role, content) {
-                    (Role::User, Content::Text { text, .. }) => self.push(Item::User(typed(text))),
+                    (Role::System, Content::Text { text, .. }) => {
+                        // Exec records this note when a command exits before its final poll.
+                        if let Some(note) = text.strip_prefix("Background command ")
+                            && let Some((id, rest)) = note.split_once(" (`")
+                            && let Some((_, result)) = rest.rsplit_once("`) exited with code ")
+                            && let Some((code, _)) = result.split_once(". Call write_stdin ")
+                            && let (Ok(id), Ok(code)) = (id.parse(), code.parse())
+                        {
+                            self.command_exit(id, code, Vec::new());
+                        }
+                    }
+                    (Role::User, Content::Text { text, .. })
+                        if text != super::WAKE || self.verbosity == Verbosity::Verbose =>
+                    {
+                        self.push(Item::User(typed(text)))
+                    }
                     (Role::Assistant, Content::Thinking { text, .. })
-                        if !text.trim().is_empty() =>
+                        if self.verbosity == Verbosity::Verbose && !text.trim().is_empty() =>
                     {
                         self.push(Item::Reasoning {
                             text: text.trim().to_owned(),
@@ -1622,14 +1718,13 @@ impl View {
                             details,
                             ..Default::default()
                         };
-                        self.finish_tool(tool);
+                        self.finish_tool(call_id, tool);
                     }
                     _ => {}
                 }
             }
         }
         self.flush_explored();
-        self.sum_up(None);
     }
 
     pub(crate) fn apply(&mut self, event: &Event) {
@@ -1637,8 +1732,6 @@ impl View {
             Event::TurnStarted { .. } => {
                 self.activity = Activity::Thinking;
                 self.since = Some(Instant::now());
-                self.tools.clear();
-                self.tally = Tally::default();
                 self.planned = false;
             }
             Event::StepStarted { .. } => {
@@ -1740,12 +1833,15 @@ impl View {
                         .subagent
                         .then(|| running.started.elapsed().as_secs());
                     tool.children = running.children;
+                    if tool.name == "exec_command" {
+                        tool.command_started = Some(running.started);
+                    }
                     tool.details = running.details;
                     if !*is_error {
                         self.count_changes(running.changes);
                     }
                 }
-                self.finish_tool(tool);
+                self.finish_tool(call_id, tool);
                 self.activity = match self.running.is_empty() {
                     true => Activity::Thinking,
                     false => Activity::Running,
@@ -1772,7 +1868,6 @@ impl View {
                 if *outcome == Outcome::Completed {
                     self.finish_plan();
                 }
-                self.sum_up(self.since.map(|since| since.elapsed().as_secs()));
                 self.running.clear();
                 self.activity = Activity::Idle;
                 self.since = None;
@@ -1801,7 +1896,11 @@ impl View {
                 .rev()
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
-                .take(max.saturating_sub(1))
+                .take(if self.verbosity == Verbosity::Verbose {
+                    max.saturating_sub(1)
+                } else {
+                    0
+                })
                 .collect();
             let body = tail
                 .into_iter()
@@ -2039,26 +2138,20 @@ mod tests {
         let report =
             "Chunk ID: a\nWall time: 0.1 seconds\nProcess exited with code 2\nOutput:\nerror: no\n";
         let lines = finished("exec_command", json!({"cmd": "cargo test"}), report);
-        assert_eq!(
-            lines,
-            ["", "▎ run cargo test exit 2 · 1 line ✗", "▎ error: no"]
-        );
+        assert_eq!(lines, ["", "▎ run cargo test exit 2 ✗", "▎ error: no"]);
         let report = "Chunk ID: a\nWall time: 10 seconds\nProcess running with session ID 3\nOutput:\nready\n";
         let input = json!({"cmd": "npm run dev", "sandbox_permissions": "require_escalated"});
         let lines = finished("exec_command", input, report);
         assert_eq!(
             lines[1..],
-            [
-                "▎ run npm run dev (outside the sandbox) task 3 · background ⠋",
-                "▎ ready"
-            ]
+            ["▎ run npm run dev (outside the sandbox) task 3 · background · 0s ⠋"]
         );
         let lines = finished(
             "write_stdin",
             json!({"session_id": 3, "chars": "\u{3}"}),
             "Process exited with code 130\nOutput:\n",
         );
-        assert_eq!(lines[1], "▎ input interrupt 3 exit 130 · no output ✗");
+        assert_eq!(lines[1], "▎ input interrupt 3 exit 130 ✗");
     }
 
     #[test]
@@ -2361,8 +2454,9 @@ mod tests {
         assert!(matches!(&items[1], Item::Explored(calls) if calls[0].summary == "fn main"));
         assert_eq!(items[2], Item::Notice(Level::Error, "error: boom".into()));
         assert!(!view.is_busy());
+        assert_eq!(squash(&items[1].lines(60)), ["", "▎ explored 1 search ✓"]);
         assert_eq!(
-            squash(&items[1].lines(60)),
+            squash(&items[1].open_lines(60)),
             ["", "▎ explored 1 search ✓", "▎ search fn main 2 matches"]
         );
     }
@@ -2370,6 +2464,7 @@ mod tests {
     #[test]
     fn replies_reach_the_scrollback_as_they_stream() {
         let mut view = View::new();
+        view.verbosity = Verbosity::Verbose;
         let turn = "t".to_owned();
         let delta = |view: &mut View, text: &str, reasoning: bool| {
             let text = text.to_owned();
@@ -2502,11 +2597,7 @@ mod tests {
         assert!(view.take_committed().is_empty());
         assert_eq!(
             squash(&view.running_lines(60)),
-            [
-                "▎ exploring 1 file · 1 search ⠋",
-                "▎ search fn main 2 matches",
-                "▎ read src/main.rs 2 lines"
-            ]
+            ["▎ explored 1 file · 1 search ✓"]
         );
         view.apply(&Event::ActionStarted {
             turn: turn.clone(),
@@ -2569,18 +2660,15 @@ mod tests {
         assert_eq!(
             squash(&view.running_lines(100)),
             [
-                "▎ exploring 2 files · 1 search · 1 not found ⠋",
-                "▎ read AGENTS.md not found",
-                "▎ read src/a.rs 3 lines",
-                "▎ search ^ fn main in src (*.rs) 1 match",
-                "▎ read src/b.rs 1 line",
+                "▎ exploring 2 files · 1 search ⠋",
                 "▎ find **/*.md in docs …",
             ]
         );
-        // The model's hint never shows, and a miss is not counted as a failure.
-        let all: String = squash(&view.running_lines(100)).join("\n");
-        assert!(!all.contains("use glob"));
-        assert_eq!(view.tally.failed, 0);
+        assert!(
+            squash(&view.take_committed()[0].lines(100))
+                .iter()
+                .any(|line| line.contains("file not found"))
+        );
     }
 
     #[test]
@@ -2594,6 +2682,8 @@ mod tests {
             turn: "t".into(),
             text,
         });
+        assert_eq!(view.live_lines(80, 20).len(), 1);
+        view.verbosity = Verbosity::Verbose;
         assert_eq!(view.live_lines(80, 20).len(), 13);
         assert_eq!(
             squash(&view.live_lines(80, 3)),
@@ -2631,26 +2721,11 @@ mod tests {
     }
 
     #[test]
-    fn a_turns_line_counts_its_calls_edits_and_subagents() {
-        let mut tally = Tally::default();
-        assert_eq!(tally.line(Some(3)), None);
-        tally.calls = 8;
-        tally.subagents = 1;
-        tally.failed = 1;
-        tally.files = ["a.rs".to_owned(), "b.rs".to_owned()].into();
-        (tally.added, tally.removed) = (40, 5);
-        assert_eq!(
-            tally.line(Some(130)).as_deref(),
-            Some("7 calls · edited 2 files +40 −5 · 1 subagent · 1 failed · 2m 10s")
-        );
-        let only_a_subagent = Tally {
-            calls: 1,
-            subagents: 1,
-            ..Tally::default()
-        };
-        assert_eq!(only_a_subagent.line(None).as_deref(), Some("1 subagent"));
+    fn normal_is_the_default_and_minimal_is_not_a_setting() {
+        assert_eq!(Verbosity::default(), Verbosity::Normal);
         assert_eq!(Verbosity::parse("verbose"), Some(Verbosity::Verbose));
-        assert_eq!(Verbosity::Minimal.name(), "minimal");
+        assert_eq!(Verbosity::parse("minimal"), None);
+        assert!(serde_json::from_value::<Verbosity>(json!("minimal")).is_err());
     }
 
     #[test]
@@ -2679,12 +2754,27 @@ mod tests {
                       test c ... ok\ntest result: ok";
         let messages = [
             Message::user("run the tests"),
+            Message::new(
+                Role::Assistant,
+                vec![Content::Thinking {
+                    text: "Check the build".into(),
+                    signature: None,
+                }],
+            ),
             call(
                 "c1",
                 "exec_command",
                 serde_json::json!({"cmd": "cargo test"}),
             ),
-            result("c1", output),
+            result(
+                "c1",
+                "Process running with session ID 3\nOutput:\nstarting\n",
+            ),
+            Message::system_note(
+                "Background command 3 (`cargo test`) exited with code 0. Call write_stdin with session_id 3 to read the rest of its output.",
+            ),
+            call("poll", "write_stdin", json!({"session_id":3})),
+            result("poll", output),
             call("c2", "grep", serde_json::json!({"pattern": "fn main"})),
             result("c2", "src/main.rs:1:fn main() {}"),
             Message::assistant("All pass."),
@@ -2698,20 +2788,6 @@ mod tests {
                 .flat_map(|item| squash(&item.lines(80)))
                 .collect::<Vec<_>>()
         };
-        // Minimal: the reply, and a line for the turn's calls.
-        let minimal = shown(Verbosity::Minimal);
-        assert!(
-            !minimal.iter().any(|l| l.contains("cargo test")),
-            "{minimal:?}"
-        );
-        assert!(
-            minimal.iter().any(|l| l == "▎ worked 2 calls ✓"),
-            "{minimal:?}"
-        );
-        assert!(
-            minimal.iter().any(|l| l.contains("All pass.")),
-            "{minimal:?}"
-        );
         // Normal: a block for each call; a command that passed folds to its first row.
         let normal = shown(Verbosity::Normal);
         assert!(
@@ -2719,13 +2795,24 @@ mod tests {
             "{normal:?}"
         );
         assert!(
-            normal.iter().any(|l| l == "▎ run cargo test 5 lines ✓"),
+            normal.iter().any(|l| l == "▎ run cargo test ✓"),
             "{normal:?}"
         );
         assert!(!normal.iter().any(|l| l.contains("worked")), "{normal:?}");
+        assert_eq!(
+            normal.iter().filter(|l| l.contains("cargo test")).count(),
+            1
+        );
+        assert!(
+            !normal
+                .iter()
+                .any(|l| l.contains("wait for") || l.contains("Check the build"))
+        );
         // Verbose: each call's output whole, the search's too.
         let full = shown(Verbosity::Verbose);
         assert!(full.iter().any(|l| l == "▎ test a ... ok"), "{full:?}");
+        assert!(full.iter().any(|l| l.contains("wait for 3")));
+        assert!(full.iter().any(|l| l.contains("Check the build")));
         assert!(
             full.iter().any(|l| l.starts_with("▎ search fn main")),
             "{full:?}"

@@ -119,7 +119,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/verbosity",
         "[level]",
-        "how much of each call shows: minimal, normal or verbose",
+        "how much of each call shows: normal or verbose",
     ),
     ("/exit", "", "quit rho"),
     ("/quit", "", "quit rho"),
@@ -925,10 +925,22 @@ impl App {
             return;
         }
         let level = if code == 0 { Level::Info } else { Level::Warn };
-        self.main_view().notice(
-            level,
-            format!("background command {id} exited with code {code}"),
-        );
+        let tail = if code != 0 && self.main_view_ref().verbosity == Verbosity::Normal {
+            ready
+                .exec
+                .processes(&session)
+                .iter()
+                .find(|p| p.id == id)
+                .map_or_else(Vec::new, |p| tasks::tail(&p.output, view::TAIL_LINES))
+        } else {
+            Vec::new()
+        };
+        if !self.main_view().command_exit(id, code, tail) {
+            self.main_view().notice(
+                level,
+                format!("background command {id} exited with code {code}"),
+            );
+        }
         if self.wakes() {
             self.prompt(WAKE.into()).await;
         }
@@ -2688,7 +2700,7 @@ impl App {
         let Some(level) = Verbosity::parse(name) else {
             self.view.notice(
                 Level::Warn,
-                format!("no verbosity {name}: minimal, normal or verbose"),
+                format!("no verbosity {name}: normal or verbose"),
             );
             return;
         };
