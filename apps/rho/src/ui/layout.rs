@@ -427,11 +427,12 @@ impl App {
 
     /// The command bar, at the top over the conversation, framed: whatever list is open.
     pub(super) fn draw_bar(&mut self, f: &mut Frame, screen: Rect, bottom: u16) {
+        self.task_rows.clear();
         if screen.width < 20 || screen.height < 5 {
             return;
         }
         let margin = if screen.width >= 100 { 4 } else { 1 };
-        let width = screen.width - 2 * margin;
+        let width = (screen.width - 2 * margin).min(120);
         // Up to two thirds of the screen, above the composer; on a short screen, over it too, above the footer.
         // The same height whatever it holds: two thirds of the screen, 10 to 30 rows, above the composer.
         let most = match bottom >= 12 {
@@ -443,7 +444,7 @@ impl App {
             return;
         };
         let area = Rect {
-            x: screen.x + margin,
+            x: screen.x + (screen.width - width) / 2,
             y: screen.y + 1,
             width,
             height: most,
@@ -474,8 +475,9 @@ impl App {
         let body = frame.inner(area);
         f.render_widget(frame, area);
         // Clicks on the task list land on its rows.
-        for (y, _) in &mut self.task_rows {
-            *y += body.y;
+        for (rect, _) in &mut self.task_rows {
+            rect.x = body.x;
+            rect.y += body.y;
         }
         f.render_widget(ratatui::widgets::Paragraph::new(lines), body);
     }

@@ -396,7 +396,10 @@ impl App {
             None => {
                 let (lines, placed) = self.tasks_list(width, height);
                 for (line, row) in placed {
-                    self.task_rows.push((line as u16, row));
+                    self.task_rows.push((
+                        ratatui::layout::Rect::new(0, line as u16, width as u16, 1),
+                        row,
+                    ));
                 }
                 rows = lines;
             }

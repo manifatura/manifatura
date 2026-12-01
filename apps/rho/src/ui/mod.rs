@@ -252,7 +252,7 @@ struct App {
     strip: Option<usize>,
     /// The task panel, while it is open; its rows' screen lines, and the footer's tasks label, for clicks.
     tasks: Option<Tasks>,
-    task_rows: Vec<(u16, usize)>,
+    task_rows: Vec<(Rect, usize)>,
     tasks_button: Option<Rect>,
     /// The context the last model call started with, and the window.
     context: Option<(u64, Option<u32>)>,
@@ -969,7 +969,9 @@ impl App {
                         Some(_) => self.tasks = None,
                         None => self.open_tasks(),
                     }
-                } else if let Some(&(_, i)) = self.task_rows.iter().find(|(y, _)| *y == row) {
+                } else if let Some(&(_, i)) =
+                    self.task_rows.iter().find(|(rect, _)| rect.contains(at))
+                {
                     let action = self.tasks_click(i);
                     self.act(action).await;
                 }
@@ -2889,6 +2891,20 @@ mod tests {
             themes: Default::default(),
             sidebar: false,
             context_window: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn command_bar_is_centered_and_capped_on_wide_terminals() {
+        let mut app = loading_app();
+        app.input.insert_str("/");
+        for (width, left, right) in [(80, 1, 78), (120, 4, 115), (200, 40, 159)] {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+            term.draw(|frame| app.draw_screen(frame)).unwrap();
+            let screen = term.backend().buffer();
+            assert_eq!(screen[(left, 1)].symbol(), "╭");
+            assert_eq!(screen[(right, 1)].symbol(), "╮");
         }
     }
 
