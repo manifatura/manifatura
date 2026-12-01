@@ -153,6 +153,7 @@ impl App {
             }
         });
         let show_sidebar = self.sidebar_shown(rows.width);
+        let mut composer_band = rows;
         rows = conversation_area(rows);
         if show_sidebar {
             let side = Rect {
@@ -161,6 +162,7 @@ impl App {
                 ..rows
             };
             rows.width -= SIDEBAR + 1;
+            composer_band.width = side.x - composer_band.x;
             self.draw_sidebar(f, side);
         }
         let width = rows.width as usize;
@@ -238,7 +240,16 @@ impl App {
                 f.render_widget(line, take(&mut rows, 1));
             }
         }
-        self.draw_composer(f, take(&mut rows, editor));
+        let content = take(&mut rows, editor);
+        self.draw_composer(
+            f,
+            content,
+            Rect {
+                y: content.y,
+                height: content.height,
+                ..composer_band
+            },
+        );
         if let Some(footer) = footer_row {
             self.draw_footer(f, footer);
         }
@@ -582,12 +593,12 @@ impl App {
         .lines(width, height)
     }
 
-    fn draw_composer(&mut self, f: &mut Frame, area: Rect) {
+    fn draw_composer(&mut self, f: &mut Frame, content: Rect, band: Rect) {
         let block = Block::new()
             .style(user_message_style())
-            .padding(Padding::vertical(u16::from(area.height >= 3)));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
+            .padding(Padding::vertical(u16::from(content.height >= 3)));
+        let inner = block.inner(content);
+        f.render_widget(block, band);
         let gutter = inner.width.min(2);
         f.render_widget(Span::styled("›", accent()), inner);
         let width = (prompt_text_width(inner.width.into()) as u16).min(inner.width - gutter);

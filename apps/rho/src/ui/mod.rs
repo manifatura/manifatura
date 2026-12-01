@@ -3302,6 +3302,47 @@ mod tests {
     }
 
     #[test]
+    fn composer_paints_to_pane_edges_without_moving_the_input() {
+        use ratatui::{Terminal, backend::TestBackend, style::Color};
+        let mut app = loading_app();
+        app.input.insert_str("draft");
+        for (width, sidebar) in [(64, false), (120, false), (120, true)] {
+            app.sidebar = sidebar;
+            let height = app.pane_height(width, 40);
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let sentinel = Color::Rgb(12, 34, 56);
+            term.draw(|f| {
+                for cell in &mut f.buffer_mut().content {
+                    cell.set_bg(sentinel);
+                }
+                app.draw(f);
+            })
+            .unwrap();
+            let buf = term.backend().buffer();
+            let margin =
+                layout::conversation_area(ratatui::layout::Rect::new(0, 0, width, height)).x;
+            let y = (0..height)
+                .find(|&y| buf[(margin, y)].symbol() == "›")
+                .unwrap();
+            let right = if sidebar {
+                (margin + 2..width)
+                    .find(|&x| buf[(x, y)].symbol() == "│")
+                    .unwrap()
+            } else {
+                width
+            };
+            assert_eq!(buf[(margin + 2, y)].symbol(), "d");
+            for row in y - 1..=y + 1 {
+                assert_eq!(buf[(0, row)].bg, theme::theme().band);
+                assert_eq!(buf[(right - 1, row)].bg, theme::theme().band);
+            }
+            if sidebar {
+                assert_eq!(buf[(right, y)].bg, sentinel);
+            }
+        }
+    }
+
+    #[test]
     fn the_sidebar_opens_beside_the_composer_on_a_wide_terminal() {
         use ratatui::{Terminal, backend::TestBackend};
 

@@ -33,7 +33,7 @@ impl Status {
 
 /// One block, before it is laid out at a width.
 pub(crate) struct Block {
-    pub(crate) edge: Color,
+    edge: Option<Color>,
     pub(crate) fill: Color,
     /// The kind, bold in its colour, then what it acted on. Empty for a block that continues the one above.
     pub(crate) head: Vec<Span<'static>>,
@@ -56,7 +56,7 @@ impl Block {
             head.extend(target);
         }
         Self {
-            edge: colour,
+            edge: Some(colour),
             fill: theme().block,
             head,
             facts: String::new(),
@@ -80,6 +80,16 @@ impl Block {
         self
     }
 
+    /// Keep the text columns but let routine activity sit directly on the transcript.
+    pub(crate) fn quiet(mut self) -> Self {
+        self.edge = None;
+        self.fill = Color::Reset;
+        if let Some(kind) = self.head.first_mut() {
+            kind.style = dim();
+        }
+        self
+    }
+
     pub(crate) fn body(mut self, body: Vec<Line<'static>>) -> Self {
         self.body = body;
         self
@@ -88,6 +98,11 @@ impl Block {
     /// The block's rows at `width` columns.
     pub(crate) fn lines(self, width: usize) -> Vec<Line<'static>> {
         let inner = inner(width);
+        let edge = if self.status == Status::Failed {
+            Some(theme().error)
+        } else {
+            self.edge
+        };
         let mut out = Vec::new();
         if !self.head.is_empty() {
             let mut right: Vec<Span<'static>> = Vec::new();
@@ -98,7 +113,11 @@ impl Block {
                 if !right.is_empty() {
                     right.push(Span::raw("  "));
                 }
-                right.push(status);
+                right.push(if edge.is_none() {
+                    status.style(dim())
+                } else {
+                    status
+                });
             }
             let mut right_width: usize = right.iter().map(|s| s.content.width()).sum();
             // The facts give way before the target does.
@@ -117,10 +136,10 @@ impl Block {
                 head.push(Span::raw(" ".repeat(inner - used - right_width)));
                 head.extend(right);
             }
-            out.push(row(self.edge, self.fill, Line::from(head), width));
+            out.push(block_row(edge, self.fill, Line::from(head), width));
         }
         for line in self.body {
-            out.push(row(self.edge, self.fill, line, width));
+            out.push(block_row(edge, self.fill, line, width));
         }
         out
     }
@@ -133,9 +152,21 @@ pub(crate) fn inner(width: usize) -> usize {
 
 /// A row of a block: the edge, then `content`, the fill running to the right edge.
 pub(crate) fn row(edge: Color, fill: Color, content: Line<'static>, width: usize) -> Line<'static> {
+    block_row(Some(edge), fill, content, width)
+}
+
+fn block_row(
+    edge: Option<Color>,
+    fill: Color,
+    content: Line<'static>,
+    width: usize,
+) -> Line<'static> {
     let base = Style::new().bg(fill).patch(content.style);
     let mut spans = vec![
-        Span::styled("▎", Style::new().fg(edge).bg(fill)),
+        match edge {
+            Some(edge) => Span::styled("▎", Style::new().fg(edge).bg(fill)),
+            None => Span::styled(" ", Style::new().bg(fill)),
+        },
         Span::styled(" ", Style::new().bg(fill)),
     ];
     let used = INSET + content.width();
@@ -153,7 +184,11 @@ pub(crate) fn row(edge: Color, fill: Color, content: Line<'static>, width: usize
 
 /// Select the block's ordinary surface, preserving component fills such as diff markers.
 pub(super) fn highlight(row: &mut Line<'_>, theme: Theme) {
-    let Some(edge) = row.spans.first_mut().filter(|span| span.content == "▎") else {
+    let Some(edge) = row
+        .spans
+        .first_mut()
+        .filter(|span| span.content == "▎" || span.content == " " && span.style.bg.is_some())
+    else {
         return;
     };
     let fill = edge.style.bg;

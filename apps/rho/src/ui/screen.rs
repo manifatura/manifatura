@@ -42,6 +42,8 @@ impl Transcript {
                 self.items[at] = item;
                 if at < self.starts.len() {
                     self.redraw(at);
+                    // A completed command can now share the next activity row's spacing.
+                    self.redraw(at + 1);
                 }
                 continue;
             }
@@ -127,6 +129,9 @@ impl Transcript {
             true => item.open_lines(width),
             false => item.lines(width),
         };
+        if i > 0 && item.compact_activity() && self.items[i - 1].compact_activity() {
+            rows.remove(0);
+        }
         if self.selected == Some(i) {
             let theme = super::theme::theme();
             for row in &mut rows {
@@ -440,6 +445,60 @@ mod tests {
             .map(|row| row.to_string().trim_end().to_owned())
             .collect();
         assert_eq!(lines[2..5], ["▎ start", "▎ checking", "▎ build failed"]);
+    }
+
+    #[test]
+    fn consecutive_successes_share_spacing_but_failures_and_replies_stand_apart() {
+        let mut view = View::new();
+        let mut transcript = Transcript::default();
+        for (id, code) in [("one", 0), ("two", 0), ("three", 1), ("four", 0)] {
+            view.apply(&Event::ActionStarted {
+                turn: "t".into(),
+                call_id: id.into(),
+                name: "exec_command".into(),
+                input: serde_json::json!({"cmd":id}),
+            });
+            view.apply(&Event::ActionResult {
+                turn: "t".into(),
+                call_id: id.into(),
+                name: "exec_command".into(),
+                output: format!("Process exited with code {code}\nOutput:\nlog\n"),
+                is_error: false,
+            });
+        }
+        view.push(Item::answer("Done."));
+        transcript.update(&mut view, 80);
+        let text: Vec<_> = transcript
+            .rows
+            .iter()
+            .map(|l| {
+                l.to_string()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        assert_eq!(
+            text,
+            [
+                "",
+                "run one ✓",
+                "run two ✓",
+                "",
+                "▎ run three exit 1 ✗",
+                "▎ log",
+                "",
+                "run four ✓",
+                "",
+                "▎ Done."
+            ]
+        );
+        let theme = crate::ui::theme::theme();
+        assert_eq!(transcript.rows[4].spans[0].style.fg, Some(theme.error));
+        assert_eq!(transcript.rows[5].spans[2].style.fg, Some(theme.text));
+        transcript.selected = Some(1);
+        transcript.redraw(1);
+        assert_eq!(transcript.rows[2].spans[0].style.bg, Some(theme.select));
     }
 
     #[test]

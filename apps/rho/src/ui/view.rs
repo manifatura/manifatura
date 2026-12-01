@@ -21,7 +21,7 @@ use unicode_width::UnicodeWidthStr;
 use super::block::{self, Block, Status};
 use super::text::{markdown, plain};
 pub(crate) use super::theme::{accent, dim};
-use super::theme::{bright, error, theme};
+use super::theme::{bright, theme};
 
 /// A finished piece of the transcript.
 #[derive(Clone, Debug, PartialEq)]
@@ -180,7 +180,7 @@ impl ToolOutput {
     fn full(&self, inner: usize) -> Vec<Line<'static>> {
         let text = self.output.replace('\t', "    ");
         let lines: Vec<&str> = text.trim_end().lines().collect();
-        let style = if self.is_error { error() } else { Style::new() };
+        let style = Style::new().fg(theme().text);
         let mut out = Vec::new();
         for line in lines.iter().take(FULL_LINES) {
             out.extend(plain(line, inner, style));
@@ -291,21 +291,40 @@ impl ToolOutput {
                         );
                     }
                     for line in tail {
-                        body.push(Line::styled(clip(&line, inner), error()));
+                        body.push(Line::styled(
+                            clip(&line, inner),
+                            Style::new().fg(theme().text),
+                        ));
                     }
                 }
             }
             _ if self.is_error => {
                 let first = self.output.lines().find(|l| !l.trim().is_empty());
-                body.extend(plain(first.unwrap_or("failed"), inner, error()));
+                body.extend(plain(
+                    first.unwrap_or("failed"),
+                    inner,
+                    Style::new().fg(theme().text),
+                ));
             }
             _ if verbose => body = self.full(inner),
             _ => {}
         }
-        Block::new(&word, colour, self.target())
+        let block = Block::new(&word, colour, self.target())
             .facts(facts)
             .status(status)
-            .body(body)
+            .body(body);
+        if self.quiet_command() {
+            block.quiet()
+        } else {
+            block
+        }
+    }
+
+    fn quiet_command(&self) -> bool {
+        !self.subagent
+            && !self.is_error
+            && matches!(self.name.as_str(), "exec_command" | "write_stdin")
+            && exec_exit(&self.output) == Some(0)
     }
 
     /// Whether the call left a command running in the background.
@@ -598,11 +617,16 @@ fn explored(
         true => ("exploring", Status::Running),
         false => ("explored", Status::Done),
     };
-    Block::new(word, theme.info, Vec::new())
+    let block = Block::new(word, theme.info, Vec::new())
         .facts(facts.join(" · "))
         .status(status)
-        .body(body)
-        .lines(width)
+        .body(body);
+    if status == Status::Done {
+        block.quiet()
+    } else {
+        block
+    }
+    .lines(width)
 }
 
 /// How many of a command's last lines of output show under it.
@@ -805,7 +829,7 @@ fn update(text: &str, opens: bool, width: usize) -> Vec<Line<'static>> {
 /// Render the reply directly in the answer block, with no heading.
 fn answer(text: &str, width: usize) -> Vec<Line<'static>> {
     let theme = theme();
-    markdown(text, block::inner(width))
+    super::text::answer_markdown(text, block::inner(width))
         .into_iter()
         .map(|line| {
             let style = bright().patch(line.style);
@@ -821,6 +845,15 @@ fn grey() -> Color {
 }
 
 impl Item {
+    pub(super) fn compact_activity(&self) -> bool {
+        match self {
+            Item::Tool(tool) => tool.verbosity == Verbosity::Normal && tool.quiet_command(),
+            Item::Explored(calls) => calls
+                .first()
+                .is_some_and(|c| c.verbosity == Verbosity::Normal),
+            _ => false,
+        }
+    }
     pub(super) fn command_id(&self) -> Option<&str> {
         match self {
             Item::Tool(tool) => tool.command_id.as_deref(),
@@ -2454,10 +2487,10 @@ mod tests {
         assert!(matches!(&items[1], Item::Explored(calls) if calls[0].summary == "fn main"));
         assert_eq!(items[2], Item::Notice(Level::Error, "error: boom".into()));
         assert!(!view.is_busy());
-        assert_eq!(squash(&items[1].lines(60)), ["", "▎ explored 1 search ✓"]);
+        assert_eq!(squash(&items[1].lines(60)), ["", "explored 1 search ✓"]);
         assert_eq!(
             squash(&items[1].open_lines(60)),
-            ["", "▎ explored 1 search ✓", "▎ search fn main 2 matches"]
+            ["", "explored 1 search ✓", "search fn main 2 matches"]
         );
     }
 
@@ -2597,7 +2630,7 @@ mod tests {
         assert!(view.take_committed().is_empty());
         assert_eq!(
             squash(&view.running_lines(60)),
-            ["▎ explored 1 file · 1 search ✓"]
+            ["explored 1 file · 1 search ✓"]
         );
         view.apply(&Event::ActionStarted {
             turn: turn.clone(),
@@ -2794,10 +2827,7 @@ mod tests {
             !normal.iter().any(|l| l.contains("test result: ok")),
             "{normal:?}"
         );
-        assert!(
-            normal.iter().any(|l| l == "▎ run cargo test ✓"),
-            "{normal:?}"
-        );
+        assert!(normal.iter().any(|l| l == "run cargo test ✓"), "{normal:?}");
         assert!(!normal.iter().any(|l| l.contains("worked")), "{normal:?}");
         assert_eq!(
             normal.iter().filter(|l| l.contains("cargo test")).count(),
@@ -2810,15 +2840,15 @@ mod tests {
         );
         // Verbose: each call's output whole, the search's too.
         let full = shown(Verbosity::Verbose);
-        assert!(full.iter().any(|l| l == "▎ test a ... ok"), "{full:?}");
+        assert!(full.iter().any(|l| l == "test a ... ok"), "{full:?}");
         assert!(full.iter().any(|l| l.contains("wait for 3")));
         assert!(full.iter().any(|l| l.contains("Check the build")));
         assert!(
-            full.iter().any(|l| l.starts_with("▎ search fn main")),
+            full.iter().any(|l| l.starts_with("search fn main")),
             "{full:?}"
         );
         assert!(
-            full.iter().any(|l| l == "▎ src/main.rs:1:fn main() {}"),
+            full.iter().any(|l| l == "src/main.rs:1:fn main() {}"),
             "{full:?}"
         );
         assert!(full.iter().any(|l| l.contains("All pass.")), "{full:?}");

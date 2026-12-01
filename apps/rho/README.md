@@ -187,11 +187,13 @@ the full width. Enter expands the patch; `verbose` shows every hunk. Older sessi
 without guessing line numbers. Use `/theme charcoal` for syntax-colored code on charcoal surfaces with muted red and
 green change bands, or `/theme terminal` to keep your terminal's sixteen colors.
 
-The calls running show live under the transcript at every level. Everything in a turn is a block: an edge in the colour of
-its kind, the kind and what it acted on on the left of its first row, counts, time and `✓` `✗` `⠋` on the right. The kinds
+The calls running show live under the transcript at every level. Successful commands and completed exploration
+use plain rows; consecutive successes sit together in normal mode. Failures have a red edge, with diagnostics
+in the body text colour. Counts, time and `✓` `✗` `⠋` appear on the right. The kinds
 are `you`, `read`, `search`, `find`, `edit`, `run`, `input`, `plan`, a subagent's name and an MCP server's name; reads and
 searches made back to back merge into one block of each kind. Updates while rho works are a line led by `rho`, and the answer
-is a block of its own, across the whole width. A turn keeps one plan block, brought up to date as the plan moves on; when
+is a block of its own. Answer prose wraps at 100 columns on wide screens; code blocks and tables can use the
+available width. The composer band spans the editor pane, with its text aligned to the answer. A turn keeps one plan block, brought up to date as the plan moves on; when
 the turn finishes, a step still in progress is ticked. Secondary text is grey, never the terminal's faint mode. There is no header: the sandbox and the session are in
 `/status`, and rho only says at the start when it runs without a sandbox. The footer shows the model in bright, then
 effort, a context meter that turns yellow at 80% and red at 95%, the sandbox and the plan, and on the right the keys

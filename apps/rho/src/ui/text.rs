@@ -126,7 +126,14 @@ impl StyleSheet for ChatMarkdown {
 
 /// Markdown as wrapped lines: headings, lists, quotes, code and inline styles, as `tui-markdown` renders them.
 pub(crate) fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
-    let prose_width = width;
+    markdown_with_prose_width(text, width, width)
+}
+
+pub(super) fn answer_markdown(text: &str, width: usize) -> Vec<Line<'static>> {
+    markdown_with_prose_width(text, width, width.min(100))
+}
+
+fn markdown_with_prose_width(text: &str, width: usize, prose_width: usize) -> Vec<Line<'static>> {
     let options = Options::new(ChatMarkdown)
         .table_width(width.min(u16::MAX as usize) as u16)
         .table_row_dividers(true);
@@ -158,7 +165,19 @@ pub(crate) fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
                     .len();
             " ".repeat(s.content[..lead].width())
         });
-        out.extend(wrap(spans, prose_width, &indent));
+        // Table cells have already been fitted to the available width by tui-markdown.
+        let table = spans
+            .iter()
+            .find(|s| !s.content.trim().is_empty())
+            .is_some_and(|s| {
+                s.style == ChatMarkdown.table_border()
+                    && s.content.starts_with(['┌', '│', '├', '└'])
+            });
+        out.extend(wrap(
+            spans,
+            if table { width } else { prose_width },
+            &indent,
+        ));
     }
     out
 }
@@ -212,6 +231,24 @@ mod tests {
         assert_eq!(
             markdown(&format!("```\n{}\n```", "x".repeat(140)), 160).len(),
             1
+        );
+    }
+
+    #[test]
+    fn wide_answers_cap_only_prose() {
+        let long = "x".repeat(130);
+        let source = format!("{long}\n\n```\n{long}\n```\n\n| header |\n| --- |\n| {long} |");
+        let rows = text(&answer_markdown(&source, 160));
+        assert_eq!(rows[0].width(), 100);
+        assert!(rows.contains(&format!("│ {long}")));
+        assert!(
+            rows.iter()
+                .any(|row| row.contains(&long) && row.ends_with('│'))
+        );
+        assert!(
+            rows.iter()
+                .filter(|row| row.starts_with(['┌', '├', '└']))
+                .all(|row| row.width() > 100)
         );
     }
 
