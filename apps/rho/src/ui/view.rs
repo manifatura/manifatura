@@ -54,6 +54,21 @@ pub(crate) enum Item {
 }
 
 impl Item {
+    /// Consecutive completed batches share a summary even if a frame was drawn between them.
+    pub(super) fn merge_exploration(&mut self, next: &Self) -> bool {
+        if let (Self::Explored(previous), Self::Explored(batch)) = (self, next)
+            && previous
+                .first()
+                .is_some_and(|c| c.verbosity == Verbosity::Normal)
+            && batch
+                .first()
+                .is_some_and(|c| c.verbosity == Verbosity::Normal)
+        {
+            previous.extend(batch.iter().cloned());
+            return true;
+        }
+        false
+    }
     /// The answer, or a paragraph of it.
     #[cfg(test)]
     pub(crate) fn answer(text: &str) -> Self {
@@ -244,7 +259,10 @@ impl ToolOutput {
         let inner = block::inner(width);
         let (word, colour) = kind(&self.name, self.subagent);
         let (facts, failed) = self.facts();
-        let status = match (self.is_error || failed, self.background()) {
+        let status = match (
+            self.is_error || failed,
+            self.command_started.is_some() || self.background(),
+        ) {
             (true, _) => Status::Failed,
             (false, true) => Status::Running,
             (false, false) => Status::Done,
@@ -354,13 +372,13 @@ impl ToolOutput {
         }
         if self.verbosity == Verbosity::Normal
             && let Some(start) = self.command_started
-            && let Some(id) = exec_session(&self.output)
         {
+            let elapsed = duration(start.elapsed().as_secs());
             return (
-                format!(
-                    "task {id} · background · {}",
-                    duration(start.elapsed().as_secs())
-                ),
+                match exec_session(&self.output) {
+                    Some(id) => format!("task {id} · background · {elapsed}"),
+                    None => elapsed,
+                },
                 false,
             );
         }
@@ -1321,7 +1339,14 @@ impl View {
     fn flush_explored(&mut self) {
         if !self.exploring.is_empty() {
             let calls = std::mem::take(&mut self.exploring);
-            self.committed.push(Item::Explored(calls));
+            let batch = Item::Explored(calls);
+            if !self
+                .committed
+                .last_mut()
+                .is_some_and(|last| last.merge_exploration(&batch))
+            {
+                self.committed.push(batch);
+            }
         }
     }
 
@@ -1411,7 +1436,7 @@ impl View {
                 && !answered.contains(id.as_str())
             {
                 let (name_shown, subagent) = shown_name(name, input);
-                self.running.push(Running {
+                self.start_call(Running {
                     call_id: id.clone(),
                     name: name_shown,
                     summary: tool_summary(name, input),
@@ -1442,14 +1467,29 @@ impl View {
         std::mem::take(&mut self.committed)
     }
 
+    fn start_call(&mut self, call: Running) {
+        if self.verbosity == Verbosity::Normal && call.name == "exec_command" {
+            self.push(Item::Tool(Arc::new(ToolOutput {
+                name: call.name.clone(),
+                summary: call.summary.clone(),
+                command_id: Some(call.call_id.clone()),
+                command_started: Some(call.started),
+                ..Default::default()
+            })));
+        }
+        self.running.push(call);
+    }
+
     fn finish_tool(&mut self, call_id: &str, mut tool: ToolOutput) {
         tool.verbosity = self.verbosity;
+        if tool.name == "exec_command" {
+            tool.command_id = Some(call_id.to_owned());
+        }
         self.planned |= tool.name == "update_plan" && !tool.is_error;
         if self.verbosity == Verbosity::Normal && !tool.is_error {
             if tool.name == "exec_command"
                 && let Some(session) = exec_session(&tool.output)
             {
-                tool.command_id = Some(call_id.to_owned());
                 let command = Arc::new(tool);
                 self.commands.insert(session, command.clone());
                 self.push(Item::Tool(command));
@@ -1525,10 +1565,19 @@ impl View {
         true
     }
 
-    pub(crate) fn running_label(&self) -> String {
-        let Some(call) = self.running.first() else {
-            return "Running tools".into();
-        };
+    pub(crate) fn running_label(&self) -> Option<String> {
+        let call = self.running.iter().find(|call| {
+            if self.verbosity == Verbosity::Verbose {
+                return true;
+            }
+            match &call.details {
+                Details::Stdin {
+                    session,
+                    wait: true,
+                } => !self.commands.contains_key(session),
+                _ => call.name != "exec_command",
+            }
+        })?;
         let verb = match call.name.as_str() {
             "read" => "Reading",
             "grep" => "Searching",
@@ -1546,11 +1595,14 @@ impl View {
         if self.running.len() > 1 {
             label.push_str(&format!(" (+{} more)", self.running.len() - 1));
         }
-        label
+        Some(label)
     }
 
     /// The calls running now, as blocks: a subagent with its latest calls under it.
     pub(crate) fn running_lines(&self, width: usize) -> Vec<Line<'static>> {
+        if self.verbosity == Verbosity::Normal {
+            return Vec::new();
+        }
         let inner = block::inner(width);
         let mut out = Vec::new();
         // Looks still going are rows of the block the looks before them made.
@@ -1562,15 +1614,6 @@ impl View {
             out.extend(explored(&self.exploring, &looking, width, true, false));
         }
         for call in others {
-            if self.verbosity == Verbosity::Normal
-                && let Details::Stdin {
-                    session,
-                    wait: true,
-                } = call.details
-                && self.commands.contains_key(&session)
-            {
-                continue;
-            }
             if !out.is_empty() {
                 out.push(Line::default());
             }
@@ -1819,7 +1862,7 @@ impl View {
                 }
                 let (name, subagent) = shown_name(name, input);
                 let started = Instant::now();
-                self.running.push(Running {
+                self.start_call(Running {
                     call_id: call_id.clone(),
                     name,
                     summary,
@@ -1879,6 +1922,9 @@ impl View {
                     }
                 }
                 self.finish_tool(call_id, tool);
+                if self.verbosity == Verbosity::Normal && self.running.is_empty() {
+                    self.flush_explored();
+                }
                 self.activity = match self.running.is_empty() {
                     true => Activity::Thinking,
                     false => Activity::Running,
@@ -1905,7 +1951,20 @@ impl View {
                 if *outcome == Outcome::Completed {
                     self.finish_plan();
                 }
-                self.running.clear();
+                for call in std::mem::take(&mut self.running) {
+                    if call.name == "exec_command" && self.verbosity == Verbosity::Normal {
+                        self.finish_tool(
+                            &call.call_id,
+                            ToolOutput {
+                                name: call.name,
+                                summary: call.summary,
+                                output: "Command ended without a result".into(),
+                                is_error: true,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
                 self.activity = Activity::Idle;
                 self.since = None;
                 match outcome {
@@ -1925,7 +1984,7 @@ impl View {
     /// answer's unfinished paragraph), limited to its last `max` lines.
     pub(crate) fn live_lines(&self, width: usize, max: usize) -> Vec<Line<'static>> {
         let mut out = Vec::new();
-        if !self.reasoning.trim().is_empty() {
+        if self.verbosity == Verbosity::Verbose && !self.reasoning.trim().is_empty() {
             let inner = block::inner(width);
             let tail: Vec<_> = self
                 .reasoning
@@ -1933,11 +1992,7 @@ impl View {
                 .rev()
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
-                .take(if self.verbosity == Verbosity::Verbose {
-                    max.saturating_sub(1)
-                } else {
-                    0
-                })
+                .take(max.saturating_sub(1))
                 .collect();
             let body = tail
                 .into_iter()
@@ -2118,7 +2173,10 @@ mod tests {
             name: "task".into(),
             input: json!({ "agent": "explore", "description": "where main is", "prompt": "Find main." }),
         });
-        assert_eq!(view.running_label(), "Exploring where main is");
+        assert_eq!(
+            view.running_label().as_deref(),
+            Some("Exploring where main is")
+        );
         for text in [
             r#"glob {"pattern":"**/*.rs"}"#,
             r#"grep {"pattern":"fn main"}"#,
@@ -2130,8 +2188,8 @@ mod tests {
             });
         }
         assert_eq!(
-            view.running_label(),
-            "Exploring where main is · Search fn main"
+            view.running_label().as_deref(),
+            Some("Exploring where main is · Search fn main")
         );
         view.apply(&Event::ActionResult {
             turn,
@@ -2652,12 +2710,7 @@ mod tests {
                 is_error: false,
             });
         }
-        // Live while it goes on, then one item.
-        assert!(view.take_committed().is_empty());
-        assert_eq!(
-            squash(&view.running_lines(60)),
-            ["explored 1 file · 1 search ✓"]
-        );
+        assert!(view.running_lines(60).is_empty());
         view.apply(&Event::ActionStarted {
             turn: turn.clone(),
             call_id: "3".into(),
@@ -2716,13 +2769,8 @@ mod tests {
             name: "glob".into(),
             input: json!({"pattern": "**/*.md", "path": "docs"}),
         });
-        assert_eq!(
-            squash(&view.running_lines(100)),
-            [
-                "▎ exploring 2 files · 1 search ⠋",
-                "▎ find **/*.md in docs …",
-            ]
-        );
+        assert!(view.running_lines(100).is_empty());
+        assert!(view.running_label().unwrap().contains("**/*.md"));
         assert!(
             squash(&view.take_committed()[0].lines(100))
                 .iter()
@@ -2741,7 +2789,7 @@ mod tests {
             turn: "t".into(),
             text,
         });
-        assert_eq!(view.live_lines(80, 20).len(), 1);
+        assert!(view.live_lines(80, 20).is_empty());
         view.verbosity = Verbosity::Verbose;
         assert_eq!(view.live_lines(80, 20).len(), 13);
         assert_eq!(

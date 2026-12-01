@@ -176,7 +176,8 @@ it and draws the conversation again:
 | `normal` (default) | grouped exploration counts, all diff hunks per file, one row per command with up to three diagnostic lines on failure, and up to three lines per subagent report |
 | `verbose` | each call with its output, up to 200 lines, a subagent's whole report and every call it made |
 
-In `normal`, reads and searches show their target while running, then collapse to one `explored` row. Select it and
+In `normal`, temporary activity appears on one status line above the composer. Reads and searches show their target
+there; completed exploration adds one `explored` row to the transcript. Select it and
 press Enter to see the paths and queries. Failed calls stay visible. Waiting for background output updates the
 original command row; typing into a command or interrupting it gets a separate entry. Thinking shows only while
 the model is working.
@@ -187,7 +188,8 @@ the full width. Both verbosity levels show every hunk. Older sessions show the c
 without guessing line numbers. Use `/theme charcoal` for syntax-colored code on charcoal surfaces with muted red and
 green change bands, or `/theme terminal` to keep your terminal's sixteen colors.
 
-The calls running show live under the transcript at every level. Successful commands and completed exploration
+In `verbose`, running calls show their details under the transcript. In `normal`, a command's `run` row stays in
+place from start to exit. Successful commands and completed exploration
 use plain rows with a blank line between entries. Failures have a red edge, with diagnostics
 in the body text colour. Counts, time and `✓` `✗` `⠋` appear on the right. The kinds
 are `you`, `read`, `search`, `find`, `edit`, `run`, `input`, `plan`, a subagent's name and an MCP server's name; reads and

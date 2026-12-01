@@ -36,6 +36,14 @@ impl Transcript {
             *self = Self::default();
         }
         for item in view.take_committed() {
+            if self
+                .items
+                .last_mut()
+                .is_some_and(|last| last.merge_exploration(&item))
+            {
+                self.redraw(self.items.len() - 1);
+                continue;
+            }
             if let Some(id) = item.command_id()
                 && let Some(at) = self.items.iter().rposition(|i| i.command_id() == Some(id))
             {
@@ -381,6 +389,76 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["exa · off", "fs · off"]);
+    }
+
+    #[test]
+    fn five_parallel_reads_leave_the_previous_answer_stationary_until_the_summary() {
+        let mut app = super::super::tests::loading_app();
+        let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
+        for i in 0..8 {
+            app.view.push(Item::answer(&format!("answer {i}")));
+        }
+        let draw = |app: &mut App, term: &mut Terminal<TestBackend>| {
+            term.draw(|frame| app.draw_screen(frame)).unwrap();
+            let screen = term.backend().to_string();
+            screen
+                .lines()
+                .position(|row| row.contains("answer 7"))
+                .unwrap()
+        };
+        let original = draw(&mut app, &mut term);
+        for i in 0..5 {
+            app.view.apply(&Event::ActionStarted {
+                turn: "t".into(),
+                call_id: i.to_string(),
+                name: "read".into(),
+                input: serde_json::json!({"path":format!("file{i}.rs")}),
+            });
+            assert!(app.view.running_label().unwrap().contains("file0.rs"));
+            assert_eq!(draw(&mut app, &mut term), original);
+        }
+        for i in 0..5 {
+            app.view.apply(&Event::ActionResult {
+                turn: "t".into(),
+                call_id: i.to_string(),
+                name: "read".into(),
+                output: "line".into(),
+                is_error: false,
+            });
+            let position = draw(&mut app, &mut term);
+            if i < 4 {
+                assert_eq!(position, original);
+            } else {
+                assert_eq!(position + 2, original); // the summary and its separator
+            }
+        }
+        assert_eq!(term.backend().to_string().matches("explored").count(), 1);
+    }
+
+    #[test]
+    fn foreground_command_finishes_in_its_start_row() {
+        let mut view = View::new();
+        let mut transcript = Transcript::default();
+        view.apply(&Event::ActionStarted {
+            turn: "t".into(),
+            call_id: "c".into(),
+            name: "exec_command".into(),
+            input: serde_json::json!({"cmd":"check"}),
+        });
+        transcript.update(&mut view, 60);
+        assert!(view.running_label().is_none());
+        assert!(transcript.rows[1].to_string().contains("⠋"));
+        view.apply(&Event::ActionResult {
+            turn: "t".into(),
+            call_id: "c".into(),
+            name: "exec_command".into(),
+            output: "Process exited with code 1\nOutput:\nproblem".into(),
+            is_error: false,
+        });
+        transcript.update(&mut view, 60);
+        assert_eq!(transcript.items.len(), 1);
+        assert!(transcript.rows[1].to_string().contains("exit 1"));
+        assert!(transcript.rows[2].to_string().contains("problem"));
     }
 
     #[test]
