@@ -276,7 +276,7 @@ impl ToolOutput {
             if !out.is_empty() {
                 out.push(Line::default());
             }
-            let mut block = file.block(width, self.verbosity);
+            let mut block = file.block(width, self.verbosity, theme());
             if files.len() == 1 && !self.is_error {
                 block.status = Status::Done;
             }
