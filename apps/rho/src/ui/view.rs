@@ -839,14 +839,10 @@ fn answer(text: &str, opens: bool, width: usize) -> Vec<Line<'static>> {
     if opens {
         rows.push(padding.clone());
     }
-    rows.extend(
-        super::text::answer_markdown(text, block::inner(width))
-            .into_iter()
-            .map(|line| {
-                let style = bright().patch(line.style);
-                block::row(theme.bright, theme.answer, line.style(style), width)
-            }),
-    );
+    rows.extend(markdown(text, block::inner(width)).into_iter().map(|line| {
+        let style = bright().patch(line.style);
+        block::row(theme.bright, theme.answer, line.style(style), width)
+    }));
     // If another paragraph arrives, this row becomes its paragraph break.
     rows.push(padding);
     rows

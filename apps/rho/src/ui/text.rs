@@ -126,14 +126,6 @@ impl StyleSheet for ChatMarkdown {
 
 /// Markdown as wrapped lines: headings, lists, quotes, code and inline styles, as `tui-markdown` renders them.
 pub(crate) fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
-    markdown_with_prose_width(text, width, width)
-}
-
-pub(super) fn answer_markdown(text: &str, width: usize) -> Vec<Line<'static>> {
-    markdown_with_prose_width(text, width, width.min(100))
-}
-
-fn markdown_with_prose_width(text: &str, width: usize, prose_width: usize) -> Vec<Line<'static>> {
     let options = Options::new(ChatMarkdown)
         .table_width(width.min(u16::MAX as usize) as u16)
         .table_row_dividers(true);
@@ -165,19 +157,7 @@ fn markdown_with_prose_width(text: &str, width: usize, prose_width: usize) -> Ve
                     .len();
             " ".repeat(s.content[..lead].width())
         });
-        // Table cells have already been fitted to the available width by tui-markdown.
-        let table = spans
-            .iter()
-            .find(|s| !s.content.trim().is_empty())
-            .is_some_and(|s| {
-                s.style == ChatMarkdown.table_border()
-                    && s.content.starts_with(['┌', '│', '├', '└'])
-            });
-        out.extend(wrap(
-            spans,
-            if table { width } else { prose_width },
-            &indent,
-        ));
+        out.extend(wrap(spans, width, &indent));
     }
     out
 }
@@ -235,20 +215,18 @@ mod tests {
     }
 
     #[test]
-    fn wide_answers_cap_only_prose() {
+    fn wide_answers_keep_prose_code_and_tables_at_pane_width() {
         let long = "x".repeat(130);
         let source = format!("{long}\n\n```\n{long}\n```\n\n| header |\n| --- |\n| {long} |");
-        let rows = text(&answer_markdown(&source, 160));
-        assert_eq!(rows[0].width(), 100);
-        assert!(rows.contains(&format!("│ {long}")));
+        let rows = text(&crate::ui::view::Item::answer(&source).lines(160));
+        assert!(rows.iter().any(|row| row.trim_end() == format!("▎ {long}")));
         assert!(
             rows.iter()
-                .any(|row| row.contains(&long) && row.ends_with('│'))
+                .any(|row| row.trim_end() == format!("▎ │ {long}"))
         );
         assert!(
             rows.iter()
-                .filter(|row| row.starts_with(['┌', '├', '└']))
-                .all(|row| row.width() > 100)
+                .any(|row| row.contains(&long) && row.trim_end().ends_with('│'))
         );
     }
 
