@@ -25,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10.9"
 strip-ansi-escapes = "0.2.1"
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 toml = { version = "1.1.8", default-features = false, features = ["parse", "display", "serde", "std"] }
 toml_edit = "0.25.21"

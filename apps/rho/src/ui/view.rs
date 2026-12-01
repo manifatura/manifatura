@@ -276,7 +276,7 @@ impl ToolOutput {
             if !out.is_empty() {
                 out.push(Line::default());
             }
-            let mut block = file.block(width, self.verbosity, theme());
+            let mut block = file.block(width, self.verbosity, theme(), self.is_error);
             if files.len() == 1 && !self.is_error {
                 block.status = Status::Done;
             }
@@ -1612,6 +1612,12 @@ impl View {
                             true => subagent_calls.remove(call_id).unwrap_or_default(),
                             false => Vec::new(),
                         };
+                        let details = match (&details, message.tool_display.get(call_id)) {
+                            (Details::Patch(_), Some(data)) if !is_error => {
+                                patch::recorded(data).map(Details::Patch).unwrap_or(details)
+                            }
+                            _ => details,
+                        };
                         let tool = ToolOutput {
                             name,
                             summary,
@@ -1706,6 +1712,16 @@ impl View {
             Event::ActionLog { call_id, text, .. } => {
                 if let Some(running) = self.running.iter_mut().find(|r| &r.call_id == call_id) {
                     running.children.push(subagent_call(text));
+                }
+            }
+            Event::ActionDisplay { call_id, data, .. } => {
+                if let Some(running) = self
+                    .running
+                    .iter_mut()
+                    .find(|r| &r.call_id == call_id && r.name == "apply_patch")
+                    && let Some(files) = patch::recorded(data)
+                {
+                    running.details = Details::Patch(files);
                 }
             }
             Event::ActionResult {
@@ -2141,13 +2157,72 @@ mod tests {
             lines,
             [
                 "",
-                "▎ edit src/a.rs +1 −1",
+                "▎ Patched src/a.rs +1 −1",
+                "▎",
                 "▎ - old();",
                 "▎ + new();",
                 "",
-                "▎ edit new b.md +1 −0",
-                "▎ +# B",
+                "▎ Patched b.md +1 −0",
+                "▎",
+                "▎ + # B",
             ]
+        );
+    }
+
+    #[test]
+    fn resolved_patch_context_is_identical_live_and_on_replay() {
+        let input =
+            json!({"input":"*** Begin Patch\n*** Update File: main.rs\n-old\n+new\n*** End Patch"});
+        let display = json!({"patch_v1":[{"path":"main.rs","single_side":false,"hunks":[{
+            "old":42,"new":42,"lines":[" preserved", "-old", "+new"]
+        }]}]});
+        let mut view = View::new();
+        view.apply(&Event::ActionStarted {
+            turn: "t".into(),
+            call_id: "p".into(),
+            name: "apply_patch".into(),
+            input: input.clone(),
+        });
+        view.apply(&Event::ActionDisplay {
+            turn: "t".into(),
+            call_id: "p".into(),
+            data: display.clone(),
+        });
+        view.apply(&Event::ActionResult {
+            turn: "t".into(),
+            call_id: "p".into(),
+            name: "apply_patch".into(),
+            output: "ok".into(),
+            is_error: false,
+        });
+        let live = squash(&view.take_committed()[0].lines(80));
+        assert!(live.iter().any(|row| row == "▎ 42 preserved"));
+        let call = Message::new(
+            Role::Assistant,
+            vec![Content::ToolCall {
+                id: "p".into(),
+                name: "apply_patch".into(),
+                input,
+            }],
+        );
+        let mut result = Message::new(
+            Role::Tool,
+            vec![Content::ToolResult {
+                call_id: "p".into(),
+                output: "ok".into(),
+                is_error: false,
+            }],
+        );
+        result.tool_display.insert("p".into(), display);
+        let persisted = serde_json::to_vec(&[call, result]).unwrap();
+        let history: Vec<Message> = serde_json::from_slice(&persisted).unwrap();
+        let mut resumed = View::new();
+        resumed.replay(&history);
+        assert_eq!(squash(&resumed.take_committed()[0].lines(80)), live);
+        assert!(
+            manifatura::ModelRequest::new("test", history).messages[1]
+                .tool_display
+                .is_empty()
         );
     }
 
@@ -2164,33 +2239,30 @@ mod tests {
         assert_eq!(
             squash(&rows),
             [
-                "▎ edit a +5 −2",
-                "▎ before │ after",
-                "▎ -古 │ +new",
-                "▎ │ +extra",
-                "▎ -old",
-                "▎ +one",
-                "▎ ⋯ 2 more changed lines",
+                "▎ Patched a +5 −2",
+                "▎",
+                "▎ - 古 + new",
+                "▎ + extra",
+                "▎ context context",
+                "▎ - old",
+                "▎ ⋯ 1 more hunk",
                 "",
-                "▎ edit new b +1 −0",
-                "▎ +last",
+                "▎ Patched b +1 −0",
+                "▎",
+                "▎ + last",
             ]
         );
-        let cells = &rows[2].spans;
-        assert_eq!(cells[2].width() + cells[3].width(), 76);
-        assert_eq!(cells[5].width() + cells[6].width(), 77);
-        assert_eq!(rows[3].spans[2].style.bg, Some(theme().block));
-        assert_eq!(rows[4].spans[2].width() + rows[4].spans[3].width(), 156);
+        assert_eq!(rows[2].width(), 159);
         let verbose = ToolOutput {
             verbosity: Verbosity::Verbose,
             ..tool
         };
         let narrow = squash(&verbose.lines(158));
-        assert!(narrow.iter().any(|s| s == "▎ +three"));
+        assert!(narrow.iter().any(|s| s == "▎ + three"));
         assert!(
             !narrow
                 .iter()
-                .any(|s| s.contains("│") || s.contains("more changed"))
+                .any(|s| s.contains("│") || s.contains("more hunk"))
         );
     }
 

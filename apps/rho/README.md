@@ -85,7 +85,7 @@ One file, `$XDG_CONFIG_HOME/rho/config.toml` (else `~/.config/rho/config.toml`):
 model = "openai/gpt-5.2"  # new sessions start on it
 effort = "medium"         # and on this effort, when the model has it
 mouse = true              # wheel scrolls the transcript; false leaves the mouse to the terminal
-theme = "dark"            # dark, light, terminal or one below; unset: dark or light for the terminal
+theme = "dark"            # charcoal, dark, light, terminal or one below; unset: dark or light for the terminal
 sidebar = false           # start with the sidebar open (Ctrl-B toggles it)
 verbosity = "minimal"     # minimal, normal or verbose: how much of each call shows (/verbosity)
 compat = ["claude"]       # also read .claude/skills and ~/.claude/skills
@@ -178,12 +178,14 @@ it and draws the conversation again:
 | Level | Shows |
 | --- | --- |
 | `minimal` (default) | the replies, and a block for each turn's calls: `worked  8 calls · edited 2 files +40 −5 · 1 subagent · 2m 10s` |
-| `normal` | up to four diff rows per edited file, a failed command's last lines, a subagent's report in three lines |
+| `normal` | the first diff hunk per edited file (up to 24 rows), a failed command's last lines, a subagent's report in three lines |
 | `verbose` | each call with its output, up to 200 lines, a subagent's whole report and every call it made |
 
-Each edited file has its own block. With at least 156 columns inside the block, replacements show before and after side
-by side. On narrower screens the removed lines appear above the added lines. Pure additions and deletions use the full width.
-Open the patch with Enter or use `verbose` to see all its changed lines.
+Each edited file has its own card. With at least 156 columns inside the card, updates show old and new code side by side,
+with aligned line numbers and up to three lines of context. Narrow cards use a unified diff. New and deleted files use
+the full width. Enter expands the patch; `verbose` shows every hunk. Older sessions show the context saved in the patch
+without guessing line numbers. Use `/theme charcoal` for syntax-colored code on charcoal surfaces with muted red and
+green change bands, or `/theme terminal` to keep your terminal's sixteen colors.
 
 The calls running show live under the transcript at every level. Everything in a turn is a block: an edge in the colour of
 its kind, the kind and what it acted on on the left of its first row, counts, time and `✓` `✗` `⠋` on the right. The kinds

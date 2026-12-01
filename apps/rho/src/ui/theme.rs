@@ -21,6 +21,7 @@ use ratatui::style::{Color, Modifier, Style};
 /// terminal's faint mode, which many terminals draw too pale to read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Theme {
+    pub(crate) syntax_theme: Option<&'static str>,
     /// Body text, and the brightest text: the answer, your messages.
     pub(crate) text: Color,
     pub(crate) bright: Color,
@@ -77,6 +78,11 @@ struct Surfaces {
 impl Palette {
     const fn roles(self, surfaces: Surfaces, solid_diff_markers: bool) -> Theme {
         Theme {
+            syntax_theme: if solid_diff_markers {
+                None
+            } else {
+                Some("base16-ocean.dark")
+            },
             text: self.foreground,
             bright: self.strong,
             dim: Some(self.muted),
@@ -104,14 +110,12 @@ impl Palette {
 pub(crate) struct DiffSide {
     pub(crate) code: Style,
     pub(crate) marker: Style,
-    pub(crate) count: Style,
 }
 
 pub(crate) struct DiffStyles {
     pub(crate) added: DiffSide,
     pub(crate) removed: DiffSide,
     pub(crate) header: Style,
-    pub(crate) divider: Style,
 }
 
 impl Theme {
@@ -126,14 +130,12 @@ impl Theme {
             DiffSide {
                 code: fg(self.text).bg(surface),
                 marker,
-                count,
             }
         };
         DiffStyles {
             added: side(self.ok, self.added),
             removed: side(self.error, self.removed),
             header: fg(self.dim.unwrap_or(self.text)),
-            divider: fg(self.rule),
         }
     }
 }
@@ -168,31 +170,45 @@ const DARK: Theme = Palette {
     false,
 );
 
-const LIGHT: Theme = Palette {
-    foreground: rgb(0x22211d),
-    strong: rgb(0x000000),
-    muted: rgb(0x66645d),
-    gold: rgb(0x9c4124),
-    green: rgb(0x2f7d3e),
-    amber: rgb(0x9a5b00),
-    red: rgb(0xb3362f),
-    blue: rgb(0x2554c7),
-    purple: rgb(0x6a45b8),
-    code: rgb(0x8a4b00),
-}
-.roles(
-    Surfaces {
-        band: rgb(0xece8df),
-        select: rgb(0xe2ddd1),
-        added: rgb(0xe3f1e4),
-        removed: rgb(0xf8e1df),
-        rule: rgb(0xdcd7cb),
-        block: rgb(0xf3f0e8),
-        answer: rgb(0xf6f4ee),
-        waiting: rgb(0xf7ead2),
-    },
-    false,
-);
+const LIGHT: Theme = Theme {
+    syntax_theme: Some("InspiredGitHub"),
+    ..Palette {
+        foreground: rgb(0x22211d),
+        strong: rgb(0x000000),
+        muted: rgb(0x66645d),
+        gold: rgb(0x9c4124),
+        green: rgb(0x2f7d3e),
+        amber: rgb(0x9a5b00),
+        red: rgb(0xb3362f),
+        blue: rgb(0x2554c7),
+        purple: rgb(0x6a45b8),
+        code: rgb(0x8a4b00),
+    }
+    .roles(
+        Surfaces {
+            band: rgb(0xece8df),
+            select: rgb(0xe2ddd1),
+            added: rgb(0xe3f1e4),
+            removed: rgb(0xf8e1df),
+            rule: rgb(0xdcd7cb),
+            block: rgb(0xf3f0e8),
+            answer: rgb(0xf6f4ee),
+            waiting: rgb(0xf7ead2),
+        },
+        false,
+    )
+};
+
+const CHARCOAL: Theme = Theme {
+    block: rgb(0x2c2e39),
+    band: rgb(0x20212a),
+    added: rgb(0x233821),
+    removed: rgb(0x361f21),
+    select: rgb(0x393c49),
+    dim: Some(rgb(0xacadba)),
+    syntax_theme: Some("base16-mocha.dark"),
+    ..DARK
+};
 
 const TERMINAL: Theme = Palette {
     foreground: Color::Reset,
@@ -221,7 +237,8 @@ const TERMINAL: Theme = Palette {
 );
 
 /// The built-in themes, with what each is for.
-pub(crate) const BUILT_IN: [(&str, &str); 3] = [
+pub(crate) const BUILT_IN: [(&str, &str); 4] = [
+    ("charcoal", "charcoal file cards with muted diff tints"),
     ("dark", "warm greys on a dark terminal"),
     ("light", "ink on a light terminal"),
     ("terminal", "your terminal's own sixteen colours"),
@@ -271,6 +288,7 @@ pub(crate) fn resolve(name: Option<&str>, yours: &Themes) -> Result<(Theme, Stri
         None => "dark".to_owned(),
     };
     match name.as_str() {
+        "charcoal" => return Ok((CHARCOAL, name)),
         "dark" => return Ok((DARK, name)),
         "light" => return Ok((LIGHT, name)),
         "terminal" => return Ok((terminal(), name)),
@@ -278,16 +296,17 @@ pub(crate) fn resolve(name: Option<&str>, yours: &Themes) -> Result<(Theme, Stri
     }
     let Some(colours) = yours.get(&name) else {
         return Err(format!(
-            "no theme {name}: use dark, light, terminal or one under [themes]"
+            "no theme {name}: use charcoal, dark, light, terminal or one under [themes]"
         ));
     };
     let mut theme = match colours.get("base").map(String::as_str) {
+        Some("charcoal") => CHARCOAL,
         None | Some("dark") => DARK,
         Some("light") => LIGHT,
         Some("terminal") => terminal(),
         Some(other) => {
             return Err(format!(
-                "theme {name}: base {other} is not dark, light or terminal"
+                "theme {name}: base {other} is not charcoal, dark, light or terminal"
             ));
         }
     };

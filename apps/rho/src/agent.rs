@@ -197,7 +197,8 @@ pub(crate) async fn prepare(
     );
     let sandbox = env.describe();
     let exec = Exec::new().escalation(true);
-    let mut tools = manifatura::tools::file_tools();
+    use manifatura::tools::{apply_patch_with_preview, glob, grep, read};
+    let mut tools = vec![read(), grep(), glob(), apply_patch_with_preview()];
     tools.extend(exec.tools());
     tools.push(crate::plan::update_plan());
     let (progress, watched) = tokio::sync::mpsc::unbounded_channel();

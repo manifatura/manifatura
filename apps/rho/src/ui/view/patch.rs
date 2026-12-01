@@ -1,160 +1,275 @@
-//! File-local previews of the changes requested by one patch call.
+//! File-local comparisons. Recorded hunks take precedence over the historical patch input.
 
-use super::{Block, Line, Span, Style, Verbosity, block, clip};
-use crate::ui::theme::{DiffSide, Theme};
+use std::path::Path;
+use std::sync::LazyLock;
+
+use manifatura::tools::{PatchFile, PatchHunk};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
 use unicode_width::UnicodeWidthStr;
 
-const PREVIEW_ROWS: usize = 4;
+use super::{Block, Verbosity, block, clip};
+use crate::ui::theme::Theme;
+
+const PREVIEW_ROWS: usize = 24;
 const SPLIT_WIDTH: usize = 156;
+static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_nonewlines);
+static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct FileEdit {
-    label: String,
-    hunks: Vec<Hunk>,
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FileEdit(PatchFile);
+
+pub(super) fn recorded(data: &serde_json::Value) -> Option<Vec<FileEdit>> {
+    let files: Vec<PatchFile> = serde_json::from_value(data.get("patch_v1")?.clone()).ok()?;
+    files
+        .iter()
+        .all(|file| {
+            file.hunks
+                .iter()
+                .all(|h| h.lines.iter().all(|l| l.starts_with([' ', '+', '-'])))
+        })
+        .then(|| files.into_iter().map(FileEdit).collect())
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Hunk {
-    removed: Vec<String>,
-    added: Vec<String>,
-}
-
-pub(super) fn files(patch: &str) -> Vec<FileEdit> {
+/// Old records only have the requested edit. Keep its literal context, without guessing offsets.
+pub(super) fn files(input: &str) -> Vec<FileEdit> {
     let mut files = Vec::new();
-    let mut starts_hunk = true;
-    for line in patch.lines() {
-        let label = line
-            .strip_prefix("*** Update File: ")
-            .map(str::to_owned)
-            .or_else(|| {
-                line.strip_prefix("*** Add File: ")
-                    .map(|p| format!("new {p}"))
-            })
-            .or_else(|| {
-                line.strip_prefix("*** Delete File: ")
-                    .map(|p| format!("deleted {p}"))
-            });
-        if let Some(label) = label {
-            files.push(FileEdit {
-                label,
+    let mut boundary = true;
+    for line in input.lines() {
+        if let Some((path, single_side)) = [
+            ("*** Update File: ", false),
+            ("*** Add File: ", true),
+            ("*** Delete File: ", true),
+        ]
+        .iter()
+        .find_map(|(prefix, single)| line.strip_prefix(prefix).map(|path| (path, *single)))
+        {
+            files.push(FileEdit(PatchFile {
+                path: path.to_owned(),
+                moved_to: None,
+                single_side,
                 hunks: Vec::new(),
-            });
-            starts_hunk = true;
+            }));
+            boundary = true;
             continue;
         }
-        let Some(file) = files.last_mut() else {
+        let Some(FileEdit(file)) = files.last_mut() else {
             continue;
         };
         if let Some(path) = line.strip_prefix("*** Move to: ") {
-            file.label.push_str(&format!(" → {path}"));
-        }
-        if !line.starts_with(['+', '-']) {
-            starts_hunk = true;
-            continue;
-        }
-        if starts_hunk
-            || (line.starts_with('-') && file.hunks.last().is_some_and(|h| !h.added.is_empty()))
-        {
-            file.hunks.push(Hunk::default());
-            starts_hunk = false;
-        }
-        let hunk = file.hunks.last_mut().expect("a change starts a hunk");
-        if line.starts_with('+') {
-            hunk.added.push(line.to_owned());
-        } else {
-            hunk.removed.push(line.to_owned());
+            file.moved_to = Some(path.to_owned());
+        } else if line.starts_with("@@") || line.starts_with("***") {
+            boundary = true;
+        } else if line.is_empty() || line.starts_with([' ', '-', '+']) {
+            if boundary {
+                file.hunks.push(PatchHunk::default());
+                boundary = false;
+            }
+            file.hunks
+                .last_mut()
+                .unwrap()
+                .lines
+                .push(if line.is_empty() {
+                    " ".into()
+                } else {
+                    line.into()
+                });
         }
     }
     files
 }
 
-fn cell(text: &str, width: usize, style: Style) -> Span<'static> {
-    let mut text = clip(&text.replace('\t', "    "), width);
-    text.push_str(&" ".repeat(width.saturating_sub(text.width())));
-    Span::styled(text, style)
+struct Pane<'a> {
+    number: Option<usize>,
+    width: usize,
+    digits: usize,
+    theme: Theme,
+    syntax: Option<HighlightLines<'a>>,
 }
 
-fn pane(line: Option<&String>, width: usize, side: DiffSide) -> Vec<Span<'static>> {
-    let Some(line) = line else {
-        return vec![Span::raw(" ".repeat(width))];
-    };
-    // Changes stored in a hunk always start with the patch's ASCII '+' or '-'.
-    let (sign, code) = line.split_at(1);
-    vec![
-        Span::styled(sign.to_owned(), side.marker),
-        cell(code, width - 1, side.code),
-    ]
+impl Pane<'_> {
+    fn line(&mut self, line: Option<&str>) -> Vec<Span<'static>> {
+        let Some(line) = line else {
+            return vec![Span::raw(" ".repeat(self.width))];
+        };
+        let (sign, text) = line.split_at(1);
+        let diff = self.theme.diff();
+        let (marker, code) = match sign {
+            "+" => (diff.added.marker, diff.added.code),
+            "-" => (diff.removed.marker, diff.removed.code),
+            _ => (
+                diff.header.bg(self.theme.band),
+                Style::new().fg(self.theme.text).bg(self.theme.band),
+            ),
+        };
+        let mut spans = Vec::new();
+        if self.digits > 0 {
+            let n = self.number.unwrap_or_default();
+            spans.push(Span::styled(
+                format!("{n:>width$} ", width = self.digits),
+                diff.header.bg(code.bg.unwrap_or(self.theme.band)),
+            ));
+        }
+        self.number = self.number.map(|n| n.saturating_add(1));
+        spans.push(Span::styled(sign.to_owned(), marker));
+        let usable = self
+            .width
+            .saturating_sub(self.digits + usize::from(self.digits > 0) + 2);
+        let text = clip(&text.replace('\t', "    "), usable);
+        spans.push(Span::styled(" ", code));
+        match self
+            .syntax
+            .as_mut()
+            .and_then(|s| s.highlight_line(&text, &SYNTAXES).ok())
+        {
+            Some(tokens) => spans.extend(tokens.into_iter().map(|(style, token)| {
+                let c = style.foreground;
+                Span::styled(token.to_owned(), code.fg(Color::Rgb(c.r, c.g, c.b)))
+            })),
+            None => spans.push(Span::styled(text.clone(), code)),
+        }
+        spans.push(Span::styled(
+            " ".repeat(usable.saturating_sub(text.width())),
+            code,
+        ));
+        spans
+    }
 }
 
 impl FileEdit {
     pub(super) fn copy_lines(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.label.as_str()).chain(
-            self.hunks
-                .iter()
-                .flat_map(|hunk| hunk.removed.iter().chain(&hunk.added).map(String::as_str)),
-        )
+        std::iter::once(self.0.path.as_str())
+            .chain(self.0.moved_to.as_deref())
+            .chain(
+                self.0
+                    .hunks
+                    .iter()
+                    .flat_map(|h| h.lines.iter().map(String::as_str)),
+            )
     }
 
-    pub(super) fn block(&self, width: usize, verbosity: Verbosity, theme: Theme) -> Block {
+    pub(super) fn block(
+        &self,
+        width: usize,
+        verbosity: Verbosity,
+        theme: Theme,
+        failed: bool,
+    ) -> Block {
+        let file = &self.0;
         let inner = block::inner(width);
-        let left = inner.saturating_sub(3) / 2;
-        let diff = theme.diff();
-        let added: usize = self.hunks.iter().map(|h| h.added.len()).sum();
-        let removed: usize = self.hunks.iter().map(|h| h.removed.len()).sum();
-        let mut target = vec![Span::raw(self.label.clone())];
-        if added + removed > 0 {
-            target.push(Span::styled(format!("  +{added}"), diff.added.count));
-            target.push(Span::styled(format!(" −{removed}"), diff.removed.count));
-        }
-        let mut remaining = match verbosity {
-            Verbosity::Verbose => usize::MAX,
-            _ => PREVIEW_ROWS,
+        let inset = 2;
+        let available = inner - inset * 2;
+        let split = !file.single_side && inner >= SPLIT_WIDTH;
+        let left_width = if split {
+            (available - 2) / 2
+        } else {
+            available
         };
-        let mut hidden = added + removed;
+        let label = match &file.moved_to {
+            Some(to) => format!("{} → {to}", file.path),
+            None => file.path.clone(),
+        };
+        let path = Path::new(file.moved_to.as_ref().unwrap_or(&file.path));
+        let grammar = theme.syntax_theme.and_then(|name| {
+            let syntax = SYNTAXES.find_syntax_by_extension(path.extension()?.to_str()?)?;
+            Some((syntax, THEMES.themes.get(name)?))
+        });
+        let mut added = 0;
+        let mut removed = 0;
+        for line in file.hunks.iter().flat_map(|h| &h.lines) {
+            added += usize::from(line.starts_with('+'));
+            removed += usize::from(line.starts_with('-'));
+        }
+        let verbose = verbosity == Verbosity::Verbose;
         let mut body = Vec::new();
-        for hunk in &self.hunks {
-            if remaining == 0 {
+        for (index, hunk) in file.hunks.iter().enumerate() {
+            if !verbose && index > 0 {
+                let rest = file.hunks.len() - index;
+                body.push(Line::styled(
+                    format!(
+                        "  ⋯ {rest} more {}",
+                        if rest == 1 { "hunk" } else { "hunks" }
+                    ),
+                    theme.diff().header,
+                ));
                 break;
             }
-            if inner >= SPLIT_WIDTH && !hunk.removed.is_empty() && !hunk.added.is_empty() {
-                let right = inner - left - 3;
-                body.push(Line::from(vec![
-                    cell("before", left, diff.header),
-                    Span::styled(" │ ", diff.divider),
-                    Span::styled("after", diff.header),
-                ]));
-                let rows = remaining.min(hunk.removed.len().max(hunk.added.len()));
-                for i in 0..rows {
-                    let mut spans = pane(hunk.removed.get(i), left, diff.removed);
-                    spans.push(Span::styled(" │ ", diff.divider));
-                    spans.extend(pane(hunk.added.get(i), right, diff.added));
-                    body.push(Line::from(spans));
+            body.push(Line::default());
+            let digits = hunk.old.max(hunk.new).map_or(0, |start| {
+                start.saturating_add(hunk.lines.len()).to_string().len()
+            });
+            let pane = |number, width| Pane {
+                number,
+                width,
+                digits: digits.min(width.saturating_sub(3)),
+                theme,
+                syntax: grammar.map(|(syntax, colors)| HighlightLines::new(syntax, colors)),
+            };
+            let mut left = pane(hunk.old, left_width);
+            let mut right = pane(
+                hunk.new,
+                if split {
+                    available - left_width - 2
+                } else {
+                    available
+                },
+            );
+            let mut shown = 0;
+            let mut row = |old: Option<&String>, new: Option<&String>| {
+                if !verbose && shown >= PREVIEW_ROWS {
+                    return false;
                 }
-                remaining -= rows;
-                hidden -= rows.min(hunk.removed.len()) + rows.min(hunk.added.len());
-            } else {
-                for (lines, side) in [(&hunk.removed, diff.removed), (&hunk.added, diff.added)] {
-                    let rows = remaining.min(lines.len());
-                    body.extend(
-                        lines[..rows]
-                            .iter()
-                            .map(|line| Line::from(pane(Some(line), inner, side))),
-                    );
-                    remaining -= rows;
-                    hidden -= rows;
+                shown += 1;
+                let mut spans = vec![Span::raw(" ".repeat(inset))];
+                if split {
+                    spans.extend(left.line(old.map(String::as_str)));
+                    spans.push(Span::raw("  "));
+                    spans.extend(right.line(new.map(String::as_str)));
+                } else if let Some(new) = new {
+                    if let Some(old) = old {
+                        left.line(Some(old));
+                    }
+                    spans.extend(right.line(Some(new)));
+                } else {
+                    spans.extend(left.line(old.map(String::as_str)));
+                }
+                body.push(Line::from(spans));
+                true
+            };
+            let mut lines = hunk.lines.as_slice();
+            let mut complete = true;
+            while complete && let Some((first, tail)) = lines.split_first() {
+                if first.starts_with(' ') {
+                    complete = row(Some(first), Some(first));
+                    lines = tail;
+                } else {
+                    let deletes = lines.iter().take_while(|s| s.starts_with('-')).count();
+                    let (before, tail) = lines.split_at(deletes);
+                    let adds = tail.iter().take_while(|s| s.starts_with('+')).count();
+                    let (after, tail) = tail.split_at(adds);
+                    if split {
+                        complete = (0..before.len().max(after.len()))
+                            .all(|i| row(before.get(i), after.get(i)));
+                    } else {
+                        complete = before.iter().all(|line| row(Some(line), None))
+                            && after.iter().all(|line| row(None, Some(line)));
+                    }
+                    lines = tail;
                 }
             }
+            if !complete {
+                body.push(Line::styled("  ⋯ hunk continues", theme.diff().header));
+            }
         }
-        if hidden > 0 {
-            let noun = if hidden == 1 { "line" } else { "lines" };
-            body.push(Line::styled(
-                format!("⋯ {hidden} more changed {noun}"),
-                diff.header,
-            ));
-        }
-        Block::new("edit", theme.accent, target)
-            .fill(theme.block)
-            .body(body)
+        Block::new(
+            if failed { "Attempted" } else { "Patched" },
+            theme.dim.unwrap_or(theme.text),
+            vec![Span::raw(label)],
+        )
+        .fill(theme.block)
+        .facts(format!("+{added} −{removed}"))
+        .body(body)
     }
 }
 
@@ -166,60 +281,53 @@ mod tests {
         layout::Rect,
         widgets::{Paragraph, Widget},
     };
+    use serde_json::json;
 
     #[test]
-    fn diff_styles_survive_layout_and_selection_in_every_preset() {
-        let file = files(
-            "*** Update File: src/ui.rs\n-let title = old();\n+let title = new();\n+save(title);",
-        )
-        .remove(0);
-        for name in ["dark", "light", "terminal"] {
+    fn numbered_context_realigns_after_an_insertion() {
+        let data = json!({"patch_v1":[{"path":"src/ui.rs","single_side":false,"hunks":[{
+            "old":20,"new":20,"lines":[
+                " use crate::theme::Theme;", " ", " fn draw(theme: Theme) {",
+                "-    let tint = theme.error;", "+    let tint = theme.removed;",
+                "+    paint(tint);", " }"
+            ]
+        }]}]});
+        let files = recorded(&data).unwrap();
+        for name in ["charcoal", "dark", "light", "terminal"] {
             let (theme, _) = crate::ui::theme::resolve(Some(name), &Default::default()).unwrap();
-            for width in [80_u16, 160] {
-                for selected in [false, true] {
-                    let mut rows = file
-                        .block(width.into(), Verbosity::Verbose, theme)
-                        .lines(width.into());
-                    if selected {
-                        for row in &mut rows {
-                            block::highlight(row, theme);
-                        }
+            for width in [80u16, 160] {
+                let rows = files[0]
+                    .block(width.into(), Verbosity::Normal, theme, false)
+                    .lines(width.into());
+                let area = Rect::new(0, 0, width, rows.len() as u16);
+                let mut buffer = Buffer::empty(area);
+                Paragraph::new(rows.clone()).render(area, &mut buffer);
+                let text = |n: usize| {
+                    rows[n]
+                        .to_string()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                if width == 160 {
+                    assert_eq!(text(6), "▎ 24 + paint(tint);");
+                    assert_eq!(text(7), "▎ 24 } 25 }");
+                    assert_eq!(buffer[(8, 6)].bg, theme.block);
+                    assert_eq!(buffer[(150, 6)].bg, theme.added);
+                    if name == "charcoal" {
+                        assert!(
+                            rows[2]
+                                .spans
+                                .iter()
+                                .filter_map(|s| s.style.fg)
+                                .collect::<std::collections::HashSet<_>>()
+                                .len()
+                                >= 4
+                        );
                     }
-                    let area = Rect::new(0, 0, width, rows.len() as u16);
-                    let mut buffer = Buffer::empty(area);
-                    Paragraph::new(rows).render(area, &mut buffer);
-                    let (before, after, end_before) = if width == 80 {
-                        ((2, 1), (2, 2), (78, 1))
-                    } else {
-                        ((2, 2), (82, 2), (78, 2))
-                    };
-                    for (pos, end, accent, surface) in [
-                        (before, end_before, theme.error, theme.removed),
-                        (after, (width - 2, after.1), theme.ok, theme.added),
-                    ] {
-                        let terminal = name == "terminal";
-                        let code_bg = if terminal && selected {
-                            theme.select
-                        } else if terminal {
-                            ratatui::style::Color::Reset
-                        } else {
-                            surface
-                        };
-                        assert_eq!(buffer[pos].bg, if terminal { accent } else { surface });
-                        if !terminal {
-                            assert_eq!(buffer[pos].fg, accent);
-                        }
-                        assert_eq!(buffer[(pos.0 + 1, pos.1)].fg, theme.text);
-                        assert_eq!(buffer[(pos.0 + 1, pos.1)].bg, code_bg);
-                        assert_eq!(buffer[end].bg, code_bg);
-                    }
-                    assert_eq!(buffer[before].symbol(), "-");
-                    assert_eq!(buffer[after].symbol(), "+");
-                    if width == 160 {
-                        let neutral = if selected { theme.select } else { theme.block };
-                        assert_eq!(buffer[(3, 3)].bg, neutral);
-                        assert_ne!(buffer[(80, 2)].fg, buffer[(80, 2)].bg);
-                    }
+                } else {
+                    assert_eq!(text(5), "▎ 23 - let tint = theme.error;");
+                    assert_eq!(text(8), "▎ 25 }");
                 }
             }
         }
