@@ -1098,7 +1098,7 @@ impl App {
                     .release(column, row)
                     .or_else(|| self.beside.release(column, row))
                 {
-                    self.copy_text(text, "selection");
+                    self.copy_text(&text, "selection").await;
                 }
             }
             // A pasted address goes into the sign-in that waits for it.
@@ -1301,18 +1301,18 @@ impl App {
                 .select(if key.code == KeyCode::Up { -1 } else { 1 });
             return;
         }
-        if let Some(item) = self.transcript.chosen() {
-            let (text, kind) = (item.copy_text(), item.kind());
+        if self.transcript.selected.is_some() {
             match key.code {
                 KeyCode::Enter => return self.transcript.toggle(),
                 KeyCode::Esc => return self.transcript.deselect(),
-                KeyCode::Char('c') if !ctrl => {
-                    self.copy_text(text, &kind);
-                    return self.transcript.deselect();
-                }
-                KeyCode::Char('@') => {
-                    self.input
-                        .insert_str(format!("{kind}:\n```\n{text}\n```\n"));
+                KeyCode::Char(ch @ ('c' | '@')) if ch == '@' || !ctrl => {
+                    let (text, kind) = self.transcript.chosen().expect("selected block");
+                    if ch == 'c' {
+                        self.copy_text(&text, &kind).await;
+                    } else {
+                        self.input
+                            .insert_str(format!("{kind}:\n```\n{text}\n```\n"));
+                    }
                     return self.transcript.deselect();
                 }
                 _ => self.transcript.deselect(),
@@ -1398,12 +1398,11 @@ impl App {
         }
     }
 
-    fn copy_text(&mut self, text: String, kind: &str) {
-        match crossterm::execute!(
-            std::io::stdout(),
-            crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
-        ) {
-            Ok(()) => self.view.notice(Level::Info, format!("copied {kind}")),
+    async fn copy_text(&mut self, text: &str, kind: &str) {
+        match screen::copy_to_clipboard(text).await {
+            Ok(destination) => self
+                .view
+                .notice(Level::Info, format!("sent {kind} to {destination}")),
             Err(error) => self
                 .view
                 .notice(Level::Warn, format!("could not copy {kind}: {error}")),

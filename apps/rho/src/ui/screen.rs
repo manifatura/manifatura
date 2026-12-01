@@ -15,6 +15,44 @@ use super::{App, Item, View};
 /// From how many columns a subagent shows beside the session instead of in its place.
 const SIDE_BY_SIDE: u16 = 160;
 
+pub(super) async fn copy_to_clipboard(text: &str) -> anyhow::Result<&'static str> {
+    if std::env::var_os("TMUX").is_some_and(|value| !value.is_empty()) {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+
+        // tmux's default set-clipboard=external ignores OSC 52 from inside a pane. Let
+        // tmux load its own buffer and forward it to the attached terminal.
+        let mut child = tokio::process::Command::new("tmux")
+            .args(["load-buffer", "-w", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async move {
+            let written = stdin.write_all(text.as_bytes()).await;
+            drop(stdin);
+            let output = child.wait_with_output().await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "tmux load-buffer failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            written?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok("tmux")
+    } else {
+        crossterm::execute!(
+            io::stdout(),
+            crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
+        )?;
+        Ok("the terminal clipboard")
+    }
+}
+
 /// Endpoints in the displayed rows, ordered by (row, terminal column).
 #[derive(Clone, Copy)]
 struct Drag {
@@ -48,6 +86,8 @@ impl Drag {
 #[derive(Default)]
 pub(super) struct Transcript {
     items: Vec<Item>,
+    /// For each item, the first item of its selectable block, if any.
+    block_owners: Vec<Option<usize>>,
     /// Start of each item's rows. Rewrap completed items only when the width changes.
     starts: Vec<usize>,
     rows: Vec<Line<'static>>,
@@ -122,6 +162,19 @@ impl Transcript {
                     continue;
                 }
             }
+            let owner = match &item {
+                Item::Assistant {
+                    update: false,
+                    opens: false,
+                    ..
+                } => self
+                    .items
+                    .iter()
+                    .rposition(|item| matches!(item, Item::Assistant { opens: true, .. }))
+                    .and_then(|i| self.block_owners[i]),
+                _ => item.selectable().then_some(self.items.len()),
+            };
+            self.block_owners.push(owner);
             self.items.push(item);
         }
         let mut anchor = None;
@@ -168,13 +221,32 @@ impl Transcript {
             true => item.open_lines(width),
             false => item.lines(width),
         };
-        if self.selected == Some(i) && !item.is_patch() {
+        if self.selected.is_some() && self.selected == self.block_owners[i] && !item.is_patch() {
             let theme = super::theme::theme();
             for row in &mut rows {
                 super::block::highlight(row, theme);
             }
         }
         rows
+    }
+
+    /// The opener and its continuation chunks. Notices can appear between chunks.
+    fn block_items(&self, owner: usize) -> impl Iterator<Item = usize> + '_ {
+        let answer = matches!(self.items[owner], Item::Assistant { .. });
+        std::iter::once(owner).chain(
+            (owner + 1..self.starts.len())
+                .take_while(move |&i| {
+                    answer && !matches!(self.items[i], Item::Assistant { opens: true, .. })
+                })
+                .filter(move |&i| self.block_owners[i] == Some(owner)),
+        )
+    }
+
+    fn redraw_block(&mut self, owner: usize) {
+        let items: Vec<_> = self.block_items(owner).collect();
+        for i in items {
+            self.redraw(i);
+        }
     }
 
     /// Draws item `i` again, after it was selected, opened or closed.
@@ -195,7 +267,7 @@ impl Transcript {
     /// goes back to the composer. The block comes into view.
     pub(super) fn select(&mut self, step: isize) {
         let blocks: Vec<usize> = (0..self.starts.len())
-            .filter(|&i| self.items[i].selectable())
+            .filter(|&i| self.block_owners[i] == Some(i))
             .collect();
         let at = self
             .selected
@@ -208,10 +280,10 @@ impl Transcript {
         };
         let before = std::mem::replace(&mut self.selected, next);
         if let Some(before) = before {
-            self.redraw(before);
+            self.redraw_block(before);
         }
         if let Some(next) = next {
-            self.redraw(next);
+            self.redraw_block(next);
             self.reveal(next);
         }
     }
@@ -220,10 +292,18 @@ impl Transcript {
     fn reveal(&mut self, i: usize) {
         let height = usize::from(self.area.height).max(1);
         let start = self.starts[i];
-        let end = self.starts.get(i + 1).copied().unwrap_or(self.rows.len());
+        let last = self.block_items(i).last().unwrap_or(i);
+        let end = self
+            .starts
+            .get(last + 1)
+            .copied()
+            .unwrap_or(self.rows.len());
         let top = self.top.unwrap_or(self.bottom);
-        // Above the view, or taller than it, it shows from its start; below, to its end.
-        let wanted = if start < top || end - start > height {
+        let tall = end - start > height;
+        // Leave the viewport alone when a tall block is already partly visible.
+        let wanted = if tall && start < top + height && end > top {
+            None
+        } else if start < top || tall {
             Some(start)
         } else if end > top + height {
             Some(end - height)
@@ -286,13 +366,14 @@ impl Transcript {
         self.starts
             .partition_point(|&start| start <= index)
             .checked_sub(1)
-            .filter(|&i| self.items[i].selectable())
+            .and_then(|i| self.block_owners[i])
     }
 
     /// Paint only the visible rows, leaving the keyboard selection and cached transcript alone.
     fn draw_hover(&self, f: &mut Frame, pointer: Position, uncovered: Rect) {
-        let area = conversation_area(self.area).intersection(uncovered);
-        if self.drag.is_some() || !area.contains(pointer) {
+        let area = conversation_area(self.area);
+        let uncovered = area.intersection(uncovered);
+        if self.drag.is_some() || !uncovered.contains(pointer) {
             return;
         }
         let Some(i) = self.block_at_row(usize::from(pointer.y - area.y)) else {
@@ -301,22 +382,14 @@ impl Transcript {
         if self.selected == Some(i) || self.items[i].is_patch() {
             return;
         }
-        let top = self.top.unwrap_or(self.bottom);
-        let start = self.starts[i].saturating_sub(top);
-        let end = self
-            .starts
-            .get(i + 1)
-            .copied()
-            .unwrap_or(self.rows.len())
-            .saturating_sub(top)
-            .min(self.visible.len());
-        for (offset, line) in self.visible[start..end].iter().enumerate() {
+        for (offset, line) in self.visible.iter().enumerate() {
+            let y = area.y + offset as u16;
+            if y < uncovered.y || y >= uncovered.bottom() || self.block_at_row(offset) != Some(i) {
+                continue;
+            }
             let mut line = line.clone();
             super::block::highlight(&mut line, super::theme::theme());
-            f.render_widget(
-                line,
-                Rect::new(area.x, area.y + (start + offset) as u16, area.width, 1),
-            );
+            f.render_widget(line, Rect::new(area.x, y, uncovered.right() - area.x, 1));
         }
     }
 
@@ -356,13 +429,18 @@ impl Transcript {
     /// Lets go of the selection.
     pub(super) fn deselect(&mut self) {
         if let Some(i) = self.selected.take() {
-            self.redraw(i);
+            self.redraw_block(i);
         }
     }
 
-    /// The selected item.
-    pub(super) fn chosen(&self) -> Option<&Item> {
-        self.selected.and_then(|i| self.items.get(i))
+    /// The selected block's source text and label.
+    pub(super) fn chosen(&self) -> Option<(String, String)> {
+        let owner = self.selected?;
+        let text = self
+            .block_items(owner)
+            .map(|i| self.items[i].copy_text())
+            .collect();
+        Some((text, self.items[owner].kind()))
     }
 
     pub(super) fn wheel(&mut self, column: u16, row: u16, up: bool) {
@@ -735,6 +813,75 @@ mod tests {
             assert_eq!(transcript.release(body.x + 2, area.y + row as u16), None);
             assert_eq!(transcript.opened.contains(&0), opened);
         }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_reply_is_one_selectable_block_even_from_its_table() {
+        let mut app = super::super::tests::loading_app();
+        let mut term = Terminal::new(TestBackend::new(72, 36)).unwrap();
+        let first = "First paragraph.\n\n";
+        let table = "| Item | State |\n| --- | --- |\n| Example | Ready |\n\n";
+        let last = "Last paragraph.";
+        app.view.push(Item::answer("Earlier reply."));
+        app.view.apply(&Event::TextDelta {
+            turn: "t".into(),
+            text: first.into(),
+        });
+        term.draw(|frame| app.draw_screen(frame)).unwrap();
+        app.view
+            .notice(super::super::Level::Info, "A notice between chunks.");
+        app.view.apply(&Event::TextDelta {
+            turn: "t".into(),
+            text: format!("{table}{last}"),
+        });
+        let reply = format!("{first}{table}{last}");
+        app.view.apply(&Event::MessageAppended {
+            turn: "t".into(),
+            message: Message::assistant(&reply),
+            usage: None,
+        });
+        term.draw(|frame| app.draw_screen(frame)).unwrap();
+        let body = conversation_area(app.transcript.area);
+        let row = |needle: &str| {
+            body.y
+                + app
+                    .transcript
+                    .visible
+                    .iter()
+                    .position(|line| line.to_string().contains(needle))
+                    .unwrap_or_else(|| panic!("missing row for {needle}")) as u16
+        };
+        let (earlier_y, first_y, notice_y, table_y, last_y) = (
+            row("Earlier reply"),
+            row("First paragraph"),
+            row("A notice"),
+            row("Example"),
+            row("Last paragraph"),
+        );
+        app.input(Input::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: body.x + 5,
+            row: table_y,
+            modifiers: KeyModifiers::NONE,
+        }))
+        .await;
+        term.draw(|frame| app.draw_screen(frame)).unwrap();
+        let highlighted =
+            |y| term.backend().buffer()[(body.x + 5, y)].bg == super::super::theme::theme().select;
+        assert!(highlighted(first_y));
+        assert!(highlighted(table_y));
+        assert!(highlighted(last_y));
+        assert!(!highlighted(earlier_y));
+        assert!(!highlighted(notice_y));
+
+        app.input(Input::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)))
+            .await;
+        assert_eq!(app.transcript.chosen().unwrap().0, reply);
+        app.input(Input::Key(KeyEvent::from(KeyCode::Char('@'))))
+            .await;
+        assert!(app.text().contains(&reply));
+        app.input(Input::Paste("pasted\r\ntext".into())).await;
+        assert!(app.text().ends_with("pasted\ntext"));
     }
 
     #[test]

@@ -1002,13 +1002,13 @@ impl Item {
                 text,
                 update: true,
                 opens,
-            } => out.extend(update(text, *opens, width)),
+            } => out.extend(update(text.trim_end(), *opens, width)),
             Item::Assistant { text, opens, .. } => {
                 if !opens {
                     // The previous paragraph already ends with a padded row.
                     out.clear();
                 }
-                out.extend(answer(text, *opens, width));
+                out.extend(answer(text.trim_end(), *opens, width));
             }
             Item::Reasoning { text, seconds } => {
                 let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
@@ -1667,7 +1667,8 @@ impl View {
         if end == 0 {
             return;
         }
-        let text = rest[..end].trim_end();
+        // Keep the source separators for copying the whole reply; rendering trims each chunk.
+        let text = &rest[..end];
         if !text.trim().is_empty() {
             // Paragraphs keep the blank line between them, as the whole reply rendered would have.
             let opens = !self.opened;
@@ -2697,7 +2698,7 @@ mod tests {
                     text: thought.into(),
                     seconds: Some(0)
                 },
-                Item::answer("One.")
+                Item::answer("One.\n\n")
             ]
         );
         // In the scrollback it folds to its first line.
@@ -2709,7 +2710,7 @@ mod tests {
         assert_eq!(
             view.take_committed(),
             [Item::Assistant {
-                text: "```\na\n\nb\n```".into(),
+                text: "```\na\n\nb\n```\n".into(),
                 update: false,
                 opens: false
             }]
