@@ -3516,6 +3516,10 @@ mod tests {
         term.draw(|f| app.draw_screen(f)).unwrap();
         let rendered = term.backend().to_string();
         assert!(rendered.contains("Delete session-10?"), "{rendered}");
+        assert!(rendered.contains("Enter/y delete"), "{rendered}");
+        assert_eq!(rendered.matches("keep it").count(), 1, "{rendered}");
+        assert!(!rendered.contains("Enter resume"), "{rendered}");
+        assert!(app.action_lines(60).is_none());
         app.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
             .await;
         assert!(!app.resume_delete && app.sessions.len() == 12);

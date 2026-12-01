@@ -244,8 +244,7 @@ impl App {
         }
     }
 
-    /// An action that waits for you, as a block by the composer, with its keys under it: `/connect`, or
-    /// deleting a session.
+    /// A sign-in action that waits for you, with its keys under the block.
     pub(super) fn action_lines(&self, width: usize) -> Option<Vec<Line<'static>>> {
         let theme = theme();
         let inner = super::block::inner(width);
@@ -287,47 +286,6 @@ impl App {
             .status(super::block::Status::Running)
             .body(body);
             (block, "Enter use the pasted address · Esc cancel")
-        } else if self.resume_delete {
-            let found = self.resume_found();
-            let session = found
-                .get(self.resume_pick.unwrap_or(0))
-                .map(|(i, _)| &self.sessions[*i])?;
-            let name = session
-                .label
-                .clone()
-                .unwrap_or_else(|| session.id.to_string());
-            let block = super::block::Block::new(
-                "delete",
-                theme.error,
-                vec![
-                    Span::styled(name, Style::new().fg(theme.bright)),
-                    Span::styled("  and its subagents' sessions", dim()),
-                ],
-            )
-            .fill(theme.waiting)
-            .body(vec![Line::from(vec![
-                Span::styled(
-                    " y ",
-                    Style::new()
-                        .fg(theme.accent)
-                        .bg(theme.select)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "Delete ",
-                    Style::new()
-                        .fg(theme.bright)
-                        .bg(theme.select)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("   "),
-                Span::styled(
-                    "n ",
-                    Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("Keep it"),
-            ])]);
-            (block, "y delete · n keep it · Esc keep it")
         } else {
             return None;
         };
@@ -561,7 +519,7 @@ impl App {
         let detail = match chosen {
             Some(session) if self.resume_delete => Some(Line::styled(
                 format!(
-                    "Delete {}? Enter or y deletes it, with its subagents · any other key keeps it",
+                    "Delete {}? Includes its subagents.",
                     session.label.as_deref().unwrap_or(session.id.as_str())
                 ),
                 super::theme::warn(),
@@ -579,12 +537,16 @@ impl App {
             selected,
             name_width: width.saturating_sub(30).max(width / 3).min(60),
             detail: detail.into_iter().collect(),
-            keys: &[
-                ("↑↓", "move"),
-                ("Enter", "resume"),
-                ("Ctrl-D", "delete"),
-                ("Esc", "clear, then close"),
-            ],
+            keys: if self.resume_delete {
+                &[("Enter/y", "delete"), ("any other key", "keep it")]
+            } else {
+                &[
+                    ("↑↓", "move"),
+                    ("Enter", "resume"),
+                    ("Ctrl-D", "delete"),
+                    ("Esc", "clear, then close"),
+                ]
+            },
             empty: format!("No session matches \"{}\"", self.resume_query),
         }
         .lines(width, height)
@@ -774,7 +736,7 @@ impl App {
             .filter(|_| viewing.is_none())
             .map(|i| at(&parts, i));
         let tasks = self.tasks_button.is_some() || !self.children.is_empty();
-        let hint = if self.connect.is_some() || self.resume_delete || self.mcp_sign.is_some() {
+        let hint = if self.connect.is_some() || self.mcp_sign.is_some() {
             "Esc cancel"
         } else if self.transcript.selected.is_some() {
             "Enter open · c copy · @ attach · Alt-↑↓ next · Esc back"
