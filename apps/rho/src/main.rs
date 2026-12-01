@@ -6,8 +6,8 @@ mod cli;
 mod connect;
 mod mcp;
 mod paths;
-mod plan;
 mod provider;
+mod tools;
 mod ui;
 
 use std::io::IsTerminal;

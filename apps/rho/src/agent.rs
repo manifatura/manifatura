@@ -239,7 +239,7 @@ pub(crate) async fn prepare(
     use manifatura::tools::{apply_patch_with_preview, glob, grep, read};
     let mut tools = vec![read(), grep(), glob(), apply_patch_with_preview()];
     tools.extend(exec.tools());
-    tools.push(crate::plan::update_plan());
+    tools.push(crate::tools::update_plan());
     let (progress, watched) = tokio::sync::mpsc::unbounded_channel();
     let project = paths::project_config(&cwd)?;
     let workspace = cwd.clone();
