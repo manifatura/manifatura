@@ -747,28 +747,6 @@ fn tool_details(name: &str, input: &Value) -> Details {
     }
 }
 
-/// The files a patch changes, each with the lines it adds and removes.
-fn patch_counts(patch: &str) -> Vec<(String, usize, usize)> {
-    let mut out: Vec<(String, usize, usize)> = Vec::new();
-    for line in patch.lines() {
-        let file = ["*** Add File: ", "*** Update File: ", "*** Delete File: "]
-            .iter()
-            .find_map(|p| line.strip_prefix(p));
-        if let Some(path) = file {
-            out.push((path.to_owned(), 0, 0));
-        } else if line.starts_with("***") {
-            continue;
-        } else if let Some(last) = out.last_mut() {
-            if line.starts_with('+') {
-                last.1 += 1;
-            } else if line.starts_with('-') {
-                last.2 += 1;
-            }
-        }
-    }
-    out
-}
-
 /// Seconds as `42s` or `6m 20s`.
 fn duration(seconds: u64) -> String {
     match seconds {
@@ -1416,7 +1394,7 @@ impl View {
         match name {
             "update_plan" => self.plan = plan::steps(input),
             "apply_patch" => {
-                self.count_changes(patch_counts(input["input"].as_str().unwrap_or_default()))
+                self.count_changes(patch::counts(input["input"].as_str().unwrap_or_default()))
             }
             _ => {}
         }
@@ -1902,7 +1880,7 @@ impl View {
                 let scope = tool_scope(name, input);
                 let details = tool_details(name, input);
                 let changes = match name.as_str() {
-                    "apply_patch" => patch_counts(input["input"].as_str().unwrap_or_default()),
+                    "apply_patch" => patch::counts(input["input"].as_str().unwrap_or_default()),
                     _ => Vec::new(),
                 };
                 if name == "update_plan" {

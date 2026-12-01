@@ -78,6 +78,21 @@ pub(super) fn files(input: &str) -> Vec<FileEdit> {
     files
 }
 
+/// The files a requested patch changes, with their added and removed line counts.
+pub(super) fn counts(input: &str) -> Vec<(String, usize, usize)> {
+    files(input)
+        .into_iter()
+        .map(|FileEdit(file)| {
+            let (mut added, mut removed) = (0, 0);
+            for line in file.hunks.iter().flat_map(|hunk| &hunk.lines) {
+                added += usize::from(line.starts_with('+'));
+                removed += usize::from(line.starts_with('-'));
+            }
+            (file.path, added, removed)
+        })
+        .collect()
+}
+
 struct Pane<'a> {
     number: Option<usize>,
     width: usize,
@@ -260,6 +275,37 @@ mod tests {
         widgets::{Paragraph, Widget},
     };
     use serde_json::json;
+
+    #[test]
+    fn counts_changes_across_files_moves_and_empty_hunks() {
+        let input = "\
+*** Begin Patch
+*** Update File: before.rs
+*** Move to: after.rs
+@@ first
+-old
++new
++extra
+@@ empty
+@@ last
+ unchanged
+-removed
+*** Add File: added.rs
++one
+*** Delete File: deleted.rs
+*** End of Patch
+";
+        let previews = files(input);
+        assert_eq!(previews[0].0.moved_to.as_deref(), Some("after.rs"));
+        assert_eq!(
+            counts(input),
+            [
+                ("before.rs".into(), 2, 2),
+                ("added.rs".into(), 1, 0),
+                ("deleted.rs".into(), 0, 0),
+            ]
+        );
+    }
 
     #[test]
     fn numbered_context_realigns_after_an_insertion() {
