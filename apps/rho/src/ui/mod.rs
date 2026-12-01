@@ -90,6 +90,15 @@ pub(crate) struct Start {
 
 type TitleSuggestion = (Session, String);
 
+/// A message held until workspace startup finishes.
+#[derive(Debug, PartialEq, Eq)]
+enum PendingMessage {
+    /// The initial session is not known yet.
+    AwaitingWorkspace(String),
+    /// Send to this session even if the user switches before startup finishes.
+    ForSession { id: SessionId, text: String },
+}
+
 struct App {
     transcript: Transcript,
     connect: Option<Dialog>,
@@ -140,7 +149,7 @@ struct App {
     opening_servers: HashMap<Id, (String, AbortHandle)>,
     reconnecting_servers: HashMap<String, AbortHandle>,
     /// Enter during startup submits once, to the conversation selected at the time.
-    pending_message: Option<(Option<SessionId>, String)>,
+    pending_message: Option<PendingMessage>,
     events: Option<broadcast::Receiver<Event>>,
     approvals: Option<broadcast::Receiver<ApprovalEvent>>,
     commands: Option<broadcast::Receiver<ExecEvent>>,
@@ -518,8 +527,11 @@ impl App {
     }
 
     async fn ready(&mut self, prepared: Prepared) -> Result<()> {
-        if let Some((id @ None, _)) = &mut self.pending_message {
-            *id = Some(prepared.id.clone());
+        if let Some(PendingMessage::AwaitingWorkspace(text)) = &mut self.pending_message {
+            self.pending_message = Some(PendingMessage::ForSession {
+                id: prepared.id.clone(),
+                text: std::mem::take(text),
+            });
         }
         self.model = prepared.model.clone();
         self.effort = prepared.effort;
@@ -1428,7 +1440,13 @@ impl App {
                 );
                 return;
             }
-            self.pending_message = Some((self.ready.as_ref().map(|r| r.id.clone()), text));
+            self.pending_message = Some(match &self.ready {
+                Some(ready) => PendingMessage::ForSession {
+                    id: ready.id.clone(),
+                    text,
+                },
+                None => PendingMessage::AwaitingWorkspace(text),
+            });
             self.view.notice(
                 Level::Info,
                 "Waiting for MCP servers; your message will send when ready",
@@ -1460,7 +1478,7 @@ impl App {
         if self.pending_message.is_none() || self.opening_workspace() {
             return;
         }
-        let Some((Some(id), text)) = self.pending_message.take() else {
+        let Some(PendingMessage::ForSession { id, text }) = self.pending_message.take() else {
             return;
         };
         let ready = self.ready.as_ref().expect("workspace loaded");
@@ -2678,10 +2696,10 @@ mod tests {
         assert_eq!(app.text(), "unfinished draft");
         assert_eq!(
             app.pending_message,
-            Some((
-                Some(from_palette.clone()),
-                "/startup-review draft task".into()
-            ))
+            Some(PendingMessage::ForSession {
+                id: from_palette.clone(),
+                text: "/startup-review draft task".into(),
+            })
         );
         assert!(app.abort.is_none());
         assert!(app.history.iter().all(|entry| entry != "unfinished draft"));
@@ -2800,7 +2818,9 @@ mod tests {
             .await;
         assert_eq!(
             app.pending_message,
-            Some((None, "draft\nsecond line".into()))
+            Some(PendingMessage::AwaitingWorkspace(
+                "draft\nsecond line".into()
+            ))
         );
         assert!(app.text().is_empty());
         app.input(Input::Paste("another draft".into())).await;

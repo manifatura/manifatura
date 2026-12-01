@@ -3,7 +3,7 @@
 use manifatura::{Session, SessionId};
 
 use super::{
-    App, palette,
+    App, PendingMessage, palette,
     view::{Item, Level},
 };
 use crate::agent::{fit_effort, recent_sessions, recorded_choice};
@@ -64,10 +64,7 @@ impl App {
             return;
         }
         self.named.remove(&id);
-        if self
-            .pending_message
-            .as_ref()
-            .is_some_and(|(target, _)| target.as_ref() == Some(&id))
+        if matches!(&self.pending_message, Some(PendingMessage::ForSession { id: target, .. }) if target == &id)
         {
             self.pending_message = None;
         }
