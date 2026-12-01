@@ -10,7 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::Completion;
 use super::palette;
-use super::sidebar::{WIDTH as SIDEBAR, meter};
+use super::sidebar::meter;
 use super::theme::{error, theme, warn};
 use super::view::{accent, clip, dim, prompt_text_width, tokens, user_message_style};
 use super::{Activity, App, LOG_BUTTON, LOG_PANEL, SPINNER, ago};
@@ -71,10 +71,7 @@ impl App {
         if let Some(ask) = self.asks.front() {
             return ask.height(width, limit);
         }
-        let mut editor_width = conversation_area(Rect::new(0, 0, width, height)).width;
-        if self.sidebar_shown(width) {
-            editor_width -= SIDEBAR + 1;
-        }
+        let editor_width = conversation_area(Rect::new(0, 0, width, height)).width;
         let editor = self.editor_rows(editor_width);
         let logs = if self.logs_open {
             self.log.len().clamp(1, LOG_PANEL) + 1
@@ -89,13 +86,7 @@ impl App {
                 .len()
             + usize::from(self.files.hint().is_some());
         // Leave a blank row between the transcript and the controls when space permits.
-        let rows = (editor + 2 + extras.min(usize::from(limit)) as u16).min(limit);
-        if self.sidebar_shown(width) {
-            // The sidebar takes as many rows as it has, up to half the screen, above the footer.
-            let wanted = self.sidebar_lines().len() as u16 + 2;
-            return rows.max(wanted.min(height / 2).min(height.saturating_sub(2)));
-        }
-        rows
+        (editor + 2 + extras.min(usize::from(limit)) as u16).min(limit)
     }
 
     fn editor_rows(&self, width: u16) -> u16 {
@@ -143,7 +134,6 @@ impl App {
             ask.draw(f, rows);
             return;
         }
-        // The footer spans the width; the sidebar, when it shows, takes the right of the rows above it.
         let footer_row = (rows.height >= 2).then(|| {
             rows.height -= 1;
             Rect {
@@ -152,19 +142,8 @@ impl App {
                 ..rows
             }
         });
-        let show_sidebar = self.sidebar_shown(rows.width);
-        let mut composer_band = rows;
+        let composer_band = rows;
         rows = conversation_area(rows);
-        if show_sidebar {
-            let side = Rect {
-                x: rows.right() - SIDEBAR,
-                width: SIDEBAR,
-                ..rows
-            };
-            rows.width -= SIDEBAR + 1;
-            composer_band.width = side.x - composer_band.x;
-            self.draw_sidebar(f, side);
-        }
         let width = rows.width as usize;
         // Budget the editor first. Suggestions and logs only use spare rows.
         let reserved = if self.files.active() && rows.height >= 4 {
@@ -441,6 +420,7 @@ impl App {
     /// The command bar, at the top over the conversation, framed: whatever list is open.
     pub(super) fn draw_bar(&mut self, f: &mut Frame, screen: Rect, bottom: u16) {
         self.task_rows.clear();
+        self.bar_area = Rect::default();
         if screen.width < 20 || screen.height < 5 {
             return;
         }
@@ -465,6 +445,7 @@ impl App {
             height: most,
         };
         let theme = theme();
+        self.bar_area = area;
         // Everything behind the bar fades, so the bar is what stands out.
         let behind = Rect {
             height: bottom.saturating_sub(screen.y),

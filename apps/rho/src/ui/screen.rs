@@ -437,7 +437,7 @@ impl Transcript {
 
 impl App {
     pub(super) fn draw_screen(&mut self, f: &mut Frame) {
-        let screen = f.area();
+        let (screen, sidebar) = self.sidebar_layout(f.area());
         let dock = self.pane_height(screen.width, screen.height);
         let area = Rect {
             height: screen.height.saturating_sub(dock),
@@ -486,6 +486,7 @@ impl App {
                 ..screen
             },
         );
+        self.draw_sidebar(f, sidebar);
         self.draw_bar(f, screen, area.bottom());
     }
 }
@@ -498,6 +499,69 @@ mod tests {
     };
     use manifatura::{Event, Message};
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[tokio::test]
+    async fn sidebar_scroll_reaches_wrapped_files_without_scrolling_the_transcript() {
+        let mut app = super::super::tests::loading_app();
+        let changes = (0..12)
+            .map(|i| {
+                format!("*** Add File: long-directory-name/nested-directory/file-{i:02}.rs\n+item")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.view.apply(&Event::ActionStarted {
+            turn: "t".into(), call_id: "p".into(), name: "apply_patch".into(),
+            input: serde_json::json!({"input": format!("*** Begin Patch\n{changes}\n*** End Patch")}),
+        });
+        app.view.apply(&Event::ActionResult {
+            turn: "t".into(),
+            call_id: "p".into(),
+            name: "apply_patch".into(),
+            output: "done".into(),
+            is_error: false,
+        });
+        for i in 0..40 {
+            app.view.push(Item::User(format!("message {i}")));
+        }
+        let mut term = Terminal::new(TestBackend::new(99, 12)).unwrap();
+        app.input(Input::Key(KeyEvent::new(
+            KeyCode::Char('b'),
+            KeyModifiers::CONTROL,
+        )))
+        .await;
+        term.draw(|f| app.draw_screen(f)).unwrap();
+        assert_eq!(app.transcript.area.width, 99);
+        app.input(Input::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 98,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }))
+        .await;
+        term.draw(|f| app.draw_screen(f)).unwrap();
+        assert_eq!(app.sidebar_top, 3);
+        for _ in 0..3 {
+            app.input(Input::Key(KeyEvent::new(
+                KeyCode::PageDown,
+                KeyModifiers::SHIFT,
+            )))
+            .await;
+            term.draw(|f| app.draw_screen(f)).unwrap();
+        }
+        let last_row: String = (app.sidebar_area.x..app.sidebar_area.right())
+            .map(|x| term.backend().buffer()[(x, 11)].symbol())
+            .collect();
+        assert!(last_row.contains("file-11.rs +1 −0"), "{last_row}");
+        assert!(app.transcript.top.is_none());
+        let top = app.sidebar_top;
+        app.input(Input::Key(KeyEvent::from(KeyCode::PageUp))).await;
+        assert!(app.transcript.top.is_some());
+        assert_eq!(app.sidebar_top, top);
+        let mut wide = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        wide.draw(|f| app.draw_screen(f)).unwrap();
+        assert_eq!(app.transcript.area.width, 64);
+        assert_eq!(app.sidebar_top, top);
+    }
 
     #[test]
     fn a_click_toggles_the_block_but_a_drag_copies_visible_text() {

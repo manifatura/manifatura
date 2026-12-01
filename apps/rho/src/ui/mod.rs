@@ -271,6 +271,9 @@ struct App {
     effort: Option<Effort>,
     /// Whether the sidebar shows, and your themes, for `/theme`.
     sidebar: bool,
+    sidebar_area: Rect,
+    sidebar_top: usize,
+    bar_area: Rect,
     themes: theme::Themes,
 }
 
@@ -681,6 +684,9 @@ impl App {
             model: options.model.clone().unwrap_or_default(),
             effort: options.effort,
             sidebar: options.sidebar,
+            sidebar_area: Rect::default(),
+            sidebar_top: 0,
+            bar_area: Rect::default(),
             themes: options.themes.clone(),
         }
     }
@@ -980,6 +986,9 @@ impl App {
         if matches!(input, Input::Key(_) | Input::Paste(_) | Input::FocusLost) {
             self.transcript.cancel_drag();
             self.beside.cancel_drag();
+        }
+        if self.sidebar_input(&input) {
+            return;
         }
         if let Some(dialog) = &mut self.connect {
             if let Some(action) = dialog.input(input) {
@@ -1289,7 +1298,6 @@ impl App {
                 self.quit = true
             }
             (KeyCode::Char('l'), true) if self.logs => self.logs_open = !self.logs_open,
-            (KeyCode::Char('b'), true) => self.sidebar = !self.sidebar,
             (KeyCode::Char('k'), true) => self.open_everything(None),
             (KeyCode::Char('r'), true) => Box::pin(self.command("/sessions")).await,
             (KeyCode::Esc, _) if self.view.is_busy() => self.interrupt(),
@@ -3553,7 +3561,7 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(110, 16)).unwrap();
         for (target, model) in [(Some(0), "openai/gpt-6-luna"), (None, "gpt-test")] {
             app.viewing = target;
-            term.draw(|f| app.draw(f)).unwrap();
+            term.draw(|f| app.draw_screen(f)).unwrap();
             let screen = term.backend().to_string();
             assert_eq!(screen.matches(model).count(), 2, "{screen}");
         }
@@ -3566,14 +3574,14 @@ mod tests {
         app.input.insert_str("draft");
         for (width, sidebar) in [(64, false), (120, false), (120, true)] {
             app.sidebar = sidebar;
-            let height = app.pane_height(width, 40);
+            let height = 20;
             let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
             let sentinel = Color::Rgb(12, 34, 56);
             term.draw(|f| {
                 for cell in &mut f.buffer_mut().content {
                     cell.set_bg(sentinel);
                 }
-                app.draw(f);
+                app.draw_screen(f);
             })
             .unwrap();
             let buf = term.backend().buffer();
@@ -3594,14 +3602,12 @@ mod tests {
                 assert_eq!(buf[(0, row)].bg, theme::theme().band);
                 assert_eq!(buf[(right - 1, row)].bg, theme::theme().band);
             }
-            if sidebar {
-                assert_eq!(buf[(right, y)].bg, sentinel);
-            }
+            assert_eq!(right, if sidebar { width - 36 } else { width });
         }
     }
 
     #[test]
-    fn the_sidebar_opens_beside_the_composer_on_a_wide_terminal() {
+    fn the_sidebar_fills_the_screen_height_on_both_sides_of_the_breakpoint() {
         use ratatui::{Terminal, backend::TestBackend};
 
         let mut app = loading_app();
@@ -3616,19 +3622,23 @@ mod tests {
             ]}),
         });
         let draw = |app: &mut App, width: u16| {
-            let height = app.pane_height(width, 40);
-            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
-            term.draw(|f| app.draw(f)).unwrap();
+            let mut term = Terminal::new(TestBackend::new(width, 20)).unwrap();
+            term.draw(|f| app.draw_screen(f)).unwrap();
+            if app.sidebar {
+                for y in 0..20 {
+                    assert_eq!(term.backend().buffer()[(width - 36, y)].symbol(), "│");
+                }
+            }
             term.backend().to_string()
         };
         assert!(!draw(&mut app, 120).contains("SESSION"));
         app.sidebar = true;
-        let screen = draw(&mut app, 120);
-        for text in ["SESSION", "gpt-test · high", "25%", "PLAN 1/2", "● Fix"] {
-            assert!(screen.contains(text), "{text}: {screen}");
+        for width in [99, 100] {
+            let screen = draw(&mut app, width);
+            for text in ["SESSION", "gpt-test · high", "25%", "PLAN 1/2", "● Fix"] {
+                assert!(screen.contains(text), "{text}: {screen}");
+            }
         }
-        // Too narrow, it stays shut.
-        assert!(!draw(&mut app, 80).contains("SESSION"));
     }
 
     #[test]

@@ -207,10 +207,13 @@ that matter now. An approval is a block that waits for you, each answer led by i
 `/models` lists the models, a row each with its efforts, each model's default in bright and the session's model
 marked `●`: ↑↓ move to a model at its default, ←→ change the effort, Enter uses them here and for new sessions.
 
-Ctrl-B (or `/sidebar`) opens a sidebar beside the composer on terminals 100 columns or wider: the session's model, effort
-and context, the plan, the files changed, the background commands and subagents, the MCP servers and the skills. It is off
-unless `sidebar = true`. `/theme <name>` switches the colours and saves the choice; lines already in the scrollback keep
-theirs.
+Ctrl-B (or `/sidebar`) toggles the full-height sidebar. At 100 columns or wider, it sits beside the transcript and composer.
+On narrower terminals, it overlays their right edge without rewrapping the transcript. Scroll the sidebar with
+Shift-PgUp/PgDn or, with mouse support on, the wheel over the pane. PgUp/PgDn still scroll the transcript.
+The sidebar shows the session’s model, effort and context, every plan step, changed file, background command, subagent,
+MCP server and skill. Set `sidebar = true` to start with it open.
+
+`/theme <name>` switches the colours and saves the choice; lines already in the scrollback keep theirs.
 
 `terminal` uses your terminal's own colours and is the default. The other presets ship as [standalone TOML files](themes/).
 To make a personal theme, copy [dracula.toml](themes/dracula.toml) to `$XDG_CONFIG_HOME/rho/themes/mine.toml`
