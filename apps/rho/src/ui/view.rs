@@ -8,6 +8,7 @@
 
 mod exec;
 mod patch;
+mod plan;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -741,36 +742,9 @@ fn tool_details(name: &str, input: &Value) -> Details {
                 wait: input["chars"].as_str().unwrap_or("").is_empty(),
             }),
         "apply_patch" => Details::Patch(patch::files(input["input"].as_str().unwrap_or_default())),
-        "update_plan" => Details::Plan(
-            plan_steps(input)
-                .into_iter()
-                .map(|(step, status)| match status.as_str() {
-                    "completed" => (format!("✓ {step}"), dim()),
-                    "in_progress" => (format!("● {step}"), accent()),
-                    _ => (format!("○ {step}"), Style::new()),
-                })
-                .collect(),
-        ),
+        "update_plan" => Details::Plan(plan::checklist(input)),
         _ => Details::None,
     }
-}
-
-/// A plan's steps and their status (`pending`, `in_progress`, `completed`).
-fn plan_steps(input: &Value) -> Vec<(String, String)> {
-    input["plan"]
-        .as_array()
-        .map(|steps| {
-            steps
-                .iter()
-                .map(|s| {
-                    (
-                        s["step"].as_str().unwrap_or_default().to_owned(),
-                        s["status"].as_str().unwrap_or("pending").to_owned(),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// The files a patch changes, each with the lines it adds and removes.
@@ -1440,7 +1414,7 @@ impl View {
     /// Takes what a call did into the plan and the changed files.
     fn track(&mut self, name: &str, input: &Value) {
         match name {
-            "update_plan" => self.plan = plan_steps(input),
+            "update_plan" => self.plan = plan::steps(input),
             "apply_patch" => {
                 self.count_changes(patch_counts(input["input"].as_str().unwrap_or_default()))
             }
@@ -1932,7 +1906,7 @@ impl View {
                     _ => Vec::new(),
                 };
                 if name == "update_plan" {
-                    self.plan = plan_steps(input);
+                    self.plan = plan::steps(input);
                 }
                 let (name, subagent) = shown_name(name, input);
                 let started = Instant::now();
