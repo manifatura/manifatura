@@ -6,6 +6,8 @@
 //! `run`, a subagent's name, an MCP server's), and the answer. Reads, searches and finds made back to back
 //! merge into one block, a row per call. Updates between calls are a line led by `rho`, outside any block.
 
+mod patch;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -96,7 +98,7 @@ pub(crate) struct ToolOutput {
     children: Vec<String>,
     seconds: Option<u64>,
     /// Lines shown under the call: a patch's changes, a plan's steps.
-    details: Vec<(String, Style)>,
+    details: Details,
     /// How much of it the scrollback shows.
     verbosity: Verbosity,
 }
@@ -109,8 +111,13 @@ fn looks(name: &str) -> bool {
 /// How many of a running subagent's latest calls show under it.
 const LIVE_CHILDREN: usize = 3;
 
-/// How many changed lines of a patch show under it.
-const PATCH_LINES: usize = 12;
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Details {
+    #[default]
+    None,
+    Patch(Vec<patch::FileEdit>),
+    Plan(Vec<(String, Style)>),
+}
 
 /// How many lines of one call's output show when verbose; a read of a large file stops there.
 const FULL_LINES: usize = 200;
@@ -236,24 +243,15 @@ impl ToolOutput {
     /// What the block's first row says after its kind.
     fn target(&self) -> Vec<Span<'static>> {
         match (self.name.as_str(), mcp_name(&self.name)) {
-            ("apply_patch", _) => {
-                let (added, removed) = self.patch_counts();
-                let mut spans = vec![Span::raw(self.summary.clone())];
-                if added > 0 {
-                    spans.push(Span::styled(format!("  +{added}"), ok()));
-                }
-                if removed > 0 {
-                    spans.push(Span::styled(format!(" −{removed}"), error()));
-                }
-                spans
-            }
             ("update_plan", _) => {
-                let done = self
-                    .details
+                let Details::Plan(steps) = &self.details else {
+                    return Vec::new();
+                };
+                let done = steps
                     .iter()
                     .filter(|(step, _)| step.starts_with('✓'))
                     .count();
-                vec![Span::raw(format!("{done} of {} steps", self.details.len()))]
+                vec![Span::raw(format!("{done} of {} steps", steps.len()))]
             }
             (_, Some((_, tool))) => vec![
                 Span::styled(tool.to_owned(), bright()),
@@ -263,16 +261,28 @@ impl ToolOutput {
         }
     }
 
-    /// The lines a patch adds and removes.
-    fn patch_counts(&self) -> (usize, usize) {
-        self.details
-            .iter()
-            .filter(|(_, style)| !style.add_modifier.contains(Modifier::BOLD))
-            .fold((0, 0), |(a, r), (line, _)| match line.chars().next() {
-                Some('+') => (a + 1, r),
-                Some('-') => (a, r + 1),
-                _ => (a, r),
-            })
+    fn lines(&self, width: usize) -> Vec<Line<'static>> {
+        let Details::Patch(files) = &self.details else {
+            return self.block(width).lines(width);
+        };
+        if files.is_empty() {
+            return self.block(width).lines(width);
+        }
+        let mut out = Vec::new();
+        if self.is_error {
+            out.extend(self.block(width).lines(width));
+        }
+        for file in files {
+            if !out.is_empty() {
+                out.push(Line::default());
+            }
+            let mut block = file.block(width, self.verbosity);
+            if files.len() == 1 && !self.is_error {
+                block.status = Status::Done;
+            }
+            out.extend(block.lines(width));
+        }
+        out
     }
 
     /// The call as a block: what it did on its first row, what came of it under.
@@ -302,10 +312,11 @@ impl ToolOutput {
                     body.push(Line::styled(format!("⋯ {hidden} more lines"), dim()));
                 }
             }
-            "apply_patch" => body = self.patch(inner),
             "update_plan" => {
-                for (step, style) in &self.details {
-                    body.extend(plain(step, inner, *style));
+                if let Details::Plan(steps) = &self.details {
+                    for (step, style) in steps {
+                        body.extend(plain(step, inner, *style));
+                    }
                 }
             }
             "exec_command" | "write_stdin" if verbose => body = self.full(inner),
@@ -371,104 +382,10 @@ impl ToolOutput {
         }
         (count(&self.name, lines.len()), false)
     }
-
-    /// A patch's changed lines: before and after side by side when there is room, else one under the other.
-    fn patch(&self, inner: usize) -> Vec<Line<'static>> {
-        let theme = theme();
-        let verbose = self.verbosity == Verbosity::Verbose;
-        let files = self
-            .details
-            .iter()
-            .filter(|(_, style)| style.add_modifier.contains(Modifier::BOLD))
-            .count();
-        let split = inner >= SPLIT;
-        let half = (inner.saturating_sub(3)) / 2;
-        let mut out = Vec::new();
-        let mut shown = 0;
-        let mut hidden = 0;
-        let mut removed: Vec<String> = Vec::new();
-        let mut added: Vec<String> = Vec::new();
-        let flush = |out: &mut Vec<Line<'static>>,
-                     removed: &mut Vec<String>,
-                     added: &mut Vec<String>,
-                     shown: &mut usize,
-                     hidden: &mut usize| {
-            let paired = if split {
-                removed.len().max(added.len())
-            } else {
-                removed.len() + added.len()
-            };
-            for i in 0..paired {
-                if *shown >= PATCH_LINES && !verbose {
-                    *hidden += 1;
-                    continue;
-                }
-                *shown += 1;
-                if split {
-                    let cell = |text: Option<&String>, bg: Color, style: Style| match text {
-                        Some(text) => {
-                            Span::styled(format!("{:<half$}", clip(text, half)), style.bg(bg))
-                        }
-                        None => Span::raw(" ".repeat(half)),
-                    };
-                    out.push(Line::from(vec![
-                        cell(removed.get(i), theme.removed, error()),
-                        Span::styled(" │ ", dim()),
-                        cell(added.get(i), theme.added, ok()),
-                    ]));
-                } else {
-                    let (text, bg, style) = match i.checked_sub(removed.len()) {
-                        None => (&removed[i], theme.removed, error()),
-                        Some(j) => (&added[j], theme.added, ok()),
-                    };
-                    out.push(Line::styled(clip(text, inner), style).style(Style::new().bg(bg)));
-                }
-            }
-            removed.clear();
-            added.clear();
-        };
-        for (line, style) in &self.details {
-            if style.add_modifier.contains(Modifier::BOLD) {
-                flush(&mut out, &mut removed, &mut added, &mut shown, &mut hidden);
-                if files > 1 {
-                    out.push(Line::styled(
-                        clip(line, inner),
-                        bright().add_modifier(Modifier::BOLD),
-                    ));
-                }
-                continue;
-            }
-            match line.chars().next() {
-                Some('-') => {
-                    if !added.is_empty() {
-                        flush(&mut out, &mut removed, &mut added, &mut shown, &mut hidden);
-                    }
-                    removed.push(line.clone());
-                }
-                Some('+') => added.push(line.clone()),
-                _ => {}
-            }
-        }
-        flush(&mut out, &mut removed, &mut added, &mut shown, &mut hidden);
-        if hidden > 0 {
-            out.push(Line::styled(
-                format!("⋯ {hidden} more changed lines"),
-                dim(),
-            ));
-        }
-        if self.is_error {
-            let first = self.output.lines().find(|l| !l.trim().is_empty());
-            out.extend(plain(first.unwrap_or("failed"), inner, error()));
-        }
-        out
-    }
 }
 
 /// How many lines of a subagent's report show in its block, unless verbose.
 const REPORT_LINES: usize = 3;
-
-/// From how many columns inside a block a patch shows before and after side by side.
-const SPLIT: usize = 156;
 
 /// The word a call is shown under, and its colour: an MCP tool under its server, a task under its subagent.
 fn kind(name: &str, subagent: bool) -> (String, Color) {
@@ -794,18 +711,20 @@ fn join(head: String, tail: &str) -> String {
 }
 
 /// Lines to show under a call, from its input: a patch's changed lines, a plan's steps.
-pub(crate) fn tool_details(name: &str, input: &Value) -> Vec<(String, Style)> {
+fn tool_details(name: &str, input: &Value) -> Details {
     match name {
-        "apply_patch" => patch_lines(input["input"].as_str().unwrap_or_default()),
-        "update_plan" => plan_steps(input)
-            .into_iter()
-            .map(|(step, status)| match status.as_str() {
-                "completed" => (format!("✓ {step}"), dim()),
-                "in_progress" => (format!("● {step}"), accent()),
-                _ => (format!("○ {step}"), Style::new()),
-            })
-            .collect(),
-        _ => Vec::new(),
+        "apply_patch" => Details::Patch(patch::files(input["input"].as_str().unwrap_or_default())),
+        "update_plan" => Details::Plan(
+            plan_steps(input)
+                .into_iter()
+                .map(|(step, status)| match status.as_str() {
+                    "completed" => (format!("✓ {step}"), dim()),
+                    "in_progress" => (format!("● {step}"), accent()),
+                    _ => (format!("○ {step}"), Style::new()),
+                })
+                .collect(),
+        ),
+        _ => Details::None,
     }
 }
 
@@ -845,31 +764,6 @@ fn patch_counts(patch: &str) -> Vec<(String, usize, usize)> {
                 last.2 += 1;
             }
         }
-    }
-    out
-}
-
-/// A patch as the transcript shows it: each file, then its added and removed lines, coloured.
-fn patch_lines(patch: &str) -> Vec<(String, Style)> {
-    let mut out = Vec::new();
-    for line in patch.lines() {
-        let bold = Style::new().add_modifier(Modifier::BOLD);
-        let shown = if let Some(path) = line.strip_prefix("*** Add File: ") {
-            Some((format!("new {path}"), bold))
-        } else if let Some(path) = line.strip_prefix("*** Update File: ") {
-            Some((path.to_owned(), bold))
-        } else if let Some(path) = line.strip_prefix("*** Delete File: ") {
-            Some((format!("deleted {path}"), bold))
-        } else if let Some(path) = line.strip_prefix("*** Move to: ") {
-            Some((format!("→ {path}"), bold))
-        } else if line.starts_with('+') {
-            Some((line.to_owned(), ok()))
-        } else if line.starts_with('-') {
-            Some((line.to_owned(), error()))
-        } else {
-            None
-        };
-        out.extend(shown);
     }
     out
 }
@@ -972,12 +866,14 @@ impl Item {
             }
             Item::Tool(tool) => match tool.name.as_str() {
                 "exec_command" => tool.summary.clone(),
-                "apply_patch" => tool
-                    .details
-                    .iter()
-                    .map(|(line, _)| line.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                "apply_patch" => match &tool.details {
+                    Details::Patch(files) => files
+                        .iter()
+                        .flat_map(patch::FileEdit::copy_lines)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => String::new(),
+                },
                 _ => tool.output.trim().to_owned(),
             },
             Item::Explored(calls) => calls
@@ -1047,7 +943,7 @@ impl Item {
                         .lines(width),
                 );
             }
-            Item::Tool(tool) => out.extend(tool.block(width).lines(width)),
+            Item::Tool(tool) => out.extend(tool.lines(width)),
             Item::Explored(calls) => out.extend(explored(calls, &[], width, false)),
             Item::Summary(text) => out.extend(
                 Block::new("worked", grey(), vec![Span::raw(text.clone())])
@@ -1241,7 +1137,11 @@ pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
                         .find_map(|p| l.strip_prefix(p))
                 })
                 .collect();
-            Some(files.join(", "))
+            Some(match files.as_slice() {
+                [] => String::new(),
+                [path] => (*path).to_owned(),
+                _ => format!("{} files", files.len()),
+            })
         }
         "update_plan" => input["explanation"]
             .as_str()
@@ -1279,7 +1179,7 @@ struct Running {
     /// For a subagent: whether it is one, and its tool calls so far.
     subagent: bool,
     children: Vec<String>,
-    details: Vec<(String, Style)>,
+    details: Details,
     /// For a patch: the files it changes, with lines added and removed.
     changes: Vec<(String, usize, usize)>,
     started: Instant,
@@ -1704,7 +1604,7 @@ impl View {
                                     ("tool".into(), false),
                                     String::new(),
                                     String::new(),
-                                    Vec::new(),
+                                    Details::None,
                                 )
                             });
                         // A subagent's own calls are in its session, not this one: they show when given.
@@ -2241,13 +2141,59 @@ mod tests {
             lines,
             [
                 "",
-                "▎ edit src/a.rs, b.md +2 −1 ✓",
-                "▎ src/a.rs",
+                "▎ edit src/a.rs +1 −1",
                 "▎ - old();",
                 "▎ + new();",
-                "▎ new b.md",
+                "",
+                "▎ edit new b.md +1 −0",
                 "▎ +# B",
             ]
+        );
+    }
+
+    #[test]
+    fn wide_patch_previews_pair_only_adjacent_changes_and_budget_each_file() {
+        let patch = "*** Update File: a\n-古\n+new\n+extra\n context\n-old\n@@\n+one\n+two\n+three\n*** Add File: b\n+last";
+        let tool = ToolOutput {
+            name: "apply_patch".into(),
+            details: tool_details("apply_patch", &json!({"input": patch})),
+            verbosity: Verbosity::Normal,
+            ..Default::default()
+        };
+        let rows = tool.lines(159);
+        assert_eq!(
+            squash(&rows),
+            [
+                "▎ edit a +5 −2",
+                "▎ before │ after",
+                "▎ -古 │ +new",
+                "▎ │ +extra",
+                "▎ -old",
+                "▎ +one",
+                "▎ ⋯ 2 more changed lines",
+                "",
+                "▎ edit new b +1 −0",
+                "▎ +last",
+            ]
+        );
+        let cells = &rows[2].spans;
+        assert_eq!(cells[2].width(), 76);
+        assert_eq!(cells[2].style.bg, Some(theme().removed));
+        assert_eq!(cells[4].width(), 77);
+        assert_eq!(cells[4].style.bg, Some(theme().added));
+        assert_eq!(rows[3].spans[2].style.bg, Some(theme().block));
+        assert_eq!(rows[4].spans[2].width(), 156);
+        assert_eq!(rows[4].spans[2].style.bg, Some(theme().removed));
+        let verbose = ToolOutput {
+            verbosity: Verbosity::Verbose,
+            ..tool
+        };
+        let narrow = squash(&verbose.lines(158));
+        assert!(narrow.iter().any(|s| s == "▎ +three"));
+        assert!(
+            !narrow
+                .iter()
+                .any(|s| s.contains("│") || s.contains("more changed"))
         );
     }
 

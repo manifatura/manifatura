@@ -178,8 +178,12 @@ it and draws the conversation again:
 | Level | Shows |
 | --- | --- |
 | `minimal` (default) | the replies, and a block for each turn's calls: `worked  8 calls · edited 2 files +40 −5 · 1 subagent · 2m 10s` |
-| `normal` | a block for each call: an edit's first changed lines, a failed command's last lines, a subagent's report in three lines |
+| `normal` | up to four diff rows per edited file, a failed command's last lines, a subagent's report in three lines |
 | `verbose` | each call with its output, up to 200 lines, a subagent's whole report and every call it made |
+
+Each edited file has its own block. With at least 156 columns inside the block, replacements show before and after side
+by side. On narrower screens the removed lines appear above the added lines. Pure additions and deletions use the full width.
+Open the patch with Enter or use `verbose` to see all its changed lines.
 
 The calls running show live under the transcript at every level. Everything in a turn is a block: an edge in the colour of
 its kind, the kind and what it acted on on the left of its first row, counts, time and `✓` `✗` `⠋` on the right. The kinds
