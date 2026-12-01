@@ -1,12 +1,136 @@
-//! Starts and resumes sessions and replaces the active session's UI state.
+//! Manages the active session, saved sessions, and their titles.
 
 use manifatura::{Session, SessionId};
 
-use super::{App, view::Level};
+use super::{
+    App, palette,
+    view::{Item, Level},
+};
 use crate::agent::{fit_effort, recent_sessions, recorded_choice};
 use crate::provider::qualified;
 
 impl App {
+    /// The sessions the picker's search matches, best first: each one's index and where its title matched.
+    pub(super) fn resume_found(&self) -> Vec<(usize, Vec<u32>)> {
+        let texts: Vec<String> = self
+            .sessions
+            .iter()
+            .map(|s| format!("{}\t{}", s.label.as_deref().unwrap_or(s.id.as_str()), s.id))
+            .collect();
+        palette::search(&self.resume_query, &texts)
+    }
+
+    /// Deletes the picker's session `at` and its subagents. If it was current, starts a new session.
+    pub(super) async fn delete_session(&mut self, at: usize) {
+        use manifatura::Store;
+        let (Some(ready), Some(session)) = (&self.ready, self.sessions.get(at)) else {
+            return;
+        };
+        let id = session.id.clone();
+        let current = id == ready.id;
+        // A background command can wake the current session while the picker is open.
+        if current
+            && (self.main_view_ref().is_busy()
+                || self.abort.is_some()
+                || self.children.iter().any(|child| child.finished.is_none()))
+        {
+            self.view.notice(
+                Level::Info,
+                "Wait for the agent and its subagents before deleting the current session",
+            );
+            return;
+        }
+        let name = session
+            .label
+            .clone()
+            .unwrap_or_else(|| id.as_str().to_owned());
+        // A subagent's session is named after its parent's: `<parent>.<agent>-<id>`.
+        let prefix = format!("{}.", id.as_str());
+        let deleted: Result<(), manifatura::StoreError> = async {
+            for child in ready.store.list().await? {
+                if child.id.as_str().starts_with(&prefix) {
+                    ready.store.delete(&child.id).await?;
+                    ready.exec.kill_all(&child.id);
+                }
+            }
+            ready.store.delete(&id).await?;
+            ready.exec.kill_all(&id);
+            Ok(())
+        }
+        .await;
+        if let Err(error) = deleted {
+            self.view
+                .notice(Level::Error, format!("could not delete {name}: {error}"));
+            return;
+        }
+        self.named.remove(&id);
+        if self
+            .pending_message
+            .as_ref()
+            .is_some_and(|(target, _)| target.as_ref() == Some(&id))
+        {
+            self.pending_message = None;
+        }
+        self.sessions.remove(at);
+        if current {
+            self.resume_pick = None;
+            self.resume_query.clear();
+            self.new_session();
+        }
+        self.view.push(Item::Record {
+            kind: "delete".into(),
+            text: name,
+            note: "with its subagents' sessions".into(),
+        });
+        let left = self.resume_found().len();
+        self.resume_pick = self
+            .resume_pick
+            .filter(|_| !self.sessions.is_empty())
+            .map(|at| at.min(left.saturating_sub(1)));
+    }
+
+    /// Names a session that has no name yet after `request`, in the background: the plan's small model writes a
+    /// title, kept as the session's label for `/sessions`. Once a session, whether or not it works.
+    pub(super) fn name_session(&mut self, request: &str) {
+        let Some(ready) = &self.ready else { return };
+        let session = ready.session();
+        if session.status().label.is_some()
+            || self
+                .sessions
+                .iter()
+                .any(|saved| saved.id == ready.id && saved.label.is_some())
+            || !self.named.insert(session.id().clone())
+        {
+            return;
+        }
+        let titler = crate::agent::titler(&ready.models, &self.model, self.effort);
+        let request = request.to_owned();
+        let titles = self.titles.0.clone();
+        tokio::spawn(async move {
+            match titler.suggest(&session, &request).await {
+                Ok(title) => {
+                    let _ = titles.send((session, title.text().to_owned()));
+                }
+                Err(problem) => {
+                    tracing::debug!("could not name session {}: {problem}", session.id())
+                }
+            }
+        });
+    }
+
+    pub(super) async fn apply_title(&mut self, session: Session, title: String) {
+        if !self.named.contains(session.id()) {
+            return;
+        }
+        if let Err(problem) = session.set_label(title.clone()).await {
+            tracing::debug!("could not name session {}: {problem}", session.id());
+        } else if self.resume_pick.is_none()
+            && let Some(saved) = self.sessions.iter_mut().find(|s| &s.id == session.id())
+        {
+            saved.label = Some(title);
+        }
+    }
+
     pub(super) fn new_session(&mut self) {
         let Some(ready) = &self.ready else { return };
         let id = SessionId::new();
