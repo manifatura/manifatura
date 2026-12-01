@@ -662,7 +662,7 @@ impl App {
         if self.armed {
             return Line::styled("Press Ctrl-C again to quit", warn());
         }
-        let label = if self.ready.is_none() {
+        let label = if self.opening_workspace() {
             "Opening workspace…".into()
         } else {
             match self.view.activity {

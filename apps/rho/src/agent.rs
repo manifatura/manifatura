@@ -149,7 +149,20 @@ pub(crate) async fn prepare(
         Connection::Disconnected
     });
     let grants = crate::mcp::Grants::new(&paths::config_dir(), &cwd, &mcp)?;
-    let servers_starting = tokio::spawn(crate::mcp::start(mcp));
+    let servers: Vec<_> = mcp
+        .into_iter()
+        .map(|(name, entry)| crate::mcp::Server {
+            name,
+            status: if entry.disabled {
+                crate::mcp::Status::Disabled
+            } else {
+                crate::mcp::Status::Starting
+            },
+            config: entry.config,
+            disabled: entry.disabled,
+            jail: entry.jail,
+        })
+        .collect();
     // The session to open, and what it last chose: a session keeps its model and effort, whatever the defaults
     // are now, until one is chosen for it (a flag, /model, /effort).
     let known = recent_sessions(store.as_ref()).await?;
@@ -220,21 +233,7 @@ pub(crate) async fn prepare(
         tools.push(subagents.tool());
     }
 
-    // MCP tools come after the built-ins. A server's tools are deferred unless it is `eager`: the model finds them
-    // with find_tools, so their schemas stay out of the prompt until it needs them.
-    let servers = servers_starting.await?;
-    for server in &servers {
-        match &server.status {
-            crate::mcp::Status::Connected(started) => tools.extend(started.tools.iter().cloned()),
-            crate::mcp::Status::NeedsSignIn => problems.push(format!(
-                "mcp {0} asks you to sign in: /mcp, or `rho mcp login {0}`",
-                server.name
-            )),
-            crate::mcp::Status::Failed(problem) => problems.push(problem.clone()),
-            crate::mcp::Status::Starting | crate::mcp::Status::Disabled => {}
-        }
-    }
-    // With any server configured the catalog is there, for a server /mcp starts later.
+    // The UI adds MCP tools as servers connect. Install their catalog even if all are disabled.
     let deferred = tools.iter().any(|tool| tool.is_deferred()) || !servers.is_empty();
 
     let home = std::env::var_os("HOME");

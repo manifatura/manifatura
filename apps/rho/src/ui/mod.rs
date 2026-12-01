@@ -44,6 +44,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui_textarea::{TextArea, WrapMode};
 use tokio::sync::{broadcast, mpsc};
+use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 
 use self::approval::Ask;
 use self::logs::{LogLine, Logs};
@@ -221,6 +222,9 @@ struct App {
     abort: Option<Abort>,
     /// The agent, once it is set up.
     ready: Option<Prepared>,
+    /// Initial MCP connections block sending, but not access to the local session.
+    opening_mcp: JoinSet<crate::mcp::Status>,
+    opening_servers: HashMap<Id, (String, AbortHandle)>,
     events: Option<broadcast::Receiver<Event>>,
     approvals: Option<broadcast::Receiver<ApprovalEvent>>,
     commands: Option<broadcast::Receiver<ExecEvent>>,
@@ -429,6 +433,7 @@ async fn screen(
     app.view.push(Item::Header {
         directory: directory.display().to_string(),
     });
+    app.start_mcp(&mcp);
     let mut loading = Some(tokio::spawn(crate::agent::prepare(
         cwd,
         store,
@@ -444,7 +449,7 @@ async fn screen(
             if app.quit {
                 return Ok(());
             }
-            let connecting = loading.is_some();
+            let preparing = loading.is_some();
             let signing_in = app.login.is_some();
             tokio::select! {
                 result = async { app.login.as_mut().expect("checked").await }, if signing_in => {
@@ -476,18 +481,22 @@ async fn screen(
                 Some(explored) = recv_explored(&mut app.exploring) => app.explored(explored).await,
                 Some(progress) = recv(&mut app.progress) => app.progress(progress),
                 Some(event) = app.mcp_events.1.recv() => app.mcp_event(event).await,
+                Some(result) = app.opening_mcp.join_next_with_id(), if !preparing => app.initial_mcp_finished(result),
                 Some((session, title)) = app.titles.1.recv() => app.apply_title(session, title).await,
                 () = app.files.receive() => {}
                 Some(line) = logs.0.recv() => app.log_line(line),
-                loaded = async { loading.as_mut().expect("checked").await }, if connecting => {
+                loaded = async { loading.as_mut().expect("checked").await }, if preparing => {
                     loading = None;
                     app.ready(loaded??).await?;
                 }
-                _ = ticker.tick(), if app.ticking() || connecting => app.tick += 1,
+                _ = ticker.tick(), if app.ticking() => app.tick += 1,
             }
         }
     }
     .await;
+    if let Some(loading) = loading {
+        loading.abort();
+    }
     let id = app.ready.as_ref().map(|ready| ready.session.id().clone());
     // Commands left running in the background end with the chat.
     if let (Some(ready), Some(id)) = (&app.ready, &id) {
@@ -645,6 +654,8 @@ impl App {
             skills_pick: None,
             mcp_pick: None,
             mcp_events: mpsc::unbounded_channel(),
+            opening_mcp: JoinSet::new(),
+            opening_servers: HashMap::new(),
             mcp_sign: None,
             model_pick: None,
             start_with: (
@@ -784,7 +795,14 @@ impl App {
 
     /// Whether anything on the screen moves with time: a spinner, or a task's clock and output.
     fn ticking(&self) -> bool {
-        self.view.is_busy() || self.main_view_ref().is_busy() || self.tasks.is_some()
+        self.opening_workspace()
+            || self.view.is_busy()
+            || self.main_view_ref().is_busy()
+            || self.tasks.is_some()
+    }
+
+    fn opening_workspace(&self) -> bool {
+        self.ready.is_none() || !self.opening_servers.is_empty()
     }
 
     /// A subagent's event: a new one joins the task list, and the one shown follows it.
@@ -1402,6 +1420,7 @@ impl App {
                     return;
                 }
                 if off {
+                    self.cancel_initial_mcp(&name);
                     self.set_status(&name, crate::mcp::Status::Disabled);
                     self.view.push(Item::Record {
                         kind: "mcp".into(),
@@ -1432,6 +1451,52 @@ impl App {
             .servers
             .iter_mut()
             .find(|server| server.name == name)
+    }
+
+    /// Starts enabled servers alongside local preparation, without waiting for either here.
+    fn start_mcp(&mut self, entries: &[(String, crate::mcp::Entry)]) {
+        let tokens = crate::mcp::tokens();
+        for (name, entry) in entries.iter().filter(|(_, entry)| !entry.disabled) {
+            let (server, entry, tokens) = (name.clone(), entry.clone(), tokens.clone());
+            let task = self
+                .opening_mcp
+                .spawn(async move { crate::mcp::connect(&server, &entry, &tokens).await });
+            self.opening_servers.insert(task.id(), (name.clone(), task));
+        }
+    }
+
+    fn cancel_initial_mcp(&mut self, name: &str) {
+        let id = self
+            .opening_servers
+            .iter()
+            .find_map(|(id, (server, _))| (server == name).then_some(*id));
+        if let Some((_, task)) = id.and_then(|id| self.opening_servers.remove(&id)) {
+            task.abort();
+        }
+    }
+
+    fn initial_mcp_finished(&mut self, result: Result<(Id, crate::mcp::Status), JoinError>) {
+        let id = match &result {
+            Ok((id, _)) => *id,
+            Err(error) => error.id(),
+        };
+        // If it was turned off, don't apply an old result, even if it was turned back on.
+        let Some((name, _)) = self.opening_servers.remove(&id) else {
+            return;
+        };
+        let status = match result {
+            Ok((_, status)) => status,
+            Err(error) => crate::mcp::Status::Failed(format!("mcp {name}: {error}")),
+        };
+        match &status {
+            crate::mcp::Status::NeedsSignIn => self.view.notice(
+                Level::Warn,
+                format!("mcp {name} asks you to sign in: /mcp, or `rho mcp login {name}`"),
+            ),
+            crate::mcp::Status::Failed(problem) => self.view.notice(Level::Warn, problem.clone()),
+            _ => {}
+        }
+        self.set_status(&name, status);
     }
 
     /// Starts `name` again, in the background; [`McpEvent::Started`] reports where it stands.
@@ -1876,6 +1941,11 @@ impl App {
     }
 
     async fn can_send(&mut self) -> bool {
+        if self.opening_workspace() {
+            self.view
+                .notice(Level::Info, "Still opening workspace; message not sent");
+            return false;
+        }
         if self.login.is_some() {
             self.view.notice(
                 Level::Info,
@@ -2330,7 +2400,20 @@ impl App {
                 Ok(points) => self.rewind = Some(Rewind::new(points)),
             },
             "/mcp" if !argument.is_empty() => {
-                match ready.grants.manage(argument, ready.agent.tool_list()) {
+                let tools = ready.agent.tool_list();
+                if let ["trust-read", name] =
+                    argument.split_whitespace().collect::<Vec<_>>().as_slice()
+                    && ready
+                        .servers
+                        .iter()
+                        .any(|server| matches!(server.status, crate::mcp::Status::Starting))
+                    && !tools.iter().any(|tool| tool.name() == *name)
+                {
+                    self.view
+                        .notice(Level::Info, "MCP servers are still connecting · /mcp");
+                    return;
+                }
+                match ready.grants.manage(argument, tools) {
                     Ok(message) => self.view.notice(Level::Info, message),
                     Err(error) => self.view.notice(Level::Warn, error.to_string()),
                 }
@@ -2944,6 +3027,132 @@ mod tests {
             assert_eq!(screen[(left, 1)].symbol(), "╭");
             assert_eq!(screen[(right, 1)].symbol(), "╮");
         }
+    }
+
+    #[tokio::test]
+    async fn startup_allows_session_switches_but_blocks_agent_turns() {
+        use crate::mcp::{Entry, Status};
+        use manifatura::store::JsonlStore;
+        use tokio::sync::oneshot;
+
+        let dir = std::env::temp_dir().join(format!("rho-startup-{}", SessionId::new()));
+        let store = Arc::new(JsonlStore::new(dir.join("sessions")).unwrap());
+        let agents = dir.join(crate::agent::PROJECT_AGENTS);
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("startup-review.md"),
+            "---\nname: startup-review\ndescription: Reviews changes.\n---\nReview changes.\n",
+        )
+        .unwrap();
+        let mut options = test_options();
+        options.model = Some("openai/custom-model".into());
+        let mut app = App::new(dir.clone(), &options);
+        let (finish, waiting) = oneshot::channel();
+        let task = app.opening_mcp.spawn(async { waiting.await.unwrap() });
+        app.opening_servers.insert(task.id(), ("slow".into(), task));
+        let prepared = crate::agent::prepare(
+            dir.clone(),
+            store,
+            options,
+            vec![("slow".into(), Entry::default())],
+            Ok(Connection::ApiKey {
+                key: "not-a-real-key".into(),
+                environment: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let from_menu = SessionId::from("menu-session");
+        let from_palette = SessionId::from("palette-session");
+        for id in [&from_menu, &from_palette] {
+            let saved = prepared.runtime.session(&prepared.agent, id.clone());
+            saved.set_label(id.as_str()).await.unwrap();
+        }
+        // Seed history separately so the test never sends a real provider request.
+        let offline = manifatura::Runtime::builder()
+            .store(prepared.store.clone())
+            .provider(crate::provider::Router::default())
+            .build();
+        let _ = offline
+            .session(
+                &manifatura::Agent::new("").name("rho"),
+                from_palette.clone(),
+            )
+            .prompt("saved question")
+            .await
+            .unwrap()
+            .wait()
+            .await;
+        app.ready(prepared).await.unwrap();
+        assert!(app.opening_workspace());
+        assert!(matches!(
+            app.server("slow").unwrap().status,
+            Status::Starting
+        ));
+
+        let enter = KeyEvent::from(KeyCode::Enter);
+        app.input.insert_str("/sessions");
+        app.key(enter).await;
+        assert!(app.resume_pick.is_some());
+        app.resume_query = from_menu.to_string();
+        app.key(enter).await;
+        assert_eq!(app.ready.as_ref().unwrap().session.id(), &from_menu);
+
+        app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL))
+            .await;
+        assert!(app.listing.is_some());
+        for ch in from_palette.as_str().chars() {
+            app.key(KeyEvent::from(KeyCode::Char(ch))).await;
+        }
+        app.key(enter).await;
+        assert_eq!(app.ready.as_ref().unwrap().session.id(), &from_palette);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        let screen = |term: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+                      app: &mut App| {
+            term.draw(|frame| app.draw_screen(frame)).unwrap();
+            term.backend().to_string()
+        };
+        let before = screen(&mut term, &mut app);
+        assert!(before.contains("saved question"));
+        assert!(before.contains("Opening workspace"));
+
+        app.input.insert_str("/startup-review draft task");
+        app.key(enter).await;
+        assert_eq!(app.text(), "/startup-review draft task");
+        assert!(app.exploring.is_none());
+
+        app.input = composer();
+        app.input.insert_str("unfinished draft");
+        app.key(KeyEvent::from(KeyCode::Left)).await;
+        let cursor = app.input.cursor();
+        app.key(enter).await;
+        assert_eq!(app.text(), "unfinished draft");
+        assert_eq!(app.input.cursor(), cursor);
+        assert!(app.abort.is_none());
+        assert!(app.history.iter().all(|entry| entry != "unfinished draft"));
+
+        assert!(
+            finish
+                .send(Status::Failed("slow server failed".into()))
+                .is_ok()
+        );
+        let done = app.opening_mcp.join_next_with_id().await.unwrap();
+        app.initial_mcp_finished(done);
+        assert!(!app.opening_workspace());
+        assert!(app.can_send().await);
+        assert_eq!(app.ready.as_ref().unwrap().session.id(), &from_palette);
+        assert_eq!(app.text(), "unfinished draft");
+        assert_eq!(app.input.cursor(), cursor);
+        assert!(app.abort.is_none());
+        let after = screen(&mut term, &mut app);
+        assert!(after.contains("saved question"));
+        assert!(after.contains("slow server failed"));
+        assert!(!after.contains("Opening workspace"));
+        assert!(matches!(
+            app.server("slow").unwrap().status,
+            Status::Failed(_)
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
