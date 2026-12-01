@@ -3,8 +3,8 @@
 //! events only.
 //!
 //! Everything in a turn is a block ([`super::block`]): you, each call under its kind (`read`, `search`, `edit`,
-//! `run`, a subagent's name, an MCP server's), and the answer. Reads and searches made back to back merge into
-//! one block per kind. Updates between calls are a line led by `rho`, outside any block.
+//! `run`, a subagent's name, an MCP server's), and the answer. Reads, searches and finds made back to back
+//! merge into one block, a row per call. Updates between calls are a line led by `rho`, outside any block.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -87,6 +87,8 @@ pub(crate) struct ToolOutput {
     /// The tool, or for a task the subagent.
     name: String,
     summary: String,
+    /// Where a search or find looked: its path, and the files it kept to.
+    scope: String,
     output: String,
     is_error: bool,
     /// For a subagent: whether it is one, its tool calls as the transcript names them, and how long it took.
@@ -208,6 +210,11 @@ impl Tally {
 }
 
 impl ToolOutput {
+    /// A read of a file that isn't there: a miss while looking around, not a failure.
+    fn missed(&self) -> bool {
+        self.name == "read" && self.is_error && self.output.starts_with("file not found")
+    }
+
     /// The call's output lines, cut to `FULL_LINES`, for a verbose block.
     fn full(&self, inner: usize) -> Vec<Line<'static>> {
         let text = self.output.replace('\t', "    ");
@@ -500,49 +507,212 @@ fn count(name: &str, n: usize) -> String {
     }
 }
 
-/// Reads and searches made back to back: one block for each run of the same kind, its targets joined.
-fn explored(calls: &[Arc<ToolOutput>], width: usize, live: bool) -> Vec<Line<'static>> {
-    let inner = block::inner(width);
-    let mut out = Vec::new();
-    for (i, run) in calls.chunk_by(|a, b| a.name == b.name).enumerate() {
+/// `1 file`, `2 searches`: a count and its noun.
+fn counted(n: usize, one: &str, many: &str) -> String {
+    match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    }
+}
+
+/// Where a search or find looked, as its row says after `in`: `apps/rho/src`, `apps/rho/src (*.rs)`.
+pub(crate) fn tool_scope(name: &str, input: &Value) -> String {
+    if !matches!(name, "grep" | "glob") {
+        return String::new();
+    }
+    let path = input["path"].as_str().unwrap_or_default();
+    match input["glob"].as_str() {
+        Some(glob) if path.is_empty() => format!("({glob})"),
+        Some(glob) => format!("{path} ({glob})"),
+        None => path.to_owned(),
+    }
+}
+
+/// A path as a row shows it: its directory grey, its name in the row's tone.
+fn path_spans(path: &str, crossed: bool) -> Vec<Span<'static>> {
+    if crossed {
+        return vec![Span::styled(
+            path.to_owned(),
+            dim().add_modifier(Modifier::CROSSED_OUT),
+        )];
+    }
+    match path.rsplit_once('/') {
+        Some((dir, name)) => vec![
+            Span::styled(format!("{dir}/"), dim()),
+            Span::raw(name.to_owned()),
+        ],
+        None => vec![Span::raw(path.to_owned())],
+    }
+}
+
+/// Paths joined with ` · ` while they fit in `room`, then `+3 more`.
+fn path_list(paths: &[&str], crossed: bool, room: usize) -> Vec<Span<'static>> {
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut used = 0;
+    for (i, path) in paths.iter().enumerate() {
+        let sep = if i == 0 { 0 } else { 3 };
+        let rest = paths.len() - i - 1;
+        let tail = match rest {
+            0 => 0,
+            n => format!("  +{n} more").width(),
+        };
+        if i > 0 && used + sep + path.width() + tail > room {
+            out.push(Span::styled(format!("  +{} more", paths.len() - i), dim()));
+            return out;
+        }
         if i > 0 {
-            out.push(Line::default());
+            out.push(Span::styled(" · ", dim()));
         }
-        let (word, colour) = kind(&run[0].name, false);
-        let targets = run
-            .iter()
-            .map(|c| c.summary.clone())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let total: usize = run
-            .iter()
-            .map(|c| c.output.lines().filter(|l| !l.trim().is_empty()).count())
-            .sum();
-        let mut facts = count(&run[0].name, total);
-        if run.len() > 1 && run[0].name == "read" {
-            facts = format!("{} files · {facts}", run.len());
+        out.extend(path_spans(path, crossed));
+        used += sep + path.width();
+    }
+    block::clip_spans(out, room)
+}
+
+/// A search's pattern, its runs of spaces made one, then where it looked.
+fn pattern_spans(pattern: &str, scope: &str) -> Vec<Span<'static>> {
+    let pattern = pattern.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = vec![Span::styled(pattern, Style::new().fg(theme().code))];
+    if !scope.is_empty() {
+        out.push(Span::styled(format!("  in {scope}"), dim()));
+    }
+    out
+}
+
+/// One row of an explored block: the call's kind, what it looked at, and what it found on the right.
+fn look_row(
+    label: Span<'static>,
+    target: impl FnOnce(usize) -> Vec<Span<'static>>,
+    facts: &str,
+    inner: usize,
+) -> Line<'static> {
+    const LABEL: usize = 7;
+    let room = inner.saturating_sub(LABEL + facts.width() + 2);
+    let mut spans = vec![Span::styled(
+        format!("{:<LABEL$}", label.content),
+        label.style,
+    )];
+    let target = block::clip_spans(target(room), room);
+    let used: usize = target.iter().map(|s| s.content.width()).sum();
+    spans.extend(target);
+    if !facts.is_empty() {
+        let gap = inner.saturating_sub(LABEL + used + facts.width());
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(facts.to_owned(), dim()));
+    }
+    Line::from(spans)
+}
+
+/// Reads, searches and finds made back to back: one block, a row for each call in the order made. Reads in a
+/// row share one, each file once; a file that isn't there is a grey row in its place. `running` are the looks
+/// still going, shown last.
+fn explored(
+    calls: &[Arc<ToolOutput>],
+    running: &[&Running],
+    width: usize,
+    live: bool,
+) -> Vec<Line<'static>> {
+    let theme = theme();
+    let inner = block::inner(width);
+    let verbose = calls
+        .first()
+        .is_some_and(|c| c.verbosity == Verbosity::Verbose);
+    let label = |name: &str| Span::styled(kind(name, false).0, Style::new().fg(theme.info));
+    let lines_of = |c: &ToolOutput| c.output.lines().filter(|l| !l.trim().is_empty()).count();
+
+    let mut body = Vec::new();
+    let mut read: Vec<&str> = Vec::new();
+    let mut missing: Vec<&str> = Vec::new();
+    let (mut finds, mut searches) = (0, 0);
+    for run in
+        calls.chunk_by(|a, b| a.name == "read" && b.name == "read" && a.missed() == b.missed())
+    {
+        let first = &run[0];
+        let mut paths: Vec<&str> = Vec::new();
+        for call in run {
+            if !paths.contains(&call.summary.as_str()) {
+                paths.push(&call.summary);
+            }
         }
-        let mut body = Vec::new();
-        if run[0].verbosity == Verbosity::Verbose {
+        let row = if first.missed() {
+            missing.extend(
+                paths
+                    .iter()
+                    .filter(|p| !missing.contains(p))
+                    .collect::<Vec<_>>(),
+            );
+            look_row(
+                Span::styled("read", dim()),
+                |room| path_list(&paths, true, room),
+                "not found",
+                inner,
+            )
+        } else if first.name == "read" {
+            read.extend(
+                paths
+                    .iter()
+                    .filter(|p| !read.contains(p))
+                    .collect::<Vec<_>>(),
+            );
+            let total: usize = run.iter().map(|c| lines_of(c)).sum();
+            look_row(
+                label("read"),
+                |room| path_list(&paths, false, room),
+                &count("read", total),
+                inner,
+            )
+        } else {
+            match first.name.as_str() {
+                "glob" => finds += 1,
+                _ => searches += 1,
+            }
+            look_row(
+                label(&first.name),
+                |_| pattern_spans(&first.summary, &first.scope),
+                &count(&first.name, lines_of(first)),
+                inner,
+            )
+        };
+        body.push(row);
+        if verbose && !first.missed() {
             for call in run {
-                body.push(Line::styled(clip(&call.summary, inner), bright()));
+                if run.len() > 1 {
+                    body.push(Line::styled(clip(&call.summary, inner), bright()));
+                }
                 body.extend(call.full(inner));
             }
         }
-        let status = if live && i + 1 == calls.chunk_by(|a, b| a.name == b.name).count() {
-            Status::Running
-        } else {
-            Status::Done
-        };
-        out.extend(
-            Block::new(&word, colour, vec![Span::raw(targets)])
-                .facts(facts)
-                .status(status)
-                .body(body)
-                .lines(width),
-        );
     }
-    out
+    for call in running {
+        let target = match call.name.as_str() {
+            "read" => path_spans(&call.summary, false),
+            _ => pattern_spans(&call.summary, &call.scope),
+        };
+        body.push(look_row(label(&call.name), |_| target, "…", inner));
+    }
+
+    let mut facts = Vec::new();
+    if !read.is_empty() {
+        facts.push(counted(read.len(), "file", "files"));
+    }
+    if finds > 0 {
+        facts.push(counted(finds, "find", "finds"));
+    }
+    if searches > 0 {
+        facts.push(counted(searches, "search", "searches"));
+    }
+    if !missing.is_empty() {
+        facts.push(format!("{} not found", missing.len()));
+    }
+    let (word, status) = match live {
+        true => ("exploring", Status::Running),
+        false => ("explored", Status::Done),
+    };
+    Block::new(word, theme.info, Vec::new())
+        .facts(facts.join(" · "))
+        .status(status)
+        .body(body)
+        .lines(width)
 }
 
 /// What a command's report (`exec_command`, `write_stdin`) says: its exit code and output size, or
@@ -826,10 +996,7 @@ impl Item {
             Item::Assistant { .. } => "the answer".into(),
             Item::Reasoning { .. } => "the thought".into(),
             Item::Tool(tool) => format!("the {} block", kind(&tool.name, tool.subagent).0),
-            Item::Explored(calls) => match calls.first() {
-                Some(call) => format!("the {} block", kind(&call.name, false).0),
-                None => "the block".into(),
-            },
+            Item::Explored(_) => "the explored block".into(),
             _ => "it".into(),
         }
     }
@@ -881,7 +1048,7 @@ impl Item {
                 );
             }
             Item::Tool(tool) => out.extend(tool.block(width).lines(width)),
-            Item::Explored(calls) => out.extend(explored(calls, width, false)),
+            Item::Explored(calls) => out.extend(explored(calls, &[], width, false)),
             Item::Summary(text) => out.extend(
                 Block::new("worked", grey(), vec![Span::raw(text.clone())])
                     .status(Status::Done)
@@ -1107,6 +1274,7 @@ struct Running {
     /// The tool, or for a task the subagent.
     name: String,
     summary: String,
+    scope: String,
     /// For a subagent: whether it is one, and its tool calls so far.
     subagent: bool,
     children: Vec<String>,
@@ -1303,6 +1471,7 @@ impl View {
                     call_id: id.clone(),
                     name: name_shown,
                     summary: tool_summary(name, input),
+                    scope: tool_scope(name, input),
                     subagent,
                     children: Vec::new(),
                     details: tool_details(name, input),
@@ -1331,11 +1500,11 @@ impl View {
 
     fn finish_tool(&mut self, mut tool: ToolOutput) {
         self.tally.calls += 1;
-        self.tally.failed += usize::from(tool.is_error);
+        self.tally.failed += usize::from(tool.is_error && !tool.missed());
         self.tally.subagents += usize::from(tool.subagent);
         tool.verbosity = self.verbosity;
         self.planned |= tool.name == "update_plan" && !tool.is_error;
-        let looked = looks(&tool.name) && !tool.is_error && !tool.subagent;
+        let looked = looks(&tool.name) && (!tool.is_error || tool.missed()) && !tool.subagent;
         let tool = Arc::new(tool);
         self.tools.push(tool.clone());
         // Minimal leaves calls out of the scrollback: the turn's line sums them up.
@@ -1377,10 +1546,15 @@ impl View {
     pub(crate) fn running_lines(&self, width: usize) -> Vec<Line<'static>> {
         let inner = block::inner(width);
         let mut out = Vec::new();
-        if !self.exploring.is_empty() {
-            out.extend(explored(&self.exploring, width, true));
+        // Looks still going are rows of the block the looks before them made.
+        let (looking, others): (Vec<&Running>, Vec<&Running>) = self
+            .running
+            .iter()
+            .partition(|call| looks(&call.name) && !call.subagent);
+        if !self.exploring.is_empty() || !looking.is_empty() {
+            out.extend(explored(&self.exploring, &looking, width, true));
         }
-        for call in &self.running {
+        for call in others {
             if !out.is_empty() {
                 out.push(Line::default());
             }
@@ -1507,6 +1681,7 @@ impl View {
                             (
                                 shown_name(name, input),
                                 tool_summary(name, input),
+                                tool_scope(name, input),
                                 tool_details(name, input),
                             ),
                         );
@@ -1522,9 +1697,15 @@ impl View {
                         if !*is_error && let Some((name, input)) = calls_input.remove(call_id) {
                             self.track(&name, &input);
                         }
-                        let ((name, subagent), summary, details) = calls
-                            .remove(call_id)
-                            .unwrap_or_else(|| (("tool".into(), false), String::new(), Vec::new()));
+                        let ((name, subagent), summary, scope, details) =
+                            calls.remove(call_id).unwrap_or_else(|| {
+                                (
+                                    ("tool".into(), false),
+                                    String::new(),
+                                    String::new(),
+                                    Vec::new(),
+                                )
+                            });
                         // A subagent's own calls are in its session, not this one: they show when given.
                         let children = match subagent {
                             true => subagent_calls.remove(call_id).unwrap_or_default(),
@@ -1533,6 +1714,7 @@ impl View {
                         let tool = ToolOutput {
                             name,
                             summary,
+                            scope,
                             output: output.clone(),
                             is_error: *is_error,
                             subagent,
@@ -1596,6 +1778,7 @@ impl View {
                 ..
             } => {
                 let summary = tool_summary(name, input);
+                let scope = tool_scope(name, input);
                 let details = tool_details(name, input);
                 let changes = match name.as_str() {
                     "apply_patch" => patch_counts(input["input"].as_str().unwrap_or_default()),
@@ -1610,6 +1793,7 @@ impl View {
                     call_id: call_id.clone(),
                     name,
                     summary,
+                    scope,
                     subagent,
                     children: Vec::new(),
                     details,
@@ -1640,6 +1824,7 @@ impl View {
                     let running = self.running.remove(i);
                     tool.name = running.name;
                     tool.summary = running.summary;
+                    tool.scope = running.scope;
                     tool.subagent = running.subagent;
                     tool.seconds = running
                         .subagent
@@ -2170,7 +2355,7 @@ mod tests {
         assert!(!view.is_busy());
         assert_eq!(
             squash(&items[1].lines(60)),
-            ["", "▎ search fn main 2 matches ✓"]
+            ["", "▎ explored 1 search ✓", "▎ search fn main 2 matches"]
         );
     }
 
@@ -2310,9 +2495,9 @@ mod tests {
         assert_eq!(
             squash(&view.running_lines(60)),
             [
-                "▎ search fn main 2 matches ✓",
-                "",
-                "▎ read src/main.rs 2 lines ⠋"
+                "▎ exploring 1 file · 1 search ⠋",
+                "▎ search fn main 2 matches",
+                "▎ read src/main.rs 2 lines"
             ]
         );
         view.apply(&Event::ActionStarted {
@@ -2331,6 +2516,63 @@ mod tests {
         let items = view.take_committed();
         assert!(matches!(&items[..], [Item::Explored(calls), Item::Tool(_)] if calls.len() == 2));
         assert_eq!(view.changes().get("src/main.rs"), Some(&(2, 1)));
+    }
+
+    #[test]
+    fn an_explored_block_keeps_the_order_merges_reads_and_quiets_misses() {
+        let mut view = View::new();
+        let turn = "t".to_owned();
+        let missing =
+            "file not found: AGENTS.md. Relative paths resolve against /w; use glob to find files.";
+        for (id, name, input, output, is_error) in [
+            ("1", "read", json!({"path": "AGENTS.md"}), missing, true),
+            ("2", "read", json!({"path": "src/a.rs"}), "x\ny", false),
+            ("3", "read", json!({"path": "src/a.rs"}), "x", false),
+            (
+                "4",
+                "grep",
+                json!({"pattern": "^    fn  main", "path": "src", "glob": "*.rs"}),
+                "m",
+                false,
+            ),
+            ("5", "read", json!({"path": "src/b.rs"}), "z", false),
+        ] {
+            view.apply(&Event::ActionStarted {
+                turn: turn.clone(),
+                call_id: id.into(),
+                name: name.into(),
+                input,
+            });
+            view.apply(&Event::ActionResult {
+                turn: turn.clone(),
+                call_id: id.into(),
+                name: name.into(),
+                output: output.into(),
+                is_error,
+            });
+        }
+        // A look still going is the block's last row.
+        view.apply(&Event::ActionStarted {
+            turn: turn.clone(),
+            call_id: "6".into(),
+            name: "glob".into(),
+            input: json!({"pattern": "**/*.md", "path": "docs"}),
+        });
+        assert_eq!(
+            squash(&view.running_lines(100)),
+            [
+                "▎ exploring 2 files · 1 search · 1 not found ⠋",
+                "▎ read AGENTS.md not found",
+                "▎ read src/a.rs 3 lines",
+                "▎ search ^ fn main in src (*.rs) 1 match",
+                "▎ read src/b.rs 1 line",
+                "▎ find **/*.md in docs …",
+            ]
+        );
+        // The model's hint never shows, and a miss is not counted as a failure.
+        let all: String = squash(&view.running_lines(100)).join("\n");
+        assert!(!all.contains("use glob"));
+        assert_eq!(view.tally.failed, 0);
     }
 
     #[test]
