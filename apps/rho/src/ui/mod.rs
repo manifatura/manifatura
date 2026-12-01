@@ -1576,9 +1576,13 @@ impl App {
     }
 
     async fn can_send(&mut self) -> bool {
-        if !self.startup_complete() {
-            self.view
-                .notice(Level::Info, "Still opening workspace; message not sent");
+        let notice = match self.startup_readiness() {
+            StartupReadiness::LoadingWorkspace => Some("Still opening workspace; message not sent"),
+            StartupReadiness::WaitingForMcp => Some("Waiting for MCP servers; message not sent"),
+            StartupReadiness::Ready => None,
+        };
+        if let Some(notice) = notice {
+            self.view.notice(Level::Info, notice);
             return false;
         }
         if self.login.is_some() {
@@ -2658,6 +2662,14 @@ mod tests {
         let before = screen(&mut term, &mut app);
         assert!(before.contains("saved question"));
         assert!(before.contains("Waiting for MCP servers…"));
+
+        app.command("/startup-review blocked task").await;
+        assert_eq!(app.text(), "/startup-review blocked task");
+        assert!(app.exploring.is_none());
+        assert!(app.abort.is_none());
+        assert!(app.pending_message.is_none());
+        assert!(screen(&mut term, &mut app).contains("Waiting for MCP servers; message not sent"));
+        app.input = composer();
 
         app.input.insert_str("/startup-review draft task");
         app.key(enter).await;
