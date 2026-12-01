@@ -243,11 +243,12 @@ impl Transcript {
     }
 
     fn toggle_block(&mut self, i: usize) {
+        // Anchor the displayed row before the block changes height, even when following the tail.
+        self.top = Some(self.top.unwrap_or(self.bottom));
         if !self.opened.remove(&i) {
             self.opened.insert(i);
         }
         self.redraw(i);
-        self.reveal(i);
     }
 
     pub(super) fn hide_mouse_target(&mut self) {
@@ -845,6 +846,39 @@ mod tests {
             transcript.select(1);
         }
         assert_eq!(transcript.selected, None);
+    }
+
+    #[test]
+    fn expanding_a_block_keeps_the_viewport_at_its_previous_row() {
+        for following in [true, false] {
+            let mut view = View::new();
+            let mut transcript = Transcript::default();
+            view.push(Item::answer("Earlier reply"));
+            view.push(Item::Reasoning {
+                text: "details\n".repeat(20),
+                seconds: None,
+            });
+            if !following {
+                view.push(Item::answer("Later reply"));
+            }
+            let area = Rect::new(0, 0, 60, 5);
+            let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+            transcript.update(&mut view, conversation_area(area).width.into());
+            transcript.top = (!following).then_some(1);
+            term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+            let before = transcript.top.unwrap_or(transcript.bottom);
+            if following {
+                transcript.select(-1);
+                transcript.toggle();
+            } else {
+                let y = (transcript.starts[1] + 1 - before) as u16;
+                transcript.press(3, y);
+                transcript.release(3, y);
+            }
+            term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+            assert!(transcript.opened.contains(&1));
+            assert_eq!(transcript.top, Some(before));
+        }
     }
 
     #[test]
