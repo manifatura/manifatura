@@ -164,6 +164,9 @@ Alt-↑ and Alt-↓ select a block of the conversation, from the latest back: En
 output, a subagent's whole report, reasoning whole) or closes it, `c` copies it (a command, a patch, a report, the text)
 through the terminal's clipboard, `@` puts it in the composer, and Esc lets it go.
 
+With mouse support on, click a transcript block to expand or collapse it. To copy part of the transcript,
+drag over the text and release. Use your terminal’s paste shortcut to insert it into the composer.
+
 Scroll over the transcript with the wheel or trackpad, or use Page Up and Page Down. The composer stays editable
 while you read. Scroll back to the bottom to follow new output. On exit, rho leaves the transcript through the
 latest reply in the terminal's scrollback, even if you were reading an earlier message.

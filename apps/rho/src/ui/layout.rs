@@ -456,6 +456,8 @@ impl App {
         let Some(lines) = self.bar_lines(inner, usize::from(most.saturating_sub(2))) else {
             return;
         };
+        self.transcript.hide_mouse_target();
+        self.beside.hide_mouse_target();
         let area = Rect {
             x: screen.x + (screen.width - width) / 2,
             y: screen.y + 1,

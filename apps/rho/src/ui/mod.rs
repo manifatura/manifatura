@@ -977,6 +977,10 @@ impl App {
     }
 
     async fn input(&mut self, input: Input) {
+        if matches!(input, Input::Key(_) | Input::Paste(_) | Input::FocusLost) {
+            self.transcript.cancel_drag();
+            self.beside.cancel_drag();
+        }
         if let Some(dialog) = &mut self.connect {
             if let Some(action) = dialog.input(input) {
                 self.connect = None;
@@ -1017,6 +1021,32 @@ impl App {
                 {
                     let action = self.tasks_click(i);
                     self.act(action).await;
+                } else {
+                    self.transcript.press(column, row);
+                    self.beside.press(column, row);
+                }
+            }
+            Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column,
+                row,
+                ..
+            }) => {
+                self.transcript.motion(column, row);
+                self.beside.motion(column, row);
+            }
+            Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column,
+                row,
+                ..
+            }) => {
+                if let Some(text) = self
+                    .transcript
+                    .release(column, row)
+                    .or_else(|| self.beside.release(column, row))
+                {
+                    self.copy_text(text, "selection");
                 }
             }
             // A pasted address goes into the sign-in that waits for it.
@@ -1225,16 +1255,7 @@ impl App {
                 KeyCode::Enter => return self.transcript.toggle(),
                 KeyCode::Esc => return self.transcript.deselect(),
                 KeyCode::Char('c') if !ctrl => {
-                    let copied = crossterm::execute!(
-                        std::io::stdout(),
-                        crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
-                    );
-                    match copied {
-                        Ok(()) => self.view.notice(Level::Info, format!("copied {kind}")),
-                        Err(error) => self
-                            .view
-                            .notice(Level::Warn, format!("could not copy {kind}: {error}")),
-                    }
+                    self.copy_text(text, &kind);
                     return self.transcript.deselect();
                 }
                 KeyCode::Char('@') => {
@@ -1334,6 +1355,18 @@ impl App {
             _ => {
                 self.input.input(key);
             }
+        }
+    }
+
+    fn copy_text(&mut self, text: String, kind: &str) {
+        match crossterm::execute!(
+            std::io::stdout(),
+            crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
+        ) {
+            Ok(()) => self.view.notice(Level::Info, format!("copied {kind}")),
+            Err(error) => self
+                .view
+                .notice(Level::Warn, format!("could not copy {kind}: {error}")),
         }
     }
 

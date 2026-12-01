@@ -4,15 +4,46 @@ use std::io::{self, Write};
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::Paragraph;
 use ratatui_crossterm::IntoCrossterm;
+use unicode_width::UnicodeWidthStr;
 
 use super::layout::conversation_area;
 use super::{App, Item, View};
 
 /// From how many columns a subagent shows beside the session instead of in its place.
 const SIDE_BY_SIDE: u16 = 160;
+
+/// Endpoints in the displayed rows, ordered by (row, terminal column).
+#[derive(Clone, Copy)]
+struct Drag {
+    anchor: (usize, usize),
+    end: (usize, usize),
+    moved: bool,
+    block: Option<usize>,
+}
+
+impl Drag {
+    /// Use the same whole graphemes for painting and copying, even if an endpoint
+    /// falls in the second cell of a wide character.
+    fn graphemes<'a>(
+        &self,
+        row: usize,
+        line: &'a Line<'static>,
+        width: usize,
+    ) -> impl Iterator<Item = (usize, &'a str)> {
+        let (first, last) = (self.anchor.min(self.end), self.anchor.max(self.end));
+        let mut x = 0;
+        line.styled_graphemes(Style::default())
+            .filter_map(move |g| {
+                let start = x;
+                x += g.symbol.width();
+                (x <= width && (row, x) > first && (row, start) <= last)
+                    .then_some((start, g.symbol))
+            })
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Transcript {
@@ -25,6 +56,8 @@ pub(super) struct Transcript {
     top: Option<usize>,
     bottom: usize,
     area: Rect,
+    visible: Vec<Line<'static>>,
+    drag: Option<Drag>,
     /// The block Alt-↑↓ selected, and the blocks opened in place.
     pub(super) selected: Option<usize>,
     opened: std::collections::BTreeSet<usize>,
@@ -205,12 +238,86 @@ impl Transcript {
     /// Opens the selected block in place, or closes it.
     pub(super) fn toggle(&mut self) {
         if let Some(i) = self.selected {
-            if !self.opened.remove(&i) {
-                self.opened.insert(i);
-            }
-            self.redraw(i);
-            self.reveal(i);
+            self.toggle_block(i);
         }
+    }
+
+    fn toggle_block(&mut self, i: usize) {
+        if !self.opened.remove(&i) {
+            self.opened.insert(i);
+        }
+        self.redraw(i);
+        self.reveal(i);
+    }
+
+    pub(super) fn hide_mouse_target(&mut self) {
+        self.cancel_drag();
+        self.visible.clear();
+    }
+
+    pub(super) fn cancel_drag(&mut self) {
+        self.drag = None;
+    }
+
+    pub(super) fn press(&mut self, column: u16, row: u16) {
+        self.drag = None;
+        let area = conversation_area(self.area);
+        if !area.contains((column, row).into()) {
+            return;
+        }
+        let anchor = (usize::from(row - area.y), usize::from(column - area.x));
+        if anchor.0 >= self.visible.len() {
+            return;
+        }
+        let index = self.top.unwrap_or(self.bottom) + anchor.0;
+        let block = self
+            .starts
+            .partition_point(|&start| start <= index)
+            .checked_sub(1)
+            .filter(|&i| {
+                index < self.rows.len()
+                    && self.items[i].selectable()
+                    && !self.visible[anchor.0].spans.is_empty()
+            });
+        self.drag = Some(Drag {
+            anchor,
+            end: anchor,
+            moved: false,
+            block,
+        });
+    }
+
+    pub(super) fn motion(&mut self, column: u16, row: u16) {
+        let Some(drag) = &mut self.drag else { return };
+        let area = conversation_area(self.area);
+        drag.end = (
+            usize::from(row.saturating_sub(area.y)).min(self.visible.len() - 1),
+            usize::from(column.saturating_sub(area.x).min(area.width - 1)),
+        );
+        drag.moved |=
+            column != area.x + drag.anchor.1 as u16 || row != area.y + drag.anchor.0 as u16;
+    }
+
+    pub(super) fn release(&mut self, column: u16, row: u16) -> Option<String> {
+        self.motion(column, row);
+        let drag = self.drag.take()?;
+        if !drag.moved {
+            if let Some(i) = drag.block {
+                self.toggle_block(i);
+            }
+            return None;
+        }
+        let (first, last) = (drag.anchor.min(drag.end), drag.anchor.max(drag.end));
+        let mut lines = Vec::new();
+        for (offset, line) in self.visible[first.0..=last.0].iter().enumerate() {
+            let text: String = drag
+                .graphemes(first.0 + offset, line, self.width)
+                .map(|(_, symbol)| symbol)
+                .collect();
+            lines.push(text.trim_end_matches(' ').to_owned());
+        }
+        let text = lines.join("\n");
+        (!text.is_empty()).then_some(text)
     }
 
     /// Lets go of the selection.
@@ -236,6 +343,7 @@ impl Transcript {
     }
 
     fn scroll(&mut self, up: bool, rows: usize) {
+        self.cancel_drag();
         let top = self.top.unwrap_or(self.bottom);
         let next = if up {
             top.saturating_sub(rows)
@@ -246,7 +354,15 @@ impl Transcript {
     }
 
     fn draw(&mut self, f: &mut Frame, area: Rect, live: Vec<Line<'static>>) {
+        if area != self.area {
+            self.drag = None;
+        }
         self.area = area;
+        // Keep the text under the pointer stable while new tokens arrive.
+        if self.drag.is_some() {
+            self.draw_visible(f);
+            return;
+        }
         let height = usize::from(area.height);
         self.bottom = (self.rows.len() + live.len()).saturating_sub(height);
         self.top = self.top.filter(|&top| top < self.bottom);
@@ -271,7 +387,24 @@ impl Transcript {
                 *row = head;
             }
         }
-        f.render_widget(Paragraph::new(visible), conversation_area(area));
+        self.visible = visible;
+        self.draw_visible(f);
+    }
+
+    fn draw_visible(&self, f: &mut Frame) {
+        let area = conversation_area(self.area);
+        for (row, line) in self.visible.iter().enumerate() {
+            let y = area.y + row as u16;
+            f.render_widget(line, Rect::new(area.x, y, area.width, 1));
+            if let Some(drag) = self.drag.filter(|d| d.moved) {
+                for (x, symbol) in drag.graphemes(row, line, area.width.into()) {
+                    f.buffer_mut().set_style(
+                        Rect::new(area.x + x as u16, y, symbol.width() as u16, 1),
+                        Style::new().add_modifier(Modifier::REVERSED),
+                    );
+                }
+            }
+        }
     }
 
     /// Normal terminal output (including newlines) leaves these rows in shell scrollback.
@@ -336,6 +469,7 @@ impl App {
                 ..area
             }
         } else {
+            self.beside.hide_mouse_target();
             area
         };
         let width = usize::from(conversation_area(area).width);
@@ -363,6 +497,47 @@ mod tests {
     };
     use manifatura::{Event, Message};
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn a_click_toggles_the_block_but_a_drag_copies_visible_text() {
+        let mut view = View::new();
+        view.push(Item::User("question".into()));
+        let mut transcript = Transcript::default();
+        let area = Rect::new(3, 1, 45, 10);
+        let body = conversation_area(area);
+        let mut term = Terminal::new(TestBackend::new(60, 15)).unwrap();
+        transcript.update(&mut view, body.width.into());
+        let live = vec![Line::raw("界abc"), Line::raw("next")];
+        term.draw(|f| transcript.draw(f, area, live.clone()))
+            .unwrap();
+        let y = area.y + transcript.rows.len() as u16;
+        transcript.press(body.x + 1, y + 1);
+        transcript.motion(body.x + 1, y);
+        term.draw(|f| transcript.draw(f, area, vec![Line::raw("new output")]))
+            .unwrap();
+        assert!(
+            term.backend().buffer()[(body.x + 2, y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert_eq!(
+            transcript.release(body.x + 1, y).as_deref(),
+            Some("界abc\nne")
+        );
+        assert!(transcript.opened.is_empty());
+
+        let row = transcript
+            .rows
+            .iter()
+            .position(|line| line.to_string().contains("question"))
+            .unwrap();
+        for opened in [true, false] {
+            term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+            transcript.press(body.x + 2, area.y + row as u16);
+            assert_eq!(transcript.release(body.x + 2, area.y + row as u16), None);
+            assert_eq!(transcript.opened.contains(&0), opened);
+        }
+    }
 
     #[test]
     fn a_record_about_the_same_thing_replaces_the_latest_one() {
