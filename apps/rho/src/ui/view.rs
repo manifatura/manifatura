@@ -791,23 +791,16 @@ fn update(text: &str, opens: bool, width: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// The answer, in its own block: `answer` on the first row of its first paragraph, the text bright.
-fn answer(text: &str, opens: bool, width: usize) -> Vec<Line<'static>> {
+/// Render the reply directly in the answer block, with no heading.
+fn answer(text: &str, width: usize) -> Vec<Line<'static>> {
     let theme = theme();
-    let body: Vec<Line<'static>> = markdown(text, block::inner(width))
+    markdown(text, block::inner(width))
         .into_iter()
         .map(|line| {
             let style = bright().patch(line.style);
-            line.style(style)
+            block::row(theme.bright, theme.answer, line.style(style), width)
         })
-        .collect();
-    let mut block = Block::new("answer", theme.bright, Vec::new())
-        .fill(theme.answer)
-        .body(body);
-    if !opens {
-        block.head.clear();
-    }
-    block.lines(width)
+        .collect()
 }
 
 /// The grey of facts and hints, as a colour.
@@ -932,7 +925,7 @@ impl Item {
                     // The paragraph continues the answer's block: the row between them is the block's too.
                     out[0] = block::row(theme.bright, theme.answer, Line::default(), width);
                 }
-                out.extend(answer(text, *opens, width));
+                out.extend(answer(text, width));
             }
             Item::Reasoning { text, seconds } => {
                 let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
@@ -1829,7 +1822,7 @@ impl View {
             if self.update {
                 out.extend(update(text, !self.opened, width));
             } else {
-                out.extend(answer(text, !self.opened, width));
+                out.extend(answer(text, width));
             }
         }
         if out.len() > max {
@@ -2336,8 +2329,7 @@ mod tests {
             text: "Let me look.".into(),
         });
         assert_eq!(view.activity, Activity::Generating);
-        // The answer's block: its kind, then the text.
-        assert_eq!(view.live_lines(40, 10).len(), 2);
+        assert_eq!(squash(&view.live_lines(40, 10)), ["▎ Let me look."]);
         view.apply(&Event::MessageAppended {
             turn: turn.clone(),
             message: Message::assistant("Let me look."),
@@ -2481,7 +2473,7 @@ mod tests {
         );
         assert_eq!(items[0].lines(40)[1].spans[1].style.fg, None);
         assert_eq!(items[1], Item::answer("Done."));
-        assert_eq!(lines(&items[1])[1..], ["▎ answer", "▎ Done."]);
+        assert_eq!(lines(&items[1])[1..], ["▎ Done."]);
     }
 
     #[test]
