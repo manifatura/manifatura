@@ -891,6 +891,10 @@ impl Item {
         matches!(self, Item::Tool(tool) if tool.name == "update_plan" && !tool.is_error)
     }
 
+    pub(super) fn is_patch(&self) -> bool {
+        matches!(self, Item::Tool(tool) if tool.name == "apply_patch")
+    }
+
     /// Whether Alt-↑↓ stops on it: a block, not an update, a notice or the rest of the answer.
     pub(crate) fn selectable(&self) -> bool {
         match self {

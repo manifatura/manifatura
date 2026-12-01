@@ -168,7 +168,7 @@ impl Transcript {
             true => item.open_lines(width),
             false => item.lines(width),
         };
-        if self.selected == Some(i) {
+        if self.selected == Some(i) && !item.is_patch() {
             let theme = super::theme::theme();
             for row in &mut rows {
                 super::block::highlight(row, theme);
@@ -298,7 +298,7 @@ impl Transcript {
         let Some(i) = self.block_at_row(usize::from(pointer.y - area.y)) else {
             return;
         };
-        if self.selected == Some(i) {
+        if self.selected == Some(i) || self.items[i].is_patch() {
             return;
         }
         let top = self.top.unwrap_or(self.bottom);
@@ -543,6 +543,53 @@ mod tests {
     };
     use manifatura::{Event, Message};
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[tokio::test]
+    async fn patch_colours_survive_hover_and_keyboard_selection() {
+        let mut app = super::super::tests::loading_app();
+        app.view.apply(&Event::ActionStarted {
+            turn: "t".into(), call_id: "p".into(), name: "apply_patch".into(),
+            input: serde_json::json!({"input": "*** Begin Patch\n*** Update File: src/lib.rs\n-old\n+new\n*** End Patch"}),
+        });
+        app.view.apply(&Event::ActionResult {
+            turn: "t".into(),
+            call_id: "p".into(),
+            name: "apply_patch".into(),
+            output: "done".into(),
+            is_error: false,
+        });
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| app.draw_screen(f)).unwrap();
+        let baseline = term.backend().buffer().clone();
+        let patch = app
+            .transcript
+            .items
+            .iter()
+            .position(Item::is_patch)
+            .unwrap();
+        let y = app.transcript.starts[patch] as u16 + 1;
+        app.input(Input::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 2,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }))
+        .await;
+        term.draw(|f| app.draw_screen(f)).unwrap();
+        assert_eq!(term.backend().buffer(), &baseline);
+        app.input(Input::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)))
+            .await;
+        term.draw(|f| app.draw_screen(f)).unwrap();
+        assert_eq!(app.transcript.selected, Some(patch));
+        for row in y..app.transcript.rows.len() as u16 {
+            for column in 0..80 {
+                assert_eq!(
+                    term.backend().buffer()[(column, row)],
+                    baseline[(column, row)]
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn hovering_paints_the_keyboard_colours_without_selecting_the_block() {
