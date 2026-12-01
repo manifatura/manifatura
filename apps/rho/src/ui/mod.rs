@@ -174,6 +174,8 @@ pub(super) struct McpSignIn {
     task: tokio::task::JoinHandle<()>,
 }
 
+type TitleSuggestion = (Session, String);
+
 struct App {
     transcript: Transcript,
     connect: Option<Dialog>,
@@ -199,8 +201,8 @@ struct App {
     named: BTreeSet<SessionId>,
     /// Suggested titles, applied on the UI loop so they cannot race deletion.
     titles: (
-        mpsc::UnboundedSender<(Session, String)>,
-        mpsc::UnboundedReceiver<(Session, String)>,
+        mpsc::UnboundedSender<TitleSuggestion>,
+        mpsc::UnboundedReceiver<TitleSuggestion>,
     ),
     /// Selected row while the session picker is open.
     resume_pick: Option<usize>,
