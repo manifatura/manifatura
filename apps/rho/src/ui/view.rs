@@ -1686,6 +1686,17 @@ impl View {
         self.opened = false;
     }
 
+    /// Shows a complete text block as a separate update or answer.
+    fn push_reply(&mut self, text: &str, phase: Option<Phase>) {
+        if !text.trim().is_empty() {
+            self.push(Item::Assistant {
+                text: text.to_owned(),
+                update: phase == Some(Phase::Commentary),
+                opens: true,
+            });
+        }
+    }
+
     pub(super) fn finish_transcript(&mut self) {
         self.finish_reply();
         self.flush_explored();
@@ -1734,12 +1745,8 @@ impl View {
                             seconds: None,
                         })
                     }
-                    (Role::Assistant, Content::Text { text, phase }) if !text.trim().is_empty() => {
-                        self.push(Item::Assistant {
-                            text: text.clone(),
-                            update: *phase == Some(Phase::Commentary),
-                            opens: true,
-                        })
+                    (Role::Assistant, Content::Text { text, phase }) => {
+                        self.push_reply(text, *phase);
                     }
                     (Role::Assistant, Content::ToolCall { id, name, input }) => {
                         if !looks(name) {
@@ -1838,11 +1845,15 @@ impl View {
                 self.activity = Activity::Generating;
             }
             Event::MessageAppended { message, .. } if message.role == Role::Assistant => {
-                // A reply that did not stream (none do here, but a provider may) is shown whole.
-                if !self.streamed_text {
-                    self.streaming = message.text();
-                }
                 self.finish_reply();
+                // If nothing streamed, render the stored text with its original boundaries.
+                if !self.streamed_text {
+                    for content in &message.content {
+                        if let Content::Text { text, phase } = content {
+                            self.push_reply(text, *phase);
+                        }
+                    }
+                }
             }
             Event::ActionStarted {
                 call_id,
@@ -2576,6 +2587,80 @@ mod tests {
         rows.extend(view.live_lines(40, usize::MAX));
         assert_eq!(rows, Item::answer("First.\n\nSecond.").lines(40));
         assert_eq!(squash(&rows), ["", "▎", "▎ First.", "▎", "▎ Second.", "▎"]);
+    }
+
+    #[test]
+    fn distinct_messages_have_the_same_spacing_live_and_on_replay() {
+        let blocks = [
+            ("Looking.", Some(Phase::Commentary)),
+            (" \n", Some(Phase::Commentary)),
+            ("Still looking.", Some(Phase::Commentary)),
+            ("Done.", Some(Phase::FinalAnswer)),
+        ];
+        let message = Message::new(
+            Role::Assistant,
+            blocks
+                .iter()
+                .map(|&(text, phase)| Content::Text {
+                    text: text.into(),
+                    phase,
+                })
+                .collect(),
+        );
+        let appended = Event::MessageAppended {
+            turn: "t".into(),
+            message: message.clone(),
+            usage: None,
+        };
+        let rows = |view: &mut View| {
+            view.take_committed()
+                .into_iter()
+                .flat_map(|item| item.lines(40))
+                .collect::<Vec<_>>()
+        };
+
+        let mut replay = View::new();
+        replay.replay(&[message]);
+        let replayed = rows(&mut replay);
+        assert_eq!(
+            squash(&replayed),
+            [
+                "",
+                "rho Looking.",
+                "",
+                "rho Still looking.",
+                "",
+                "▎",
+                "▎ Done.",
+                "▎"
+            ]
+        );
+
+        let mut streamed = View::new();
+        for (text, phase) in blocks {
+            streamed.apply(&Event::MessageStarted {
+                turn: "t".into(),
+                phase,
+            });
+            streamed.apply(&Event::TextDelta {
+                turn: "t".into(),
+                text: text.into(),
+            });
+        }
+        let mut live = rows(&mut streamed);
+        let committed_len = live.len();
+        live.extend(super::super::App::transcript_preview(
+            &streamed,
+            40,
+            Line::default(),
+        ));
+        assert_eq!(live, replayed);
+        streamed.apply(&appended);
+        assert_eq!(rows(&mut streamed), replayed[committed_len..]);
+
+        let mut non_streamed = View::new();
+        non_streamed.apply(&appended);
+        assert_eq!(rows(&mut non_streamed), replayed);
     }
 
     #[test]
