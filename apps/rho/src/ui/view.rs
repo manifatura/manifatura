@@ -6,6 +6,7 @@
 //! `run`, a subagent's name, an MCP server's), and the answer. Reads, searches and finds made back to back
 //! merge into one block, a row per call. Updates between calls are a line led by `rho`, outside any block.
 
+mod exec;
 mod patch;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +19,7 @@ use ratatui::text::{Line, Span};
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
+use self::exec::{exec_exit, exec_facts, exec_session, exec_tail};
 use super::block::{self, Block, Status};
 use super::text::{markdown, plain};
 pub(crate) use super::theme::{accent, dim};
@@ -689,24 +691,6 @@ fn explored(
 /// How many of a command's last lines of output show under it.
 pub(super) const TAIL_LINES: usize = 3;
 
-/// A command's output lines that are not blank, as the terminal last left each.
-fn exec_lines(report: &str) -> Vec<String> {
-    report
-        .split_once("Output:\n")
-        .map_or("", |(_, o)| o)
-        .lines()
-        .map(|l| strip_ansi_escapes::strip_str(l.rsplit('\r').next().unwrap_or_default()))
-        .map(|l| l.trim_end().replace('\t', "    "))
-        .filter(|l| !l.trim().is_empty())
-        .collect()
-}
-
-/// The last lines of a command's output, shown under it.
-fn exec_tail(report: &str) -> Vec<String> {
-    let mut lines = exec_lines(report);
-    lines.split_off(lines.len().saturating_sub(TAIL_LINES))
-}
-
 /// Counts of MCP output lines, images, and resources, or a preview of a single line.
 fn mcp_result(lines: &[&str], verbose: bool) -> String {
     let images = lines.iter().filter(|l| l.starts_with("[image ")).count();
@@ -736,61 +720,6 @@ fn mcp_result(lines: &[&str], verbose: bool) -> String {
         return "No output".to_owned();
     }
     parts.join(" · ")
-}
-
-/// A command's facts: how much output, its exit code when it failed, or the task it left running; and whether it
-/// failed.
-fn exec_header(report: &str) -> &str {
-    report
-        .split_once("Output:\n")
-        .map_or(report, |(header, _)| header)
-}
-
-fn exec_session(report: &str) -> Option<u32> {
-    exec_header(report).lines().find_map(|line| {
-        line.strip_prefix("Process running with session ID ")?
-            .trim()
-            .parse()
-            .ok()
-    })
-}
-
-fn exec_exit(report: &str) -> Option<i32> {
-    exec_header(report).lines().find_map(|line| {
-        line.strip_prefix("Process exited with code ")?
-            .trim()
-            .parse()
-            .ok()
-    })
-}
-
-fn exec_facts(report: &str, verbosity: Verbosity) -> (String, bool) {
-    if verbosity == Verbosity::Normal
-        && let Some(code) = exec_exit(report)
-    {
-        return if code == 0 {
-            (String::new(), false)
-        } else {
-            (format!("exit {code}"), true)
-        };
-    }
-    let size = match exec_lines(report).len() {
-        0 => "no output".to_owned(),
-        1 => "1 line".to_owned(),
-        n => format!("{n} lines"),
-    };
-    for line in exec_header(report).lines() {
-        if let Some(code) = line.strip_prefix("Process exited with code ") {
-            return match code.trim() {
-                "0" => (size, false),
-                code => (format!("exit {code} · {size}"), true),
-            };
-        }
-        if let Some(id) = line.strip_prefix("Process running with session ID ") {
-            return (format!("task {} · background", id.trim()), false);
-        }
-    }
-    (size, false)
 }
 
 /// `head · tail`, or `head` alone.

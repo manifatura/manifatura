@@ -3,6 +3,8 @@
 //! disabled one again. ←→ turn a server off or on (saved in `config.toml`), Ctrl-R reconnects it, Esc clears the
 //! search, then closes.
 
+pub(super) mod lifecycle;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};

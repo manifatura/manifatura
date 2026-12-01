@@ -4,6 +4,7 @@
 
 mod approval;
 mod block;
+mod commands;
 mod files;
 mod layout;
 mod listing;
@@ -44,11 +45,13 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui_textarea::{TextArea, WrapMode};
 use tokio::sync::{broadcast, mpsc};
-use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
+use tokio::task::{AbortHandle, Id, JoinSet};
 
 use self::approval::Ask;
+use self::commands::{COMMANDS, Completion, completions, is_command, verbosity_choices};
 use self::logs::{LogLine, Logs};
 use self::mcp::McpPicker;
+use self::mcp::lifecycle::{McpEvent, McpSignIn};
 use self::models::ModelPicker;
 use self::rewind::{Outcome, Point, Restore, Rewind};
 use self::screen::Transcript;
@@ -64,91 +67,12 @@ use crate::provider::{Connection, Method, qualified};
 
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 const KEPT_LOG_LINES: usize = 200;
-/// The commands, their argument and what they do, for completion and `/help`.
-const COMMANDS: &[(&str, &str, &str)] = &[
-    ("/connect", "", "choose a provider and connection method"),
-    ("/new", "", "start a new session"),
-    (
-        "/sessions",
-        "",
-        "resume or delete this directory's sessions",
-    ),
-    (
-        "/rewind",
-        "",
-        "go back to before a message: the code, the conversation or both",
-    ),
-    (
-        "/models",
-        "",
-        "choose the model and effort, for this session and new ones",
-    ),
-    (
-        "/effort",
-        "",
-        "how much the model reasons, for this session and new ones",
-    ),
-    (
-        "/tasks",
-        "",
-        "the background commands and subagents: their output, their transcripts",
-    ),
-    ("/kill", "<id>", "stop a background command"),
-    ("/rules", "", "the approval rules and where they are kept"),
-    ("/status", "", "model, session, sandbox and plan"),
-    (
-        "/mcp",
-        "",
-        "manage MCP servers; /mcp grants lists workspace approvals and read-only tools",
-    ),
-    (
-        "/skills",
-        "",
-        "the skills: who sees each; start one with /skill:name",
-    ),
-    ("/help", "", "what the keys and commands do"),
-    (
-        "/theme",
-        "[name]",
-        "list themes or switch to a built-in or custom theme",
-    ),
-    (
-        "/sidebar",
-        "",
-        "show or hide the sidebar: plan, changes, tasks, servers (Ctrl-B)",
-    ),
-    (
-        "/verbosity",
-        "[level]",
-        "how much of each call shows: normal or verbose",
-    ),
-    ("/exit", "", "quit rho"),
-    ("/quit", "", "quit rho"),
-];
 const MAX_COMPLETIONS: usize = 8;
-/// What a server started or signed in to from `/mcp` reports.
-enum McpEvent {
-    Started(String, Id, crate::mcp::Status),
-    SignedIn(String, Result<(), String>),
-}
 
 /// The prompt that wakes the agent when a command it left in the background exits; the exec hook's note before
 /// its first step says which command and how it ended.
 const WAKE: &str = "A command you left running in the background has exited; the note says which. If the task \
                     depends on it, carry on; otherwise say in a line what happened.";
-
-/// One way to complete what is typed.
-#[derive(Clone, Debug)]
-struct Completion {
-    /// The input it becomes.
-    text: String,
-    label: String,
-    about: String,
-    /// The list's group for it: commands, agents, skills, or the command whose argument it is.
-    group: &'static str,
-    /// Whether Enter on it runs it straight away (it needs no argument).
-    runs: bool,
-}
 
 /// How many log lines the open panel shows.
 const LOG_PANEL: usize = 10;
@@ -161,18 +85,6 @@ pub(crate) struct Start {
     pub(crate) options: ChatOptions,
     /// The MCP servers to start beside it.
     pub(crate) mcp: Vec<(String, crate::mcp::Entry)>,
-}
-
-/// A sign-in to an MCP server, waiting for the browser or for the address it ended on to be pasted.
-pub(super) struct McpSignIn {
-    pub(super) name: String,
-    pub(super) url: String,
-    pub(super) paste: manifatura::mcp::oauth::Paste,
-    /// What is typed or pasted, and why the last one was refused.
-    pub(super) address: String,
-    pub(super) problem: Option<String>,
-    pub(super) started: std::time::Instant,
-    task: tokio::task::JoinHandle<()>,
 }
 
 type TitleSuggestion = (Session, String);
@@ -279,86 +191,6 @@ struct App {
     bar_area: Rect,
     pointer: Option<Position>,
     themes: theme::Themes,
-}
-
-/// What a one-line input could complete to: the commands, agents and skills it begins, or a command's argument.
-fn completions(
-    line: &str,
-    agents: &[(String, String)],
-    skills: &[Skill],
-    choices: &[(&str, Vec<(String, String)>)],
-) -> Vec<Completion> {
-    if !line.starts_with('/') {
-        return Vec::new();
-    }
-    // A command's argument from a short list: `/effort high`, `/theme light`.
-    for (command, options) in choices {
-        if let Some(partial) = line
-            .strip_prefix(command)
-            .and_then(|rest| rest.strip_prefix(' '))
-        {
-            let partial = partial.trim().to_lowercase();
-            return options
-                .iter()
-                .filter(|(option, _)| option.starts_with(&partial) && *option != partial)
-                .map(|(option, about)| Completion {
-                    text: format!("{command} {option}"),
-                    label: option.clone(),
-                    about: about.clone(),
-                    group: "options",
-                    runs: true,
-                })
-                .collect();
-        }
-    }
-    if line.contains(' ') {
-        return Vec::new();
-    }
-    COMMANDS
-        .iter()
-        .filter(|(name, ..)| name.starts_with(line))
-        .map(|(name, argument, about)| Completion {
-            text: match argument.is_empty() {
-                true => (*name).to_owned(),
-                false => format!("{name} "),
-            },
-            label: format!("{name} {argument}").trim_end().to_owned(),
-            about: (*about).to_owned(),
-            group: "commands",
-            runs: argument.is_empty(),
-        })
-        .chain(
-            agents
-                .iter()
-                .map(|(agent, about)| (format!("/{agent}"), about))
-                .filter(|(name, _)| name.starts_with(line) && !is_command(name))
-                .map(|(name, about)| Completion {
-                    text: format!("{name} "),
-                    label: format!("{name} <task>"),
-                    about: about.clone(),
-                    group: "agents",
-                    runs: false,
-                }),
-        )
-        .chain(
-            skills
-                .iter()
-                .map(|skill| (format!("/skill:{}", skill.name), skill))
-                .filter(|(name, _)| name.starts_with(line))
-                .map(|(name, skill)| Completion {
-                    text: format!("{name} "),
-                    label: format!("{name} [request]"),
-                    about: skill.description.clone(),
-                    group: "skills",
-                    runs: false,
-                }),
-        )
-        .collect()
-}
-
-/// Whether `name` is one of the chat's own commands, which come before a skill of the same name.
-fn is_command(name: &str) -> bool {
-    COMMANDS.iter().any(|(command, ..)| *command == name)
 }
 
 /// Runs the screen until the person quits. Returns the session to mention on the way out.
@@ -582,14 +414,6 @@ async fn subagent_calls(ready: &Prepared, parent: &SessionId) -> HashMap<String,
         }
     }
     calls
-}
-
-/// What `/verbosity` completes to.
-fn verbosity_choices() -> Vec<(String, String)> {
-    Verbosity::ALL
-        .iter()
-        .map(|(_, name, about)| ((*name).to_owned(), (*about).to_owned()))
-        .collect()
 }
 
 /// What a subagent started with `/name task` sends the screen: the lines it logs, then its report.
@@ -1448,305 +1272,6 @@ impl App {
                 crate::paths::PROJECT_CONFIG
             ),
         );
-    }
-
-    /// Does what the `/mcp` list asked.
-    async fn mcp_outcome(&mut self, outcome: mcp::Outcome) {
-        match outcome {
-            mcp::Outcome::Close => self.mcp_pick = None,
-            mcp::Outcome::Tools(name) => {
-                self.mcp_pick = None;
-                let Some(server) = self.server(&name) else {
-                    return;
-                };
-                // The server's tools, in the command bar: each by the name its server gives it.
-                let entries: Vec<listing::Entry> = server
-                    .tools()
-                    .iter()
-                    .map(|tool| {
-                        let shown = tool
-                            .remote_origin()
-                            .map_or(tool.name(), |(_, original)| original);
-                        let about = tool.spec().description.lines().next().unwrap_or_default();
-                        listing::Entry::new("tools", shown, about).facts(tool.name())
-                    })
-                    .collect();
-                let reach = match entries.len() {
-                    1 => "1 tool".to_owned(),
-                    n => format!("{n} tools"),
-                };
-                self.listing = Some(listing::Listing::new(
-                    format!("servers › {name} › tools"),
-                    reach,
-                    entries,
-                ));
-            }
-            mcp::Outcome::Reconnect(name) => self.reconnect(&name),
-            mcp::Outcome::SignIn(name) => self.mcp_sign_in(&name).await,
-            mcp::Outcome::Disable(name, off) => {
-                let path = match &self.ready {
-                    Some(ready) => ready.config_path.clone(),
-                    None => return,
-                };
-                if let Err(error) = crate::paths::set_mcp_disabled(&path, &name, off) {
-                    self.view.notice(Level::Error, format!("{error:#}"));
-                    return;
-                }
-                if off {
-                    self.cancel_initial_mcp(&name);
-                    if let Some(task) = self.reconnecting_servers.remove(&name) {
-                        task.abort();
-                    }
-                    self.set_status(&name, crate::mcp::Status::Disabled);
-                    self.view.push(Item::Record {
-                        kind: "mcp".into(),
-                        text: format!("{name} · off"),
-                        note: "until it's turned on".into(),
-                    });
-                } else {
-                    if let Some(server) = self.server_mut(&name) {
-                        server.disabled = false;
-                    }
-                    self.reconnect(&name);
-                }
-            }
-        }
-    }
-
-    fn server(&self, name: &str) -> Option<&crate::mcp::Server> {
-        self.ready
-            .as_ref()?
-            .servers
-            .iter()
-            .find(|server| server.name == name)
-    }
-
-    fn server_mut(&mut self, name: &str) -> Option<&mut crate::mcp::Server> {
-        self.ready
-            .as_mut()?
-            .servers
-            .iter_mut()
-            .find(|server| server.name == name)
-    }
-
-    /// Starts enabled servers alongside local preparation, without waiting for either here.
-    fn start_mcp(&mut self, entries: &[(String, crate::mcp::Entry)]) {
-        let tokens = crate::mcp::tokens();
-        for (name, entry) in entries.iter().filter(|(_, entry)| !entry.disabled) {
-            let (server, entry, tokens) = (name.clone(), entry.clone(), tokens.clone());
-            let task = self
-                .opening_mcp
-                .spawn(async move { crate::mcp::connect(&server, &entry, &tokens).await });
-            self.opening_servers.insert(task.id(), (name.clone(), task));
-        }
-    }
-
-    fn cancel_initial_mcp(&mut self, name: &str) {
-        let id = self
-            .opening_servers
-            .iter()
-            .find_map(|(id, (server, _))| (server == name).then_some(*id));
-        if let Some((_, task)) = id.and_then(|id| self.opening_servers.remove(&id)) {
-            task.abort();
-        }
-    }
-
-    fn initial_mcp_finished(&mut self, result: Result<(Id, crate::mcp::Status), JoinError>) {
-        let id = match &result {
-            Ok((id, _)) => *id,
-            Err(error) => error.id(),
-        };
-        // If it was turned off, don't apply an old result, even if it was turned back on.
-        let Some((name, _)) = self.opening_servers.remove(&id) else {
-            return;
-        };
-        let status = match result {
-            Ok((_, status)) => status,
-            Err(error) => crate::mcp::Status::Failed(format!("mcp {name}: {error}")),
-        };
-        match &status {
-            crate::mcp::Status::NeedsSignIn => self.view.notice(
-                Level::Warn,
-                format!("mcp {name} asks you to sign in: /mcp, or `rho mcp login {name}`"),
-            ),
-            crate::mcp::Status::Failed(problem) => self.view.notice(Level::Warn, problem.clone()),
-            _ => {}
-        }
-        self.set_status(&name, status);
-    }
-
-    /// Starts `name` again, in the background; [`McpEvent::Started`] reports where it stands.
-    fn reconnect(&mut self, name: &str) {
-        let Some(server) = self.server(name).filter(|server| !server.disabled) else {
-            return;
-        };
-        let entry = crate::mcp::Entry {
-            config: server.config.clone(),
-            disabled: false,
-            jail: server.jail.clone(),
-        };
-        self.set_status(name, crate::mcp::Status::Starting);
-        let (send, connecting) = (self.mcp_events.0.clone(), name.to_owned());
-        let task = tokio::spawn(async move {
-            let status = crate::mcp::connect(&connecting, &entry, &crate::mcp::tokens()).await;
-            let _ = send.send(McpEvent::Started(connecting, tokio::task::id(), status));
-        });
-        if let Some(old) = self
-            .reconnecting_servers
-            .insert(name.to_owned(), task.abort_handle())
-        {
-            old.abort();
-        }
-    }
-
-    /// Opens the sign-in to `name` in the browser; the address it ends on may also be pasted in the composer.
-    async fn mcp_sign_in(&mut self, name: &str) {
-        let Some(server) = self.server(name) else {
-            return;
-        };
-        let config = server.config.clone();
-        let login = match crate::mcp::login(name, &config).await {
-            Ok(login) => login,
-            Err(error) => {
-                self.view.notice(Level::Error, format!("{error:#}"));
-                return;
-            }
-        };
-        self.mcp_pick = None;
-        crate::cli::open_browser(login.url());
-        let (url, paste) = (login.url().to_owned(), login.paste());
-        let (send, owner) = (self.mcp_events.0.clone(), name.to_owned());
-        let task = tokio::spawn(async move {
-            let done = login.finish().await.map_err(String::from);
-            let _ = send.send(McpEvent::SignedIn(owner, done));
-        });
-        self.mcp_sign = Some(McpSignIn {
-            name: name.to_owned(),
-            url,
-            paste,
-            address: String::new(),
-            problem: None,
-            started: std::time::Instant::now(),
-            task,
-        });
-    }
-
-    /// A key while a sign-in waits: the address is typed or pasted into its block, Enter uses it, Esc cancels.
-    fn sign_in_key(&mut self, key: KeyEvent) {
-        let Some(sign) = &mut self.mcp_sign else {
-            return;
-        };
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Esc => {
-                sign.task.abort();
-                let name = sign.name.clone();
-                self.mcp_sign = None;
-                self.view
-                    .notice(Level::Info, format!("stopped signing in to {name}"));
-            }
-            KeyCode::Char('c') if ctrl => {
-                sign.task.abort();
-                self.mcp_sign = None;
-            }
-            KeyCode::Enter if !sign.address.trim().is_empty() => {
-                let address = sign.address.trim().to_owned();
-                if !crate::mcp::is_callback(&address) {
-                    sign.problem = Some(
-                        "that is not the address the sign-in ends on: it starts http://127.0.0.1: or \
-                         http://localhost: and has a code"
-                            .into(),
-                    );
-                    return;
-                }
-                match sign.paste.submit(&address) {
-                    Ok(()) => sign.problem = None,
-                    Err(problem) => sign.problem = Some(problem.to_string()),
-                }
-            }
-            KeyCode::Backspace => {
-                sign.address.pop();
-            }
-            KeyCode::Char(c) if !ctrl => sign.address.push(c),
-            _ => {}
-        }
-    }
-
-    /// Sets where `name` stands, and gives the agent its tools, or takes them away.
-    fn set_status(&mut self, name: &str, status: crate::mcp::Status) {
-        let Some(ready) = &mut self.ready else { return };
-        let Some(server) = ready.servers.iter_mut().find(|s| s.name == name) else {
-            return;
-        };
-        if matches!(status, crate::mcp::Status::Disabled) {
-            server.disabled = true;
-        }
-        ready.mcp_connections.update(name, &status);
-        server.status = status;
-        let tools = match &server.status {
-            crate::mcp::Status::Connected(started) => started.tools.clone(),
-            _ => Vec::new(),
-        };
-        ready.agent = crate::agent::with_server_tools(
-            ready.agent.clone(),
-            name,
-            &tools,
-            &ready.context,
-            &ready.skills,
-            &ready.cwd,
-        );
-        self.subscribe_when_ready();
-    }
-
-    async fn mcp_event(&mut self, event: McpEvent) {
-        match event {
-            McpEvent::Started(name, id, status) => {
-                // Ignore a cancelled or superseded connection, even if the server is enabled again.
-                if self.reconnecting_servers.get(&name).map(AbortHandle::id) != Some(id) {
-                    return;
-                }
-                self.reconnecting_servers.remove(&name);
-                let record = |text: &str, note: String| Item::Record {
-                    kind: "mcp".into(),
-                    text: format!("{name} · {text}"),
-                    note,
-                };
-                let item = match &status {
-                    crate::mcp::Status::Connected(started) => {
-                        let n = started.tools.len();
-                        record(
-                            "connected",
-                            format!("{n} tool{}", if n == 1 { "" } else { "s" }),
-                        )
-                    }
-                    crate::mcp::Status::NeedsSignIn => {
-                        record("needs sign-in", "/mcp to sign in".into())
-                    }
-                    crate::mcp::Status::Failed(problem) => {
-                        Item::Notice(Level::Error, problem.clone())
-                    }
-                    _ => return,
-                };
-                self.set_status(&name, status);
-                self.view.push(item);
-            }
-            McpEvent::SignedIn(name, done) => {
-                if self.mcp_sign.as_ref().is_some_and(|s| s.name == name) {
-                    self.mcp_sign = None;
-                }
-                match done {
-                    Ok(()) => {
-                        self.view.push(Item::Record {
-                            kind: "sign in".into(),
-                            text: name.clone(),
-                            note: "connecting".into(),
-                        });
-                        self.reconnect(&name);
-                    }
-                    Err(problem) => self.view.notice(Level::Error, problem),
-                }
-            }
-        }
     }
 
     /// Does what the task panel asked.
