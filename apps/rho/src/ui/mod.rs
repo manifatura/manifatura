@@ -4,6 +4,7 @@
 
 mod approval;
 mod block;
+mod clipboard;
 mod commands;
 mod files;
 mod layout;
@@ -1186,7 +1187,7 @@ impl App {
     }
 
     async fn copy_text(&mut self, text: &str, kind: &str) {
-        match screen::copy_to_clipboard(text).await {
+        match clipboard::copy_to_clipboard(text).await {
             Ok(destination) => self
                 .view
                 .notice(Level::Info, format!("sent {kind} to {destination}")),
