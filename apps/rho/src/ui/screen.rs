@@ -808,6 +808,60 @@ mod tests {
     }
 
     #[test]
+    fn polling_a_background_command_does_not_shift_the_transcript() {
+        let app = super::super::tests::loading_app();
+        let mut view = View::new();
+        view.apply(&Event::ActionStarted {
+            turn: "t".into(),
+            call_id: "c".into(),
+            name: "exec_command".into(),
+            input: serde_json::json!({"cmd": "build"}),
+        });
+        view.apply(&Event::ActionResult {
+            turn: "t".into(),
+            call_id: "c".into(),
+            name: "exec_command".into(),
+            output: "Process running with session ID 2\nOutput:\n".into(),
+            is_error: false,
+        });
+        for i in 0..8 {
+            view.push(Item::answer(&format!("answer {i}")));
+        }
+        let mut transcript = Transcript::default();
+        let mut term = Terminal::new(TestBackend::new(72, 12)).unwrap();
+        let mut last_answer_row = |view: &mut View| {
+            term.draw(|f| {
+                let width = conversation_area(f.area()).width.into();
+                transcript.update(view, width);
+                let status = app.activity_line(view, width, false);
+                transcript.draw(f, f.area(), App::transcript_preview(view, width, status));
+            })
+            .unwrap();
+            term.backend()
+                .to_string()
+                .lines()
+                .position(|row| row.contains("answer 7"))
+                .unwrap()
+        };
+        let thinking = last_answer_row(&mut view);
+        view.apply(&Event::ActionStarted {
+            turn: "t".into(),
+            call_id: "poll".into(),
+            name: "write_stdin".into(),
+            input: serde_json::json!({"session_id": 2, "chars": ""}),
+        });
+        assert_eq!(last_answer_row(&mut view), thinking);
+        view.apply(&Event::ActionResult {
+            turn: "t".into(),
+            call_id: "poll".into(),
+            name: "write_stdin".into(),
+            output: "Process running with session ID 2\nOutput:\n".into(),
+            is_error: false,
+        });
+        assert_eq!(last_answer_row(&mut view), thinking);
+    }
+
+    #[test]
     fn foreground_command_finishes_in_its_start_row() {
         let mut view = View::new();
         let mut transcript = Transcript::default();

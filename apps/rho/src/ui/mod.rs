@@ -34,7 +34,7 @@ use crossterm::event::{
     KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
-use crossterm::{execute, terminal};
+use crossterm::{SynchronizedUpdate, execute, terminal};
 use manifatura::kit::{Answer, ApprovalEvent};
 use manifatura::skills::Skill;
 use manifatura::subagents::Progress;
@@ -446,16 +446,27 @@ async fn screen(
         Connection::load(),
     )));
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_frame = tokio::time::Instant::now();
+    let mut interactive = false;
 
     let result: Result<()> = async {
         loop {
-            term.draw(|f| app.draw_screen(f))?;
+            // Apply bursts of model and tool events between frames. Input still gets an immediate
+            // redraw so the next key or click sees the layout produced by the previous one.
+            let draw = interactive || tokio::time::Instant::now() >= next_frame;
+            if draw {
+                std::io::stdout().sync_update(|_| term.draw(|f| app.draw_screen(f)))??;
+                next_frame = tokio::time::Instant::now() + Duration::from_millis(33);
+                interactive = false;
+            }
             if app.quit {
                 return Ok(());
             }
             let preparing = loading.is_some();
             let signing_in = app.login.is_some();
             tokio::select! {
+                _ = tokio::time::sleep_until(next_frame), if !draw => continue,
                 result = async { app.login.as_mut().expect("checked").await }, if signing_in => {
                     app.login = None;
                     match result.map_err(anyhow::Error::from).and_then(|v| v) {
@@ -464,7 +475,10 @@ async fn screen(
                     }
                 }
                 input = keys.recv() => match input {
-                    Some(input) => app.input(input).await,
+                    Some(input) => {
+                        interactive = true;
+                        app.input(input).await;
+                    }
                     None => return Ok(()),
                 },
                 event = next(&mut app.events) => match event {

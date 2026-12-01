@@ -661,10 +661,9 @@ impl App {
                 Activity::Idle => return Line::default(),
                 Activity::Thinking => "Thinking".into(),
                 Activity::Generating => "Writing".into(),
-                Activity::Running => match view.running_label() {
-                    Some(label) => label,
-                    None => return Line::default(),
-                },
+                // Commands and background polls already show their details in the transcript.
+                // Keep the activity row in place while those calls run, too.
+                Activity::Running => view.running_label().unwrap_or_else(|| "Working".into()),
             }
         };
         let time = view.since.map_or_else(String::new, |since| {
