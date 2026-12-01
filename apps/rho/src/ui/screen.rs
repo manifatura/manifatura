@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui_crossterm::IntoCrossterm;
@@ -270,22 +270,54 @@ impl Transcript {
         if anchor.0 >= self.visible.len() {
             return;
         }
-        let index = self.top.unwrap_or(self.bottom) + anchor.0;
-        let block = self
-            .starts
-            .partition_point(|&start| start <= index)
-            .checked_sub(1)
-            .filter(|&i| {
-                index < self.rows.len()
-                    && self.items[i].selectable()
-                    && !self.visible[anchor.0].spans.is_empty()
-            });
         self.drag = Some(Drag {
             anchor,
             end: anchor,
             moved: false,
-            block,
+            block: self.block_at_row(anchor.0),
         });
+    }
+
+    fn block_at_row(&self, row: usize) -> Option<usize> {
+        let index = self.top.unwrap_or(self.bottom) + row;
+        if self.visible.get(row)?.spans.is_empty() || index >= self.rows.len() {
+            return None;
+        }
+        self.starts
+            .partition_point(|&start| start <= index)
+            .checked_sub(1)
+            .filter(|&i| self.items[i].selectable())
+    }
+
+    /// Paint only the visible rows, leaving the keyboard selection and cached transcript alone.
+    fn draw_hover(&self, f: &mut Frame, pointer: Position, uncovered: Rect) {
+        let area = conversation_area(self.area).intersection(uncovered);
+        if self.drag.is_some() || !area.contains(pointer) {
+            return;
+        }
+        let Some(i) = self.block_at_row(usize::from(pointer.y - area.y)) else {
+            return;
+        };
+        if self.selected == Some(i) {
+            return;
+        }
+        let top = self.top.unwrap_or(self.bottom);
+        let start = self.starts[i].saturating_sub(top);
+        let end = self
+            .starts
+            .get(i + 1)
+            .copied()
+            .unwrap_or(self.rows.len())
+            .saturating_sub(top)
+            .min(self.visible.len());
+        for (offset, line) in self.visible[start..end].iter().enumerate() {
+            let mut line = line.clone();
+            super::block::highlight(&mut line, super::theme::theme());
+            f.render_widget(
+                line,
+                Rect::new(area.x, area.y + (start + offset) as u16, area.width, 1),
+            );
+        }
     }
 
     pub(super) fn motion(&mut self, column: u16, row: u16) {
@@ -488,6 +520,18 @@ impl App {
         );
         self.draw_sidebar(f, sidebar);
         self.draw_bar(f, screen, area.bottom());
+        if let Some(pointer) = self.pointer {
+            let uncovered = if sidebar.is_empty() {
+                screen
+            } else {
+                Rect {
+                    width: sidebar.x - screen.x,
+                    ..screen
+                }
+            };
+            self.transcript.draw_hover(f, pointer, uncovered);
+            self.beside.draw_hover(f, pointer, uncovered);
+        }
     }
 }
 
@@ -499,6 +543,48 @@ mod tests {
     };
     use manifatura::{Event, Message};
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[tokio::test]
+    async fn hovering_paints_the_keyboard_colours_without_selecting_the_block() {
+        let mut app = super::super::tests::loading_app();
+        app.view.push(Item::User("first".into()));
+        app.view.push(Item::answer("second"));
+        app.sidebar = true;
+        let mut term = Terminal::new(TestBackend::new(80, 18)).unwrap();
+        term.draw(|f| app.draw_screen(f)).unwrap();
+        let x = conversation_area(app.transcript.area).x;
+        let y = (app.transcript.starts[0] + 1) as u16;
+        let baseline = term.backend().buffer().clone();
+        let hover = |column, row| {
+            Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        app.input(hover(x, y)).await;
+        term.draw(|f| app.draw_screen(f)).unwrap();
+        let hovered = term.backend().buffer().clone();
+        assert_ne!(hovered[(x, y)].bg, baseline[(x, y)].bg);
+        assert!(app.transcript.chosen().is_none());
+        app.input(hover(app.sidebar_area.x, y)).await;
+        term.draw(|f| app.draw_screen(f)).unwrap();
+        assert_eq!(term.backend().buffer(), &baseline);
+        for _ in 0..2 {
+            app.input(Input::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)))
+                .await;
+        }
+        term.draw(|f| app.draw_screen(f)).unwrap();
+        for row in 0..app.transcript.starts[1] as u16 {
+            for column in x..app.sidebar_area.x {
+                assert_eq!(
+                    term.backend().buffer()[(column, row)],
+                    hovered[(column, row)]
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn sidebar_scroll_reaches_wrapped_files_without_scrolling_the_transcript() {

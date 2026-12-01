@@ -40,7 +40,7 @@ use manifatura::skills::Skill;
 use manifatura::subagents::Progress;
 use manifatura::tools::exec::{EXEC_TOOL, ExecEvent, STDIN_TOOL};
 use manifatura::{Abort, Effort, Event, Session, SessionId, SessionMeta};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui_textarea::{TextArea, WrapMode};
 use tokio::sync::{broadcast, mpsc};
@@ -274,6 +274,7 @@ struct App {
     sidebar_area: Rect,
     sidebar_top: usize,
     bar_area: Rect,
+    pointer: Option<Position>,
     themes: theme::Themes,
 }
 
@@ -687,6 +688,7 @@ impl App {
             sidebar_area: Rect::default(),
             sidebar_top: 0,
             bar_area: Rect::default(),
+            pointer: None,
             themes: options.themes.clone(),
         }
     }
@@ -983,6 +985,16 @@ impl App {
     }
 
     async fn input(&mut self, input: Input) {
+        match &input {
+            Input::Mouse(event) => {
+                self.pointer = Some((event.column, event.row).into());
+                if event.kind == MouseEventKind::Moved {
+                    return;
+                }
+            }
+            Input::Key(_) | Input::Paste(_) | Input::FocusLost => self.pointer = None,
+            _ => {}
+        }
         if matches!(input, Input::Key(_) | Input::Paste(_) | Input::FocusLost) {
             self.transcript.cancel_drag();
             self.beside.cancel_drag();
