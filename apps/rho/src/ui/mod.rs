@@ -1457,17 +1457,21 @@ impl App {
                 );
                 return;
             }
-            self.pending_message = Some(match &self.ready {
-                Some(ready) => PendingMessage::ForSession {
-                    id: ready.id.clone(),
-                    text,
-                },
-                None => PendingMessage::AwaitingWorkspace(text),
-            });
-            self.view.notice(
-                Level::Info,
-                "Waiting for MCP servers; your message will send when ready",
-            );
+            let (pending, notice) = match &self.ready {
+                Some(ready) => (
+                    PendingMessage::ForSession {
+                        id: ready.id.clone(),
+                        text,
+                    },
+                    "Waiting for MCP servers; your message will send when ready",
+                ),
+                None => (
+                    PendingMessage::AwaitingWorkspace(text),
+                    "Opening workspace; your message will send when ready",
+                ),
+            };
+            self.pending_message = Some(pending);
+            self.view.notice(Level::Info, notice);
         } else {
             if !text.starts_with('/') && !self.can_send().await {
                 return;
@@ -2699,12 +2703,16 @@ mod tests {
         };
         let before = screen(&mut term, &mut app);
         assert!(before.contains("saved question"));
-        assert!(before.contains("Opening workspace"));
+        assert!(before.contains("Waiting for MCP servers…"));
 
         app.input.insert_str("/startup-review draft task");
         app.key(enter).await;
         assert!(app.text().is_empty());
         assert!(app.exploring.is_none());
+        assert!(
+            screen(&mut term, &mut app)
+                .contains("Waiting for MCP servers; your message will send when ready")
+        );
 
         app.input = composer();
         app.input.insert_str("unfinished draft");
@@ -2735,7 +2743,7 @@ mod tests {
         let after = screen(&mut term, &mut app);
         assert!(after.contains("saved question"));
         assert!(after.contains("slow server failed"));
-        assert!(!after.contains("Opening workspace"));
+        assert!(!after.contains("Waiting for MCP servers…"));
         assert!(matches!(
             app.server("slow").unwrap().status,
             Status::Failed(_)
@@ -2831,6 +2839,9 @@ mod tests {
 
         let mut app = loading_app();
         assert_eq!(app.startup_readiness(), StartupReadiness::LoadingWorkspace);
+        let mut screen = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        screen.draw(|frame| app.draw_screen(frame)).unwrap();
+        assert!(screen.backend().to_string().contains("Opening workspace…"));
         app.input(Input::Paste("draft\r\nsecond line".into())).await;
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .await;
@@ -2841,6 +2852,13 @@ mod tests {
             ))
         );
         assert!(app.text().is_empty());
+        screen.draw(|frame| app.draw_screen(frame)).unwrap();
+        assert!(
+            screen
+                .backend()
+                .to_string()
+                .contains("Opening workspace; your message will send when ready")
+        );
         app.input(Input::Paste("another draft".into())).await;
         app.key(KeyEvent::from(KeyCode::Enter)).await;
         assert_eq!(app.text(), "another draft");

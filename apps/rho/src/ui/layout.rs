@@ -13,7 +13,7 @@ use super::palette;
 use super::sidebar::meter;
 use super::theme::{error, theme, warn};
 use super::view::{accent, clip, dim, prompt_text_width, tokens, user_message_style};
-use super::{Activity, App, LOG_BUTTON, LOG_PANEL, SPINNER, ago};
+use super::{Activity, App, LOG_BUTTON, LOG_PANEL, SPINNER, StartupReadiness, ago};
 
 pub(super) fn conversation_area(area: Rect) -> Rect {
     let margin = match area.width {
@@ -654,8 +654,17 @@ impl App {
         if focused && self.armed {
             return Line::styled("Press Ctrl-C again to quit", warn());
         }
-        let label = if focused && !self.startup_complete() {
-            "Opening workspace…".into()
+        let startup_label = if focused {
+            match self.startup_readiness() {
+                StartupReadiness::LoadingWorkspace => Some("Opening workspace…"),
+                StartupReadiness::WaitingForMcp => Some("Waiting for MCP servers…"),
+                StartupReadiness::Ready => None,
+            }
+        } else {
+            None
+        };
+        let label = if let Some(label) = startup_label {
+            label.into()
         } else {
             match view.activity {
                 Activity::Idle => return Line::default(),
