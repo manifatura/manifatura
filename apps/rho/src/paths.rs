@@ -77,12 +77,8 @@ pub(crate) struct Config {
     pub(crate) context_window: Option<u32>,
     /// Enable transcript scrolling and clicks. Defaults to true; keyboard paging works without it.
     pub(crate) mouse: Option<bool>,
-    /// The colours: a built-in theme or one under `[themes]`; without it, dark or light for the
-    /// terminal's background.
+    /// A theme filename stem, or `terminal` (the default).
     pub(crate) theme: Option<String>,
-    /// Themes of your own: `base` and colours over it, by name.
-    #[serde(default)]
-    pub(crate) themes: crate::ui::theme::Themes,
     /// Start with the sidebar open (Ctrl-B toggles it).
     pub(crate) sidebar: Option<bool>,
     /// How much of each call the scrollback shows: `normal` (the default) or `verbose`.

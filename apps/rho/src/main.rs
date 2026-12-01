@@ -108,7 +108,8 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
     let config = paths::config()?;
     // The colours come first, so even a problem starting up shows in them.
     let mut notices = notices;
-    match ui::theme::resolve(config.theme.as_deref(), &config.themes) {
+    let themes = ui::theme::Themes::load(&paths::config_dir().join("themes"), &mut notices);
+    match themes.resolve(config.theme.as_deref()) {
         Ok((theme, name)) => ui::theme::set(theme, &name),
         Err(problem) => notices.push(problem),
     }
@@ -126,7 +127,7 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
         default_effort: parse(config.effort)?,
         logs: cli.logs,
         mouse: config.mouse.unwrap_or(true),
-        themes: config.themes,
+        themes,
         sidebar: config.sidebar.unwrap_or(false),
         verbosity: config.verbosity.unwrap_or_default(),
         context_window: config.context_window,

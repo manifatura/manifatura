@@ -2675,14 +2675,7 @@ impl App {
 
     /// What `/theme` completes to: the built-in themes, then yours.
     fn theme_choices(&self) -> Vec<(String, String)> {
-        theme::BUILT_IN
-            .iter()
-            .map(|(name, about)| ((*name).to_owned(), (*about).to_owned()))
-            .chain(self.themes.iter().map(|(name, colours)| {
-                let base = colours.get("base").map_or("dark", String::as_str);
-                (name.clone(), format!("yours, over {base}"))
-            }))
-            .collect()
+        self.themes.choices()
     }
 
     /// `/verbosity`: lists the levels, or switches to one, saves it as yours, and draws the conversation again at
@@ -2751,7 +2744,7 @@ impl App {
             }
             return;
         }
-        match theme::resolve(Some(name), &self.themes) {
+        match self.themes.resolve(Some(name)) {
             Err(problem) => self.view.notice(Level::Warn, problem),
             Ok((colours, name)) => {
                 theme::set(colours, &name);
@@ -3673,10 +3666,7 @@ mod tests {
                 .map(|(e, about)| (effort_label(Some(e)), about))
                 .chain([("default".into(), String::new())])
                 .collect();
-            let themes: Vec<(String, String)> = theme::BUILT_IN
-                .iter()
-                .map(|(name, about)| ((*name).to_owned(), (*about).to_owned()))
-                .collect();
+            let themes = theme::Themes::default().choices();
             completions(
                 line,
                 &[],

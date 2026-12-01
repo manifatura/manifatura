@@ -85,15 +85,11 @@ One file, `$XDG_CONFIG_HOME/rho/config.toml` (else `~/.config/rho/config.toml`):
 model = "openai/gpt-5.2"  # new sessions start on it
 effort = "medium"         # and on this effort, when the model has it
 mouse = true              # wheel scrolls the transcript; false leaves the mouse to the terminal
-theme = "dark"            # charcoal, dark, dracula, light, terminal or one below; unset: dark or light for the terminal
+theme = "terminal"        # default; also charcoal, dark, dracula, light or a personal theme
 sidebar = false           # start with the sidebar open (Ctrl-B toggles it)
 verbosity = "normal"      # normal (default) or verbose: how much of each call shows (/verbosity)
 compat = ["claude"]       # also read .claude/skills and ~/.claude/skills
 skill_dirs = ["~/shared/skills", "/opt/team/skills"]  # additional folders containing <name>/SKILL.md
-
-[themes.mine]             # a theme of your own: a base and colours over it
-base = "dark"             # text bright dim accent ok warn error info agent band select added removed rule block answer waiting code
-accent = "#7fb4ff"
 
 [rules]                   # "always allow" adds here
 allow = ["exec_command(cargo test)", "mcp__exa__*"]
@@ -208,6 +204,11 @@ Ctrl-B (or `/sidebar`) opens a sidebar beside the composer on terminals 100 colu
 and context, the plan, the files changed, the background commands and subagents, the MCP servers and the skills. It is off
 unless `sidebar = true`. `/theme <name>` switches the colours and saves the choice; lines already in the scrollback keep
 theirs.
+
+`terminal` uses your terminal's own colours and is the default. The other presets ship as [standalone TOML files](themes/).
+To make a personal theme, copy [dracula.toml](themes/dracula.toml) to `$XDG_CONFIG_HOME/rho/themes/mine.toml`
+(or `~/.config/rho/themes/mine.toml`), edit its colours, restart rho, and run `/theme mine`. Each file defines the
+whole theme, including syntax colours. Use a distinct filename; rho reports invalid or duplicate themes at startup.
 
 While subagents run, the agents strip over the composer lists them under `main`, newest first, each with what it is
 doing now; one that finishes leaves the strip (unless it is the one shown) and stays in the task list. ← → on an empty

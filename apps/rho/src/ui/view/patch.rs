@@ -6,16 +6,15 @@ use std::sync::LazyLock;
 use manifatura::tools::{PatchFile, PatchHunk};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
+use syntect::{easy::HighlightLines, parsing::SyntaxSet};
 use unicode_width::UnicodeWidthStr;
 
 use super::{Block, Verbosity, block, clip};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{SYNTAX_THEMES, Theme};
 
 const PREVIEW_ROWS: usize = 24;
 const SPLIT_WIDTH: usize = 156;
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_nonewlines);
-static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FileEdit(PatchFile);
@@ -177,7 +176,7 @@ impl FileEdit {
             .extension()
             .and_then(|ext| ext.to_str())
             .and_then(|ext| SYNTAXES.find_syntax_by_extension(ext))
-            .zip(THEMES.themes.get(theme.syntax.name()));
+            .zip(SYNTAX_THEMES.themes.get(theme.syntax.name()));
         let mut added = 0;
         let mut removed = 0;
         for line in file.hunks.iter().flat_map(|h| &h.lines) {
@@ -297,7 +296,9 @@ mod tests {
         }]}]});
         let files = recorded(&data).unwrap();
         for name in ["charcoal", "dark", "dracula", "light", "terminal"] {
-            let (theme, _) = crate::ui::theme::resolve(Some(name), &Default::default()).unwrap();
+            let (theme, _) = crate::ui::theme::Themes::default()
+                .resolve(Some(name))
+                .unwrap();
             for width in [80u16, 160] {
                 let rows = files[0]
                     .block(width.into(), Verbosity::Normal, theme, false)
