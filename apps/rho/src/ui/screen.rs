@@ -317,12 +317,10 @@ impl App {
                 ..area
             };
             let width = usize::from(conversation_area(left).width);
+            let activity = self.activity_line(self.main_view_ref(), width, false);
             if let Some(main) = self.stashed.as_mut() {
                 self.beside.update(main, width);
-                let mut live = main.live_lines(width, usize::MAX);
-                if live.is_empty() {
-                    live = main.running_lines(width);
-                }
+                let live = Self::transcript_preview(main, width, activity);
                 self.beside.draw(f, left, live);
             }
             let rule = super::theme::fg(super::theme::theme().rule);
@@ -342,7 +340,8 @@ impl App {
         };
         let width = usize::from(conversation_area(area).width);
         self.transcript.update(&mut self.view, width);
-        let live = self.transcript_preview(width);
+        let activity = self.activity_line(&self.view, width, true);
+        let live = Self::transcript_preview(&self.view, width, activity);
         self.transcript.draw(f, area, live);
         self.draw_controls(
             f,
@@ -699,6 +698,37 @@ mod tests {
         transcript.write(&mut out).unwrap();
         let text = String::from_utf8(strip_ansi_escapes::strip(out)).unwrap();
         assert_eq!(text.trim(), "▎\n▎ other conversation\n▎");
+    }
+
+    #[tokio::test]
+    async fn activity_follows_the_latest_transcript_entry_in_a_split_view() {
+        let mut app = super::super::tests::loading_app();
+        let mut main = View::new();
+        main.push(Item::User("first question".into()));
+        main.apply(&Event::TurnStarted { turn: "t".into() });
+        app.stashed = Some(main);
+        app.viewing = Some(0);
+        let mut term = Terminal::new(TestBackend::new(180, 32)).unwrap();
+        for (entry, status) in [("first question", "Thinking"), ("partial reply", "Writing")] {
+            term.draw(|f| app.draw_screen(f)).unwrap();
+            let screen = term.backend().to_string();
+            let left: Vec<_> = screen
+                .lines()
+                .filter_map(|line| line.split_once('│').map(|(l, _)| l))
+                .collect();
+            let entry_row = left.iter().position(|row| row.contains(entry)).unwrap();
+            let status_row = left.iter().position(|row| row.contains(status)).unwrap();
+            assert!(
+                (entry_row + 1..=entry_row + 3).contains(&status_row),
+                "{screen}"
+            );
+            if status == "Thinking" {
+                app.stashed.as_mut().unwrap().apply(&Event::TextDelta {
+                    turn: "t".into(),
+                    text: "partial reply".into(),
+                });
+            }
+        }
     }
 
     #[tokio::test]

@@ -176,8 +176,6 @@ impl App {
             .editor_rows(rows.width)
             .min(rows.height.saturating_sub(reserved));
         let mut spare = rows.height - editor;
-        let status_rows = u16::from(spare > 0 && self.view.verbosity == super::Verbosity::Normal);
-        spare -= status_rows;
         let completions = self.dock_completions();
         let hint = self.files.hint();
         let picked = self.picked.min(completions.len().saturating_sub(1));
@@ -241,9 +239,6 @@ impl App {
             for line in self.strip_lines(width).into_iter().take(strip.into()) {
                 f.render_widget(line, take(&mut rows, 1));
             }
-        }
-        if status_rows > 0 {
-            f.render_widget(self.activity_line(width), take(&mut rows, status_rows));
         }
         let content = take(&mut rows, editor);
         self.draw_composer(
@@ -646,47 +641,50 @@ impl App {
     }
 
     /// Include the whole live paragraph so it can be scrolled before it is committed.
-    pub(super) fn transcript_preview(&self, width: usize) -> Vec<Line<'static>> {
-        let mut lines = self.view.live_lines(width, usize::MAX);
-        if self.view.verbosity == super::Verbosity::Normal {
-            if !lines.is_empty() {
-                lines.insert(0, Line::default());
-            }
-            return lines;
-        }
+    pub(super) fn transcript_preview(
+        view: &super::View,
+        width: usize,
+        activity: Line<'static>,
+    ) -> Vec<Line<'static>> {
+        let mut lines = view.live_lines(width, usize::MAX);
         if lines.is_empty() {
-            lines = self.view.running_lines(width);
-            let activity = self.activity_line(width);
-            if activity.spans.is_empty() {
-                return lines;
-            }
+            lines = view.running_lines(width);
+        }
+        if !activity.spans.is_empty() {
             lines.push(activity);
         }
-        lines.insert(0, Line::default());
+        if !lines.is_empty() {
+            lines.insert(0, Line::default());
+        }
         lines
     }
 
-    fn activity_line(&self, width: usize) -> Line<'static> {
-        if !self.asks.is_empty() {
+    pub(super) fn activity_line(
+        &self,
+        view: &super::View,
+        width: usize,
+        focused: bool,
+    ) -> Line<'static> {
+        if focused && !self.asks.is_empty() {
             return Line::default();
         }
-        if self.armed {
+        if focused && self.armed {
             return Line::styled("Press Ctrl-C again to quit", warn());
         }
-        let label = if self.opening_workspace() {
+        let label = if focused && self.opening_workspace() {
             "Opening workspace…".into()
         } else {
-            match self.view.activity {
+            match view.activity {
                 Activity::Idle => return Line::default(),
                 Activity::Thinking => "Thinking".into(),
                 Activity::Generating => "Writing".into(),
-                Activity::Running => match self.view.running_label() {
+                Activity::Running => match view.running_label() {
                     Some(label) => label,
                     None => return Line::default(),
                 },
             }
         };
-        let time = self.view.since.map_or_else(String::new, |since| {
+        let time = view.since.map_or_else(String::new, |since| {
             format!(" · {}s", since.elapsed().as_secs())
         });
         Line::from(vec![

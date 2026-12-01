@@ -482,7 +482,8 @@ async fn screen(
                 Some(progress) = recv(&mut app.progress) => app.progress(progress),
                 Some(event) = app.mcp_events.1.recv() => app.mcp_event(event).await,
                 Some(result) = app.opening_mcp.join_next_with_id(), if !preparing => app.initial_mcp_finished(result),
-                Some((session, title)) = app.titles.1.recv() => app.apply_title(session, title).await,
+                // Label writes queue behind the turn. Keep drawing its events until it finishes.
+                Some((session, title)) = app.titles.1.recv(), if app.abort.is_none() => app.apply_title(session, title).await,
                 () = app.files.receive() => {}
                 Some(line) = logs.0.recv() => app.log_line(line),
                 loaded = async { loading.as_mut().expect("checked").await }, if preparing => {
@@ -2123,11 +2124,16 @@ impl App {
         });
     }
 
-    async fn apply_title(&self, session: Session, title: String) {
-        if self.named.contains(session.id())
-            && let Err(problem) = session.set_label(title).await
-        {
+    async fn apply_title(&mut self, session: Session, title: String) {
+        if !self.named.contains(session.id()) {
+            return;
+        }
+        if let Err(problem) = session.set_label(title.clone()).await {
             tracing::debug!("could not name session {}: {problem}", session.id());
+        } else if self.resume_pick.is_none()
+            && let Some(saved) = self.sessions.iter_mut().find(|s| &s.id == session.id())
+        {
+            saved.label = Some(title);
         }
     }
 
