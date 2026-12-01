@@ -252,7 +252,25 @@ impl App {
             let found = self.resume_found();
             let (index, _) = found.get(self.resume_pick?)?;
             let session = &self.sessions[*index];
+            let current = self
+                .ready
+                .as_ref()
+                .is_some_and(|ready| ready.session.id() == &session.id);
             let selected = Style::new().bg(theme.select).add_modifier(Modifier::BOLD);
+            let mut body = Vec::new();
+            if current {
+                body.push(Line::styled("A new session will start.", dim()));
+            }
+            body.push(Line::from(vec![
+                Span::styled(" Enter/y ", selected.fg(theme.accent)),
+                Span::styled("Delete ", selected.fg(theme.bright)),
+                Span::raw("   "),
+                Span::styled(
+                    "n/Esc ",
+                    Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("Keep it"),
+            ]));
             let block = super::block::Block::new(
                 "delete",
                 theme.error,
@@ -269,16 +287,7 @@ impl App {
                 ],
             )
             .fill(theme.waiting)
-            .body(vec![Line::from(vec![
-                Span::styled(" Enter/y ", selected.fg(theme.accent)),
-                Span::styled("Delete ", selected.fg(theme.bright)),
-                Span::raw("   "),
-                Span::styled(
-                    "n/Esc ",
-                    Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("Keep it"),
-            ])]);
+            .body(body);
             let mut lines = vec![Line::default()];
             lines.extend(block.lines(width));
             return Some(lines);
@@ -525,7 +534,7 @@ impl App {
         out
     }
 
-    /// The `/resume` list: this directory's sessions, by title.
+    /// The `/sessions` list: this directory's sessions, by title.
     pub(super) fn sessions_lines(&self, width: usize, height: usize) -> Vec<Line<'static>> {
         let selected = self.resume_pick.unwrap_or(0);
         let current = self.ready.as_ref().map(|ready| ready.session.id());

@@ -142,13 +142,13 @@ Use `/mcp grants` to see this workspace's grants and `/mcp revoke <grant-id>` to
 | `~/.config/rho/agents/*.md`, `.rho/agents/*.md` | Personal and workspace [subagent definitions](#optional-subagents) |
 | `.agents/skills`, `~/.config/rho/skills`, `skill_dirs`, `~/.agents/skills` | Skills, one folder each with a `SKILL.md`. For duplicate names, workspace skills win, then rho's, then `skill_dirs` (later entries win), then shared user skills. Relative `skill_dirs` entries resolve from the directory containing rho's `config.toml`; `~/` resolves from your home directory. `$XDG_CONFIG_HOME` overrides `~/.config`. `/skill:<name> [request]` starts one; `/skills` lists them and sets their workspace visibility. |
 | `~/.config/rho/AGENTS.md`, `AGENTS.md` | Instructions, with the workspace's from its root down |
-| `~/.local/share/rho/sessions/<directory>` | Sessions, one JSON-lines file each, with its title beside it in a `.label` file: rho names a session from its first message with the plan's `gpt-5.6-luna`, as Codex does, and `/resume` lists them by it; Ctrl-D there deletes one, with its subagents, once you say so |
+| `~/.local/share/rho/sessions/<directory>` | Sessions, one JSON-lines file each, with its title beside it in a `.label` file: rho names a session from its first message with the plan's `gpt-5.6-luna`, as Codex does, and `/sessions` lists them by title |
 | `~/.local/share/rho/snapshots/<directory>.git` | The workspace as each turn found it |
 | `~/.local/share/rho/mcp-tokens.json` | The tokens of MCP servers signed in to, owner-only |
 | `~/.config/manifatura/chatgpt/rho.json` | The ChatGPT sign-in, owner-only |
 
 In the chat, `/help` lists the keys and the commands: `/models` and `/effort`, `/tasks` and `/kill` for background
-commands and subagents, `/rules`, `/rewind`, `/resume`, `/theme`, `/verbosity`, `/sidebar` and more. Enter while the
+commands and subagents, `/rules`, `/rewind`, `/sessions`, `/theme`, `/verbosity`, `/sidebar` and more. Enter while the
 agent works steers it before its next step; Esc stops it.
 
 Every list opens in the command bar at the top of the screen: sessions, models, servers, skills, tasks, messages to
@@ -158,7 +158,11 @@ Ctrl-R, ↓ on an empty composer and a list command such as `/models` open it on
 typed. Typing searches it, the matched letters underlined; ↑↓ move, ←→ change the selected row's value (an
 effort, a server on or off, who sees a skill), Enter does the row's thing, Ctrl-D deletes or stops, and Esc clears
 the search, then closes. Ctrl-K opens it on everything at once, grouped by kind; Tab narrows it to one kind and
-Backspace on an empty search widens it again. Ctrl-R opens the sessions.
+Backspace on an empty search widens it again.
+
+Use `/sessions` or Ctrl-R to open this directory's sessions. Select a session and press Ctrl-D, then press Enter or
+`y` to confirm deletion of the session and its subagent conversations. If you delete the current session, rho opens
+a new one.
 
 Alt-↑ and Alt-↓ select a block of the conversation, from the latest back: Enter opens it in place (a call with all its
 output, a subagent's whole report, reasoning whole) or closes it, `c` copies it (a command, a patch, a report, the text)

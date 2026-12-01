@@ -68,9 +68,9 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("/connect", "", "choose a provider and connection method"),
     ("/new", "", "start a new session"),
     (
-        "/resume",
+        "/sessions",
         "",
-        "pick one of this directory's sessions to go back to",
+        "resume or delete this directory's sessions",
     ),
     (
         "/rewind",
@@ -193,10 +193,15 @@ struct App {
     /// The highlighted completion, while the input is a command being typed.
     picked: usize,
     completions_hidden: bool,
-    /// This directory's sessions, for the `/resume` picker.
+    /// This directory's sessions, for the `/sessions` picker.
     sessions: Vec<SessionMeta>,
     /// The sessions named, or being named, in this run.
     named: BTreeSet<SessionId>,
+    /// Suggested titles, applied on the UI loop so they cannot race deletion.
+    titles: (
+        mpsc::UnboundedSender<(Session, String)>,
+        mpsc::UnboundedReceiver<(Session, String)>,
+    ),
     /// Selected row while the session picker is open.
     resume_pick: Option<usize>,
     /// Whether the picker asks to make sure the selected session is to be deleted.
@@ -469,6 +474,7 @@ async fn screen(
                 Some(explored) = recv_explored(&mut app.exploring) => app.explored(explored).await,
                 Some(progress) = recv(&mut app.progress) => app.progress(progress),
                 Some(event) = app.mcp_events.1.recv() => app.mcp_event(event).await,
+                Some((session, title)) = app.titles.1.recv() => app.apply_title(session, title).await,
                 () = app.files.receive() => {}
                 Some(line) = logs.0.recv() => app.log_line(line),
                 loaded = async { loading.as_mut().expect("checked").await }, if connecting => {
@@ -618,6 +624,7 @@ impl App {
             completions_hidden: false,
             sessions: Vec::new(),
             named: BTreeSet::new(),
+            titles: mpsc::unbounded_channel(),
             resume_pick: None,
             resume_delete: false,
             resume_query: String::new(),
@@ -757,7 +764,10 @@ impl App {
                     self.overflowed().await;
                 }
                 // A first turn is what puts a new session in the store.
-                if let Some(ready) = &self.ready {
+                // Don't move rows under an open picker or its confirmation.
+                if self.resume_pick.is_none()
+                    && let Some(ready) = &self.ready
+                {
                     match recent_sessions(ready.store.as_ref()).await {
                         Ok(sessions) => self.sessions = sessions,
                         Err(error) => self
@@ -1140,17 +1150,7 @@ impl App {
             }
             let last = found.len().saturating_sub(1);
             match (key.code, ctrl) {
-                (KeyCode::Char('d'), true) => {
-                    let current = self.ready.as_ref().map(|ready| ready.session.id());
-                    match at.and_then(|at| self.sessions.get(at)) {
-                        Some(session) if Some(&session.id) == current => self.view.notice(
-                            Level::Info,
-                            "that is the session you are in; /new first to delete it",
-                        ),
-                        Some(_) => self.resume_delete = true,
-                        None => {}
-                    }
-                }
+                (KeyCode::Char('d'), true) => self.resume_delete = at.is_some(),
                 (KeyCode::Up, _) => self.resume_pick = Some(selected.saturating_sub(1)),
                 (KeyCode::Down, _) => self.resume_pick = Some((selected + 1).min(last)),
                 // Esc clears the search first, then closes.
@@ -1237,7 +1237,7 @@ impl App {
             (KeyCode::Char('l'), true) if self.logs => self.logs_open = !self.logs_open,
             (KeyCode::Char('b'), true) => self.sidebar = !self.sidebar,
             (KeyCode::Char('k'), true) => self.open_everything(None),
-            (KeyCode::Char('r'), true) => Box::pin(self.command("/resume")).await,
+            (KeyCode::Char('r'), true) => Box::pin(self.command("/sessions")).await,
             (KeyCode::Esc, _) if self.view.is_busy() => self.interrupt(),
             (KeyCode::Enter, _) => {
                 let newline = key
@@ -1954,56 +1954,70 @@ impl App {
         palette::search(&self.resume_query, &texts)
     }
 
-    /// Deletes the picker's session `at`, with the subagents it started, and takes it off the list.
+    /// Deletes the picker's session `at` and its subagents. If it was current, starts a new session.
     async fn delete_session(&mut self, at: usize) {
         use manifatura::Store;
         let (Some(ready), Some(session)) = (&self.ready, self.sessions.get(at)) else {
             return;
         };
         let id = session.id.clone();
+        let current = &id == ready.session.id();
+        // A background command can wake the current session while the picker is open.
+        if current
+            && (self.main_view_ref().is_busy()
+                || self.abort.is_some()
+                || self.children.iter().any(|child| child.finished.is_none()))
+        {
+            self.view.notice(
+                Level::Info,
+                "Wait for the agent and its subagents before deleting the current session",
+            );
+            return;
+        }
         let name = session
             .label
             .clone()
             .unwrap_or_else(|| id.as_str().to_owned());
         // A subagent's session is named after its parent's: `<parent>.<agent>-<id>`.
         let prefix = format!("{}.", id.as_str());
-        let children: Vec<SessionId> = match ready.store.list().await {
-            Ok(all) => all
-                .into_iter()
-                .filter(|s| s.id.as_str().starts_with(&prefix))
-                .map(|s| s.id)
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        let mut failed = None;
-        for each in children.iter().chain([&id]) {
-            if let Err(error) = ready.store.delete(each).await {
-                failed = Some(error);
+        let deleted: Result<(), manifatura::StoreError> = async {
+            for child in ready.store.list().await? {
+                if child.id.as_str().starts_with(&prefix) {
+                    ready.store.delete(&child.id).await?;
+                    ready.exec.kill_all(&child.id);
+                }
             }
+            ready.store.delete(&id).await?;
+            ready.exec.kill_all(&id);
+            Ok(())
         }
-        match failed {
-            Some(error) => self
-                .view
-                .notice(Level::Error, format!("could not delete {name}: {error}")),
-            None => {
-                self.sessions.remove(at);
-                self.view.push(Item::Record {
-                    kind: "delete".into(),
-                    text: name.to_string(),
-                    note: "with its subagents' sessions".into(),
-                });
-            }
+        .await;
+        if let Err(error) = deleted {
+            self.view
+                .notice(Level::Error, format!("could not delete {name}: {error}"));
+            return;
         }
+        self.named.remove(&id);
+        self.sessions.remove(at);
+        if current {
+            self.resume_pick = None;
+            self.resume_query.clear();
+            self.new_session();
+        }
+        self.view.push(Item::Record {
+            kind: "delete".into(),
+            text: name,
+            note: "with its subagents' sessions".into(),
+        });
         let left = self.resume_found().len();
-        self.resume_pick = match (self.sessions.len(), left) {
-            (0, _) => None,
-            (_, 0) => Some(0),
-            (_, n) => self.resume_pick.map(|at| at.min(n - 1)),
-        };
+        self.resume_pick = self
+            .resume_pick
+            .filter(|_| !self.sessions.is_empty())
+            .map(|at| at.min(left.saturating_sub(1)));
     }
 
     /// Names a session that has no name yet after `request`, in the background: the plan's small model writes a
-    /// title, kept as the session's label for `/resume`. Once a session, whether or not it works.
+    /// title, kept as the session's label for `/sessions`. Once a session, whether or not it works.
     fn name_session(&mut self, request: &str) {
         let Some(ready) = &self.ready else { return };
         let session = ready.session.clone();
@@ -2012,11 +2026,25 @@ impl App {
         }
         let titler = crate::agent::titler(&ready.models, &self.model, self.effort);
         let request = request.to_owned();
+        let titles = self.titles.0.clone();
         tokio::spawn(async move {
-            if let Err(problem) = titler.label(&session, &request).await {
-                tracing::debug!("could not name session {}: {problem}", session.id());
+            match titler.suggest(&session, &request).await {
+                Ok(title) => {
+                    let _ = titles.send((session, title.text().to_owned()));
+                }
+                Err(problem) => {
+                    tracing::debug!("could not name session {}: {problem}", session.id())
+                }
             }
         });
+    }
+
+    async fn apply_title(&self, session: Session, title: String) {
+        if self.named.contains(session.id())
+            && let Err(problem) = session.set_label(title).await
+        {
+            tracing::debug!("could not name session {}: {problem}", session.id());
+        }
     }
 
     /// Starts a turn for `text`, which the transcript already shows.
@@ -2211,25 +2239,8 @@ impl App {
             };
         }
         match command {
-            "/new" => {
-                let session = ready.runtime.session(&ready.agent, SessionId::new());
-                // It starts on the last model and effort chosen, which its first turn records.
-                self.model = self
-                    .start_with
-                    .0
-                    .as_deref()
-                    .map(qualified)
-                    .unwrap_or_default();
-                self.effort = fit_effort(&ready.models, &self.model, &[self.start_with.1]);
-                self.forget_children();
-                self.view.clear();
-                self.view.notice(
-                    Level::Info,
-                    format!("new session {}", session.id().as_str()),
-                );
-                self.switch(session);
-            }
-            "/resume" => match recent_sessions(ready.store.as_ref()).await {
+            "/new" => self.new_session(),
+            "/sessions" => match recent_sessions(ready.store.as_ref()).await {
                 Err(error) => self
                     .view
                     .notice(Level::Error, format!("Could not list sessions: {error}")),
@@ -2498,6 +2509,26 @@ impl App {
         }
     }
 
+    fn new_session(&mut self) {
+        let Some(ready) = &self.ready else { return };
+        let session = ready.runtime.session(&ready.agent, SessionId::new());
+        // It starts on the last model and effort chosen, which its first turn records.
+        self.model = self
+            .start_with
+            .0
+            .as_deref()
+            .map(qualified)
+            .unwrap_or_default();
+        self.effort = fit_effort(&ready.models, &self.model, &[self.start_with.1]);
+        self.forget_children();
+        self.view.clear();
+        self.view.notice(
+            Level::Info,
+            format!("new session {}", session.id().as_str()),
+        );
+        self.switch(session);
+    }
+
     async fn resume(&mut self, id: SessionId) {
         let Some(ready) = &self.ready else { return };
         // Opening an unknown ID creates a session header. Recheck the store even for a picker selection.
@@ -2506,7 +2537,7 @@ impl App {
             Ok(_) => {
                 self.view.notice(
                     Level::Warn,
-                    format!("No session {} here; /resume lists them", id.as_str()),
+                    format!("No session {} here; /sessions lists them", id.as_str()),
                 );
                 return;
             }
@@ -3323,11 +3354,11 @@ mod tests {
     #[tokio::test]
     async fn the_arrows_go_through_what_was_sent_even_past_a_command() {
         let mut app = loading_app();
-        app.history = vec!["first".into(), "/resume".into(), "last".into()];
+        app.history = vec!["first".into(), "/sessions".into(), "last".into()];
         let up = || KeyEvent::from(KeyCode::Up);
         app.key(up()).await;
         app.key(up()).await;
-        assert_eq!(app.text(), "/resume");
+        assert_eq!(app.text(), "/sessions");
         assert!(
             app.completions().is_empty(),
             "a recalled command lists nothing"
@@ -3335,7 +3366,7 @@ mod tests {
         app.key(up()).await;
         assert_eq!(app.text(), "first");
         app.key(KeyEvent::from(KeyCode::Down)).await;
-        assert_eq!(app.text(), "/resume");
+        assert_eq!(app.text(), "/sessions");
     }
 
     #[test]
@@ -3537,6 +3568,89 @@ mod tests {
         assert!(app.text().is_empty());
     }
 
+    #[tokio::test]
+    async fn sessions_picker_starts_fresh_only_when_deleting_the_current_session() {
+        use manifatura::{Store, store::JsonlStore};
+
+        let dir = std::env::temp_dir().join(format!("rho-delete-{}", SessionId::new()));
+        let store = Arc::new(JsonlStore::new(dir.join("sessions")).unwrap());
+        let options = test_options();
+        let mut app = App::new(dir.clone(), &options);
+        let prepared = crate::agent::prepare(
+            dir.clone(),
+            store.clone(),
+            options,
+            vec![],
+            Ok(Connection::Disconnected),
+        )
+        .await
+        .unwrap();
+        let current = prepared.session.clone();
+        let child = SessionId::from(format!("{}.agent-child", current.id()).as_str());
+        let other = SessionId::from("other-session");
+        for id in [&child, &other] {
+            prepared
+                .runtime
+                .session(&prepared.agent, id.clone())
+                .set_label("saved")
+                .await
+                .unwrap();
+        }
+        current.set_label("current topic").await.unwrap();
+        app.ready(prepared).await.unwrap();
+        app.view.push(Item::User("old conversation".into()));
+        app.named.insert(current.id().clone());
+
+        let delete = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let confirm = KeyEvent::from(KeyCode::Enter);
+        app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
+            .await;
+        app.resume_query = other.to_string();
+        app.key(delete).await;
+        assert!(app.resume_delete);
+        app.key(confirm).await;
+        assert_eq!(app.ready.as_ref().unwrap().session.id(), current.id());
+        assert_eq!(app.resume_pick, Some(0));
+        assert!(store.load(&other).await.unwrap().is_empty());
+
+        app.command("/sessions").await;
+        app.resume_query = current.id().to_string();
+        app.key(delete).await;
+        assert!(app.resume_delete);
+        assert!(
+            app.action_lines(80)
+                .unwrap()
+                .iter()
+                .any(|line| line.to_string().contains("A new session will start."))
+        );
+        app.key(KeyEvent::from(KeyCode::Esc)).await;
+        assert_eq!(app.ready.as_ref().unwrap().session.id(), current.id());
+        assert!(!store.load(current.id()).await.unwrap().is_empty());
+
+        app.key(delete).await;
+        // A turn may start after the picker and confirmation were opened.
+        app.abort = Some(Abort::new());
+        app.key(confirm).await;
+        assert_eq!(app.ready.as_ref().unwrap().session.id(), current.id());
+        assert!(!store.load(current.id()).await.unwrap().is_empty());
+        app.abort = None;
+
+        app.key(delete).await;
+        app.key(confirm).await;
+        assert_ne!(app.ready.as_ref().unwrap().session.id(), current.id());
+        assert_eq!(app.resume_pick, None);
+        assert!(
+            !app.view
+                .take_committed()
+                .iter()
+                .any(|item| matches!(item, Item::User(_)))
+        );
+        // A title that finishes after deletion must not recreate the session.
+        app.apply_title(current, "late title".into()).await;
+        assert!(store.list().await.unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn commands_and_sessions_complete() {
         let names = |line: &str| -> Vec<String> {
@@ -3559,8 +3673,8 @@ mod tests {
             .map(|c| c.text)
             .collect()
         };
-        assert_eq!(names("/re"), ["/resume", "/rewind"]);
-        assert_eq!(names("/s"), ["/status", "/skills", "/sidebar"]);
+        assert_eq!(names("/re"), ["/rewind"]);
+        assert_eq!(names("/s"), ["/sessions", "/status", "/skills", "/sidebar"]);
         assert_eq!(names("/theme l"), ["/theme light"]);
         assert_eq!(
             names("/"),
@@ -3573,7 +3687,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         );
-        assert!(names("/resume 01b").is_empty(), "it takes no id");
+        assert!(names("/sessions 01b").is_empty(), "it takes no id");
         assert!(names("hello").is_empty() && names("/kill 3").is_empty());
         assert!(
             completions("/new", &[], &[], &[])[0].runs
