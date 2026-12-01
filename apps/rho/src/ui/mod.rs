@@ -802,52 +802,6 @@ impl App {
         }
     }
 
-    /// A command left in the background exited. While the agent works, it hears of it before its next step
-    /// (the exec hook's note); while it is idle, it is woken to carry on.
-    async fn command_event(&mut self, event: ExecEvent) {
-        let Some(ready) = &self.ready else { return };
-        let ExecEvent::Exited {
-            session, id, code, ..
-        } = event
-        else {
-            return;
-        };
-        if session != ready.id || !self.background.remove(&id) {
-            return;
-        }
-        let level = if code == 0 { Level::Info } else { Level::Warn };
-        let tail = if code != 0 && self.main_view_ref().verbosity == Verbosity::Normal {
-            ready
-                .exec
-                .processes(&session)
-                .iter()
-                .find(|p| p.id == id)
-                .map_or_else(Vec::new, |p| tasks::tail(&p.output, view::TAIL_LINES))
-        } else {
-            Vec::new()
-        };
-        if !self.main_view().command_exit(id, code, tail) {
-            self.main_view().notice(
-                level,
-                format!("background command {id} exited with code {code}"),
-            );
-        }
-        if self.wakes() {
-            self.prompt(WAKE.into()).await;
-        }
-    }
-
-    /// Whether an exit in the background starts a turn: only when nothing runs and nobody is being asked.
-    fn wakes(&self) -> bool {
-        self.ready.is_some()
-            && self.login.is_none()
-            && self.connect.is_none()
-            && !self.main_view_ref().is_busy()
-            && self.asks.is_empty()
-            && self.abort.is_none()
-            && self.exploring.is_none()
-    }
-
     async fn input(&mut self, input: Input) {
         match &input {
             Input::Mouse(event) => {
@@ -2830,6 +2784,80 @@ mod tests {
             input,
         };
         manifatura::kit::Request::new(SessionId::from("s"), call)
+    }
+
+    async fn app_with_background_command() -> (App, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rho-command-exit-{}", SessionId::new()));
+        let store = Arc::new(manifatura::store::JsonlStore::new(dir.join("sessions")).unwrap());
+        let options = test_options();
+        let mut app = App::new(dir.clone(), &options);
+        let prepared = crate::agent::prepare(
+            dir.clone(),
+            store,
+            options,
+            vec![],
+            Ok(Connection::Disconnected),
+        )
+        .await
+        .unwrap();
+        app.ready(prepared).await.unwrap();
+        app.view.take_committed();
+        app.background.insert(42);
+        (app, dir)
+    }
+
+    #[tokio::test]
+    async fn background_command_exit_from_another_session_is_ignored() {
+        let (mut app, dir) = app_with_background_command().await;
+        app.command_event(ExecEvent::Exited {
+            session: SessionId::new(),
+            id: 42,
+            code: 1,
+        })
+        .await;
+
+        assert!(app.background.contains(&42));
+        assert!(app.view.take_committed().is_empty());
+        assert!(app.abort.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_command_exit_updates_transcript_without_waking_during_approval() {
+        let (mut app, dir) = app_with_background_command().await;
+        let ready = app.ready.as_ref().unwrap();
+        let id = ready.id.clone();
+        let history = ready.session().history().await.unwrap();
+        let mut approval = request("exec_command", serde_json::json!({"cmd": "echo hello"}));
+        approval.session = id.clone();
+        app.approval(ApprovalEvent::Requested(approval));
+        assert_eq!(app.asks.len(), 1);
+
+        app.command_event(ExecEvent::Exited {
+            session: id,
+            id: 42,
+            code: 1,
+        })
+        .await;
+
+        assert!(!app.background.contains(&42));
+        assert!(app.view.take_committed().iter().any(|item| matches!(
+            item,
+            Item::Notice(Level::Warn, text) if text == "background command 42 exited with code 1"
+        )));
+        assert_eq!(app.asks.len(), 1);
+        assert!(app.abort.is_none());
+        assert_eq!(
+            app.ready
+                .as_ref()
+                .unwrap()
+                .session()
+                .history()
+                .await
+                .unwrap(),
+            history
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

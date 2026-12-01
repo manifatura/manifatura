@@ -11,13 +11,13 @@ use std::path::Path;
 use std::time::{Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use manifatura::tools::exec::ProcessInfo;
+use manifatura::tools::exec::{ExecEvent, ProcessInfo};
 use manifatura::{Outcome, SessionId};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::view::{accent, clip, dim};
-use super::{App, Level, View};
+use super::view::{TAIL_LINES, Verbosity, accent, clip, dim};
+use super::{App, Level, View, WAKE};
 
 /// How much of a command's output the panel reads, from its end.
 const TAIL_BYTES: u64 = 64 * 1024;
@@ -136,6 +136,52 @@ fn wall(instant: Instant) -> SystemTime {
 }
 
 impl App {
+    /// A command left in the background exited. While the agent works, it hears of it before its next step
+    /// (the exec hook's note); while it is idle, it is woken to carry on.
+    pub(super) async fn command_event(&mut self, event: ExecEvent) {
+        let Some(ready) = &self.ready else { return };
+        let ExecEvent::Exited {
+            session, id, code, ..
+        } = event
+        else {
+            return;
+        };
+        if session != ready.id || !self.background.remove(&id) {
+            return;
+        }
+        let level = if code == 0 { Level::Info } else { Level::Warn };
+        let tail = if code != 0 && self.main_view_ref().verbosity == Verbosity::Normal {
+            ready
+                .exec
+                .processes(&session)
+                .iter()
+                .find(|p| p.id == id)
+                .map_or_else(Vec::new, |p| tail(&p.output, TAIL_LINES))
+        } else {
+            Vec::new()
+        };
+        if !self.main_view().command_exit(id, code, tail) {
+            self.main_view().notice(
+                level,
+                format!("background command {id} exited with code {code}"),
+            );
+        }
+        if self.wakes() {
+            self.prompt(WAKE.into()).await;
+        }
+    }
+
+    /// Whether an exit in the background starts a turn: only when nothing runs and nobody is being asked.
+    fn wakes(&self) -> bool {
+        self.ready.is_some()
+            && self.login.is_none()
+            && self.connect.is_none()
+            && !self.main_view_ref().is_busy()
+            && self.asks.is_empty()
+            && self.abort.is_none()
+            && self.exploring.is_none()
+    }
+
     /// The subagents in the order ← → and the panel take them: the running ones, newest first, then the finished
     /// ones, the last to finish first.
     pub(super) fn subagent_order(&self) -> Vec<usize> {
