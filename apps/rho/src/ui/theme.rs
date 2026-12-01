@@ -21,7 +21,7 @@ use ratatui::style::{Color, Modifier, Style};
 /// terminal's faint mode, which many terminals draw too pale to read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Theme {
-    pub(crate) syntax_theme: Option<&'static str>,
+    pub(crate) syntax: SyntaxPalette,
     /// Body text, and the brightest text: the answer, your messages.
     pub(crate) text: Color,
     pub(crate) bright: Color,
@@ -47,7 +47,21 @@ pub(crate) struct Theme {
     pub(crate) waiting: Color,
     /// Code and paths in prose.
     pub(crate) code: Color,
-    solid_diff_markers: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyntaxPalette {
+    TrueColor(&'static str),
+    Terminal,
+}
+
+impl SyntaxPalette {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::TrueColor(name) => name,
+            Self::Terminal => "base16-ocean.dark",
+        }
+    }
 }
 
 /// Inks supplied by a preset, before they are assigned to UI roles.
@@ -76,13 +90,9 @@ struct Surfaces {
 }
 
 impl Palette {
-    const fn roles(self, surfaces: Surfaces, solid_diff_markers: bool) -> Theme {
+    const fn roles(self, surfaces: Surfaces, syntax: SyntaxPalette) -> Theme {
         Theme {
-            syntax_theme: if solid_diff_markers {
-                None
-            } else {
-                Some("base16-ocean.dark")
-            },
+            syntax,
             text: self.foreground,
             bright: self.strong,
             dim: Some(self.muted),
@@ -101,7 +111,6 @@ impl Palette {
             block: surfaces.block,
             answer: surfaces.answer,
             waiting: surfaces.waiting,
-            solid_diff_markers,
         }
     }
 }
@@ -119,18 +128,26 @@ pub(crate) struct DiffStyles {
 }
 
 impl Theme {
+    pub(crate) fn token_ink(self, color: syntect::highlighting::Color) -> Color {
+        if self.syntax != SyntaxPalette::Terminal {
+            return Color::Rgb(color.r, color.g, color.b);
+        }
+        // Base16 Ocean assigns these swatches to token classes. Resolve those classes
+        // to the user's ANSI inks; never approximate a terminal's RGB palette.
+        match [color.r, color.g, color.b] {
+            [0xb4, 0x8e, 0xad] => self.agent,                     // keyword
+            [0xa3, 0xbe, 0x8c] => self.ok,                        // string
+            [0xd0, 0x87, 0x70] | [0xeb, 0xcb, 0x8b] => self.warn, // literal or type
+            [0x8f, 0xa1, 0xb3] | [0x96, 0xb5, 0xb4] => self.code, // function or support
+            [0x65, 0x73, 0x7e] => self.dim.unwrap_or(self.text),  // comment
+            _ => self.text,
+        }
+    }
+
     pub(crate) fn diff(&self) -> DiffStyles {
-        let side = |accent, surface| {
-            let count = fg(accent);
-            let marker = if self.solid_diff_markers {
-                fg(Color::Black).bg(accent)
-            } else {
-                count.bg(surface)
-            };
-            DiffSide {
-                code: fg(self.text).bg(surface),
-                marker,
-            }
+        let side = |accent, surface| DiffSide {
+            code: fg(self.text).bg(surface),
+            marker: fg(accent).bg(surface),
         };
         DiffStyles {
             added: side(self.ok, self.added),
@@ -167,37 +184,34 @@ const DARK: Theme = Palette {
         answer: rgb(0x1e2024),
         waiting: rgb(0x221e14),
     },
-    false,
+    SyntaxPalette::TrueColor("base16-ocean.dark"),
 );
 
-const LIGHT: Theme = Theme {
-    syntax_theme: Some("InspiredGitHub"),
-    ..Palette {
-        foreground: rgb(0x22211d),
-        strong: rgb(0x000000),
-        muted: rgb(0x66645d),
-        gold: rgb(0x9c4124),
-        green: rgb(0x2f7d3e),
-        amber: rgb(0x9a5b00),
-        red: rgb(0xb3362f),
-        blue: rgb(0x2554c7),
-        purple: rgb(0x6a45b8),
-        code: rgb(0x8a4b00),
-    }
-    .roles(
-        Surfaces {
-            band: rgb(0xece8df),
-            select: rgb(0xe2ddd1),
-            added: rgb(0xe3f1e4),
-            removed: rgb(0xf8e1df),
-            rule: rgb(0xdcd7cb),
-            block: rgb(0xf3f0e8),
-            answer: rgb(0xf6f4ee),
-            waiting: rgb(0xf7ead2),
-        },
-        false,
-    )
-};
+const LIGHT: Theme = Palette {
+    foreground: rgb(0x22211d),
+    strong: rgb(0x000000),
+    muted: rgb(0x66645d),
+    gold: rgb(0x9c4124),
+    green: rgb(0x2f7d3e),
+    amber: rgb(0x9a5b00),
+    red: rgb(0xb3362f),
+    blue: rgb(0x2554c7),
+    purple: rgb(0x6a45b8),
+    code: rgb(0x8a4b00),
+}
+.roles(
+    Surfaces {
+        band: rgb(0xece8df),
+        select: rgb(0xe2ddd1),
+        added: rgb(0xe3f1e4),
+        removed: rgb(0xf8e1df),
+        rule: rgb(0xdcd7cb),
+        block: rgb(0xf3f0e8),
+        answer: rgb(0xf6f4ee),
+        waiting: rgb(0xf7ead2),
+    },
+    SyntaxPalette::TrueColor("InspiredGitHub"),
+);
 
 const CHARCOAL: Theme = Theme {
     block: rgb(0x2c2e39),
@@ -206,7 +220,7 @@ const CHARCOAL: Theme = Theme {
     removed: rgb(0x361f21),
     select: rgb(0x393c49),
     dim: Some(rgb(0xacadba)),
-    syntax_theme: Some("base16-mocha.dark"),
+    syntax: SyntaxPalette::TrueColor("base16-mocha.dark"),
     ..DARK
 };
 
@@ -226,14 +240,14 @@ const TERMINAL: Theme = Palette {
     Surfaces {
         band: Color::Reset,
         select: Color::DarkGray,
-        added: Color::Reset,
-        removed: Color::Reset,
+        added: Color::Black,
+        removed: Color::Black,
         rule: Color::DarkGray,
         block: Color::Reset,
         answer: Color::Reset,
         waiting: Color::Reset,
     },
-    true,
+    SyntaxPalette::Terminal,
 );
 
 /// The built-in themes, with what each is for.
@@ -273,6 +287,8 @@ fn terminal() -> Theme {
     let mut theme = TERMINAL;
     if light_terminal() {
         theme.dim = None;
+        theme.added = Color::Gray;
+        theme.removed = Color::Gray;
     }
     theme
 }

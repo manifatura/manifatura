@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use manifatura::tools::{PatchFile, PatchHunk};
-use ratatui::style::{Color, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
 use unicode_width::UnicodeWidthStr;
@@ -124,8 +124,10 @@ impl Pane<'_> {
             .and_then(|s| s.highlight_line(&text, &SYNTAXES).ok())
         {
             Some(tokens) => spans.extend(tokens.into_iter().map(|(style, token)| {
-                let c = style.foreground;
-                Span::styled(token.to_owned(), code.fg(Color::Rgb(c.r, c.g, c.b)))
+                Span::styled(
+                    token.to_owned(),
+                    code.fg(self.theme.token_ink(style.foreground)),
+                )
             })),
             None => spans.push(Span::styled(text.clone(), code)),
         }
@@ -171,10 +173,11 @@ impl FileEdit {
             None => file.path.clone(),
         };
         let path = Path::new(file.moved_to.as_ref().unwrap_or(&file.path));
-        let grammar = theme.syntax_theme.and_then(|name| {
-            let syntax = SYNTAXES.find_syntax_by_extension(path.extension()?.to_str()?)?;
-            Some((syntax, THEMES.themes.get(name)?))
-        });
+        let grammar = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(|ext| SYNTAXES.find_syntax_by_extension(ext))
+            .zip(THEMES.themes.get(theme.syntax.name()));
         let mut added = 0;
         let mut removed = 0;
         for line in file.hunks.iter().flat_map(|h| &h.lines) {
@@ -314,6 +317,25 @@ mod tests {
                     assert_eq!(text(7), "▎ 24 } 25 }");
                     assert_eq!(buffer[(8, 6)].bg, theme.block);
                     assert_eq!(buffer[(150, 6)].bg, theme.added);
+                    if name == "terminal" {
+                        use ratatui::style::Color;
+                        assert_ne!(theme.added, theme.block);
+                        let marker = rows[6].spans.iter().find(|s| s.content == "+").unwrap();
+                        assert_eq!(marker.style, Style::new().fg(theme.ok).bg(theme.added));
+                        assert!(
+                            rows[4]
+                                .spans
+                                .iter()
+                                .any(|s| s.content == "fn" && s.style.fg == Some(theme.agent))
+                        );
+                        // Inspect the diff body; the generic block header uses the active UI theme.
+                        assert!(
+                            buffer.content[usize::from(width)..]
+                                .iter()
+                                .all(|c| !matches!(c.fg, Color::Rgb(..) | Color::Indexed(_))
+                                    && !matches!(c.bg, Color::Rgb(..) | Color::Indexed(_)))
+                        );
+                    }
                     if name == "charcoal" {
                         assert!(
                             rows[2]
