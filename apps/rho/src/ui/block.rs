@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::theme::{dim, error, ok, theme};
+use super::theme::{Theme, dim, error, ok, theme};
 
 /// The edge and the space after it.
 pub(crate) const INSET: usize = 2;
@@ -149,6 +149,23 @@ pub(crate) fn row(edge: Color, fill: Color, content: Line<'static>, width: usize
         spans.push(Span::styled(" ".repeat(width - used), base));
     }
     Line::from(spans)
+}
+
+/// Select the block's ordinary surface, preserving component fills such as diff markers.
+pub(super) fn highlight(row: &mut Line<'_>, theme: Theme) {
+    let Some(edge) = row.spans.first_mut().filter(|span| span.content == "▎") else {
+        return;
+    };
+    let fill = edge.style.bg;
+    edge.style.fg = Some(theme.bright);
+    for span in &mut row.spans {
+        if span.style.bg == fill {
+            span.style.bg = Some(theme.select);
+            if span.style.fg == Some(theme.select) {
+                span.style.fg = Some(theme.text);
+            }
+        }
+    }
 }
 
 /// Spans cut to `width` cells, with an ellipsis when something was cut.

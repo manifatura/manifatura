@@ -46,74 +46,179 @@ pub(crate) struct Theme {
     pub(crate) waiting: Color,
     /// Code and paths in prose.
     pub(crate) code: Color,
+    solid_diff_markers: bool,
+}
+
+/// Inks supplied by a preset, before they are assigned to UI roles.
+struct Palette {
+    foreground: Color,
+    strong: Color,
+    muted: Color,
+    gold: Color,
+    green: Color,
+    amber: Color,
+    red: Color,
+    blue: Color,
+    purple: Color,
+    code: Color,
+}
+
+struct Surfaces {
+    band: Color,
+    select: Color,
+    added: Color,
+    removed: Color,
+    rule: Color,
+    block: Color,
+    answer: Color,
+    waiting: Color,
+}
+
+impl Palette {
+    const fn roles(self, surfaces: Surfaces, solid_diff_markers: bool) -> Theme {
+        Theme {
+            text: self.foreground,
+            bright: self.strong,
+            dim: Some(self.muted),
+            accent: self.gold,
+            ok: self.green,
+            warn: self.amber,
+            error: self.red,
+            info: self.blue,
+            agent: self.purple,
+            code: self.code,
+            band: surfaces.band,
+            select: surfaces.select,
+            added: surfaces.added,
+            removed: surfaces.removed,
+            rule: surfaces.rule,
+            block: surfaces.block,
+            answer: surfaces.answer,
+            waiting: surfaces.waiting,
+            solid_diff_markers,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DiffSide {
+    pub(crate) code: Style,
+    pub(crate) marker: Style,
+    pub(crate) count: Style,
+}
+
+pub(crate) struct DiffStyles {
+    pub(crate) added: DiffSide,
+    pub(crate) removed: DiffSide,
+    pub(crate) header: Style,
+    pub(crate) divider: Style,
+}
+
+impl Theme {
+    pub(crate) fn diff(&self) -> DiffStyles {
+        let side = |accent, surface| {
+            let count = fg(accent);
+            let marker = if self.solid_diff_markers {
+                fg(Color::Black).bg(accent)
+            } else {
+                count.bg(surface)
+            };
+            DiffSide {
+                code: fg(self.text).bg(surface),
+                marker,
+                count,
+            }
+        };
+        DiffStyles {
+            added: side(self.ok, self.added),
+            removed: side(self.error, self.removed),
+            header: fg(self.dim.unwrap_or(self.text)),
+            divider: fg(self.rule),
+        }
+    }
 }
 
 const fn rgb(hex: u32) -> Color {
     Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-const DARK: Theme = Theme {
-    text: rgb(0xd4d5d1),
-    bright: rgb(0xf2f2ee),
-    dim: Some(rgb(0x9a9da2)),
-    accent: rgb(0xd7b45a),
-    ok: rgb(0x8cc17c),
-    warn: rgb(0xe5c07b),
-    error: rgb(0xe0736b),
-    info: rgb(0x7aa6da),
-    agent: rgb(0xc397d8),
-    band: rgb(0x222429),
-    select: rgb(0x2a2b31),
-    added: rgb(0x1b3022),
-    removed: rgb(0x3a1f22),
-    rule: rgb(0x34353a),
-    block: rgb(0x1b1c20),
-    answer: rgb(0x1e2024),
-    waiting: rgb(0x221e14),
+const DARK: Theme = Palette {
+    foreground: rgb(0xd4d5d1),
+    strong: rgb(0xf2f2ee),
+    muted: rgb(0x9a9da2),
+    gold: rgb(0xd7b45a),
+    green: rgb(0x8cc17c),
+    amber: rgb(0xe5c07b),
+    red: rgb(0xe0736b),
+    blue: rgb(0x7aa6da),
+    purple: rgb(0xc397d8),
     code: rgb(0xe2c08d),
-};
+}
+.roles(
+    Surfaces {
+        band: rgb(0x222429),
+        select: rgb(0x2a2b31),
+        added: rgb(0x1b3022),
+        removed: rgb(0x3a1f22),
+        rule: rgb(0x34353a),
+        block: rgb(0x1b1c20),
+        answer: rgb(0x1e2024),
+        waiting: rgb(0x221e14),
+    },
+    false,
+);
 
-const LIGHT: Theme = Theme {
-    text: rgb(0x22211d),
-    bright: rgb(0x000000),
-    dim: Some(rgb(0x66645d)),
-    accent: rgb(0x9c4124),
-    ok: rgb(0x2f7d3e),
-    warn: rgb(0x9a5b00),
-    error: rgb(0xb3362f),
-    info: rgb(0x2554c7),
-    agent: rgb(0x6a45b8),
-    band: rgb(0xece8df),
-    select: rgb(0xe2ddd1),
-    added: rgb(0xe3f1e4),
-    removed: rgb(0xf8e1df),
-    rule: rgb(0xdcd7cb),
-    block: rgb(0xf3f0e8),
-    answer: rgb(0xf6f4ee),
-    waiting: rgb(0xf7ead2),
+const LIGHT: Theme = Palette {
+    foreground: rgb(0x22211d),
+    strong: rgb(0x000000),
+    muted: rgb(0x66645d),
+    gold: rgb(0x9c4124),
+    green: rgb(0x2f7d3e),
+    amber: rgb(0x9a5b00),
+    red: rgb(0xb3362f),
+    blue: rgb(0x2554c7),
+    purple: rgb(0x6a45b8),
     code: rgb(0x8a4b00),
-};
+}
+.roles(
+    Surfaces {
+        band: rgb(0xece8df),
+        select: rgb(0xe2ddd1),
+        added: rgb(0xe3f1e4),
+        removed: rgb(0xf8e1df),
+        rule: rgb(0xdcd7cb),
+        block: rgb(0xf3f0e8),
+        answer: rgb(0xf6f4ee),
+        waiting: rgb(0xf7ead2),
+    },
+    false,
+);
 
-const TERMINAL: Theme = Theme {
-    text: Color::Reset,
-    bright: Color::Reset,
-    dim: Some(Color::DarkGray),
-    accent: Color::Yellow,
-    ok: Color::Green,
-    warn: Color::Yellow,
-    error: Color::Red,
-    info: Color::Blue,
-    agent: Color::Magenta,
-    band: Color::Reset,
-    select: Color::DarkGray,
-    added: Color::Green,
-    removed: Color::Red,
-    rule: Color::DarkGray,
-    block: Color::Reset,
-    answer: Color::Reset,
-    waiting: Color::Reset,
+const TERMINAL: Theme = Palette {
+    foreground: Color::Reset,
+    strong: Color::Reset,
+    muted: Color::DarkGray,
+    gold: Color::Yellow,
+    green: Color::Green,
+    amber: Color::Yellow,
+    red: Color::Red,
+    blue: Color::Blue,
+    purple: Color::Magenta,
     code: Color::Cyan,
-};
+}
+.roles(
+    Surfaces {
+        band: Color::Reset,
+        select: Color::DarkGray,
+        added: Color::Reset,
+        removed: Color::Reset,
+        rule: Color::DarkGray,
+        block: Color::Reset,
+        answer: Color::Reset,
+        waiting: Color::Reset,
+    },
+    true,
+);
 
 /// The built-in themes, with what each is for.
 pub(crate) const BUILT_IN: [(&str, &str); 3] = [
@@ -293,6 +398,7 @@ mod tests {
                 ("base".to_string(), "light".to_string()),
                 ("accent".to_string(), "#7fb4ff".to_string()),
                 ("ok".to_string(), "bright-green".to_string()),
+                ("added".to_string(), "#dcefe1".to_string()),
             ]),
         )]);
         let (theme, name) = resolve(Some("mine"), &yours).unwrap();
@@ -300,6 +406,9 @@ mod tests {
         assert_eq!(theme.accent, Color::Rgb(0x7f, 0xb4, 0xff));
         assert_eq!(theme.ok, Color::LightGreen);
         assert_eq!(theme.text, LIGHT.text);
+        let added = theme.diff().added;
+        assert_eq!(added.code, fg(LIGHT.text).bg(rgb(0xdcefe1)));
+        assert_eq!(added.marker, fg(Color::LightGreen).bg(rgb(0xdcefe1)));
         assert_eq!(
             resolve(Some("terminal"), &yours).unwrap().0.accent,
             TERMINAL.accent

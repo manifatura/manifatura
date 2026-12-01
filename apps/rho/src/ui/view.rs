@@ -21,7 +21,7 @@ use unicode_width::UnicodeWidthStr;
 use super::block::{self, Block, Status};
 use super::text::{markdown, plain};
 pub(crate) use super::theme::{accent, dim};
-use super::theme::{bright, error, ok, theme};
+use super::theme::{bright, error, theme};
 
 /// A finished piece of the transcript.
 #[derive(Clone, Debug, PartialEq)]
@@ -2177,13 +2177,10 @@ mod tests {
             ]
         );
         let cells = &rows[2].spans;
-        assert_eq!(cells[2].width(), 76);
-        assert_eq!(cells[2].style.bg, Some(theme().removed));
-        assert_eq!(cells[4].width(), 77);
-        assert_eq!(cells[4].style.bg, Some(theme().added));
+        assert_eq!(cells[2].width() + cells[3].width(), 76);
+        assert_eq!(cells[5].width() + cells[6].width(), 77);
         assert_eq!(rows[3].spans[2].style.bg, Some(theme().block));
-        assert_eq!(rows[4].spans[2].width(), 156);
-        assert_eq!(rows[4].spans[2].style.bg, Some(theme().removed));
+        assert_eq!(rows[4].spans[2].width() + rows[4].spans[3].width(), 156);
         let verbose = ToolOutput {
             verbosity: Verbosity::Verbose,
             ..tool

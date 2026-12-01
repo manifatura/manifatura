@@ -121,15 +121,7 @@ impl Transcript {
         if self.selected == Some(i) {
             let theme = super::theme::theme();
             for row in &mut rows {
-                if row.spans.first().is_some_and(|s| s.content == "▎") {
-                    let fill = row.spans[0].style.bg;
-                    for span in &mut row.spans {
-                        if span.style.bg == fill {
-                            span.style.bg = Some(theme.select);
-                        }
-                    }
-                    row.spans[0].style.fg = Some(theme.bright);
-                }
+                super::block::highlight(row, theme);
             }
         }
         rows
