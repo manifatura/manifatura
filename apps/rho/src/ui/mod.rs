@@ -3134,7 +3134,17 @@ mod tests {
             .iter()
             .map(|r| r.to_string().trim_end().to_owned())
             .collect();
-        assert_eq!(text, ["", "▎ you  short", "▎      12345678", "▎      901"]);
+        assert_eq!(
+            text,
+            [
+                "",
+                "▎",
+                "▎ you  short",
+                "▎      12345678",
+                "▎      901",
+                "▎"
+            ]
+        );
         // The edge is rho's colour, and the fill runs to the right edge.
         assert_eq!(rows[1].spans[0].style.fg, Some(theme::theme().accent));
         for row in &rows[1..] {

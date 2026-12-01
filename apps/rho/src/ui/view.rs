@@ -827,15 +827,29 @@ fn update(text: &str, opens: bool, width: usize) -> Vec<Line<'static>> {
 }
 
 /// Render the reply directly in the answer block, with no heading.
-fn answer(text: &str, width: usize) -> Vec<Line<'static>> {
+fn answer(text: &str, opens: bool, width: usize) -> Vec<Line<'static>> {
     let theme = theme();
-    super::text::answer_markdown(text, block::inner(width))
-        .into_iter()
-        .map(|line| {
-            let style = bright().patch(line.style);
-            block::row(theme.bright, theme.answer, line.style(style), width)
-        })
-        .collect()
+    let padding = block::row(
+        theme.bright,
+        theme.answer,
+        Line::default().style(bright()),
+        width,
+    );
+    let mut rows = Vec::new();
+    if opens {
+        rows.push(padding.clone());
+    }
+    rows.extend(
+        super::text::answer_markdown(text, block::inner(width))
+            .into_iter()
+            .map(|line| {
+                let style = bright().patch(line.style);
+                block::row(theme.bright, theme.answer, line.style(style), width)
+            }),
+    );
+    // If another paragraph arrives, this row becomes its paragraph break.
+    rows.push(padding);
+    rows
 }
 
 /// The grey of facts and hints, as a colour.
@@ -947,6 +961,8 @@ impl Item {
             // The directory is in the terminal's title and /status.
             Item::Header { .. } => return Vec::new(),
             Item::User(text) => {
+                let padding = block::row(theme.accent, theme.band, Line::default(), width);
+                out.push(padding.clone());
                 let body = text.trim_end_matches(['\r', '\n']);
                 let mut rows = plain(body, inner.saturating_sub(5).max(8), bright()).into_iter();
                 let first = rows.next().unwrap_or_default();
@@ -962,6 +978,7 @@ impl Item {
                         .body(rest)
                         .lines(width),
                 );
+                out.push(padding);
             }
             Item::Assistant {
                 text,
@@ -970,10 +987,10 @@ impl Item {
             } => out.extend(update(text, *opens, width)),
             Item::Assistant { text, opens, .. } => {
                 if !opens {
-                    // The paragraph continues the answer's block: the row between them is the block's too.
-                    out[0] = block::row(theme.bright, theme.answer, Line::default(), width);
+                    // The previous paragraph already ends with a padded row.
+                    out.clear();
                 }
-                out.extend(answer(text, width));
+                out.extend(answer(text, *opens, width));
             }
             Item::Reasoning { text, seconds } => {
                 let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
@@ -1945,7 +1962,7 @@ impl View {
             if self.update {
                 out.extend(update(text, !self.opened, width));
             } else {
-                out.extend(answer(text, width));
+                out.extend(answer(text, !self.opened, width));
             }
         }
         if out.len() > max {
@@ -2452,7 +2469,10 @@ mod tests {
             text: "Let me look.".into(),
         });
         assert_eq!(view.activity, Activity::Generating);
-        assert_eq!(squash(&view.live_lines(40, 10)), ["▎ Let me look."]);
+        assert_eq!(
+            squash(&view.live_lines(40, 10)),
+            ["▎", "▎ Let me look.", "▎"]
+        );
         view.apply(&Event::MessageAppended {
             turn: turn.clone(),
             message: Message::assistant("Let me look."),
@@ -2489,6 +2509,19 @@ mod tests {
             squash(&items[1].open_lines(60)),
             ["", "explored 1 search ✓", "search fn main 2 matches"]
         );
+    }
+
+    #[test]
+    fn streamed_paragraphs_share_the_same_padding_as_a_replayed_reply() {
+        let mut view = View::new();
+        view.apply(&Event::TextDelta {
+            turn: "t".into(),
+            text: "First.\n\nSecond.".into(),
+        });
+        let mut rows = view.take_committed()[0].lines(40);
+        rows.extend(view.live_lines(40, usize::MAX));
+        assert_eq!(rows, Item::answer("First.\n\nSecond.").lines(40));
+        assert_eq!(squash(&rows), ["", "▎", "▎ First.", "▎", "▎ Second.", "▎"]);
     }
 
     #[test]
@@ -2598,7 +2631,7 @@ mod tests {
         );
         assert_eq!(items[0].lines(40)[1].spans[1].style.fg, None);
         assert_eq!(items[1], Item::answer("Done."));
-        assert_eq!(lines(&items[1])[1..], ["▎ Done."]);
+        assert_eq!(lines(&items[1])[1..], ["▎", "▎ Done.", "▎"]);
     }
 
     #[test]

@@ -501,7 +501,9 @@ mod tests {
                 "",
                 "explored 1 search ✓",
                 "",
-                "▎ Done."
+                "▎",
+                "▎ Done.",
+                "▎"
             ]
         );
         let theme = crate::ui::theme::theme();
@@ -601,10 +603,10 @@ mod tests {
             view.push(Item::answer(&format!("item {n} {}", "detail ".repeat(24))));
         }
         transcript.update(&mut view, 90);
-        // Row 0 is the blank before the answer; row 1 is its first line of text.
-        transcript.top = Some(transcript.starts[8] + 1);
+        // The first text row follows the separator and the answer's top padding.
+        transcript.top = Some(transcript.starts[8] + 2);
         transcript.update(&mut view, 36);
-        assert_eq!(transcript.top, Some(transcript.starts[8] + 1));
+        assert_eq!(transcript.top, Some(transcript.starts[8] + 2));
         assert!(
             transcript.rows[transcript.top.unwrap()]
                 .to_string()
@@ -618,7 +620,7 @@ mod tests {
         let mut out = Vec::new();
         transcript.write(&mut out).unwrap();
         let text = String::from_utf8(strip_ansi_escapes::strip(out)).unwrap();
-        assert_eq!(text.trim(), "▎ other conversation");
+        assert_eq!(text.trim(), "▎\n▎ other conversation\n▎");
     }
 
     #[tokio::test]
