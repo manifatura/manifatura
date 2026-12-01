@@ -120,6 +120,7 @@ pub(crate) struct Prepared {
     pub(crate) sandbox: String,
     /// The MCP servers in the config, and where each stands.
     pub(crate) servers: Vec<crate::mcp::Server>,
+    pub(crate) mcp_connections: crate::mcp::Connections,
     /// What went wrong along the way, to show.
     pub(crate) problems: Vec<String>,
     pub(crate) approvals: Approvals,
@@ -294,6 +295,7 @@ pub(crate) async fn prepare(
         &mut problems,
     )?;
     let approvals = Approvals::new();
+    let mcp_connections = crate::mcp::Connections::default();
     let summarizer = Arc::new(Summarizer::default());
     let overflowed = Overflowed::default();
     let router = Router::default();
@@ -309,7 +311,11 @@ pub(crate) async fn prepare(
     if let Some(effort) = effort {
         agent = agent.reasoning(effort);
     }
-    // The catalog goes first, so the hooks after it see the tool a run_tool call stands for.
+    // Keep live MCP guidance out of the fixed prompt. The catalog sees the live tool set and
+    // unwraps run_tool before the approval hooks see the call.
+    agent = agent
+        .hooks(kit::system_delta())
+        .hooks(mcp_connections.hooks());
     if deferred {
         agent = agent.hooks(kit::catalog());
     }
@@ -325,8 +331,7 @@ pub(crate) async fn prepare(
         .hooks(kit::compaction::drop_old_results())
         .hooks(kit::compaction::auto(0.85, summarizer.clone()))
         .hooks(kit::compaction::on_overflow(summarizer))
-        .hooks(overflow_seen(&overflowed))
-        .hooks(kit::system_delta());
+        .hooks(overflow_seen(&overflowed));
 
     let runtime = Runtime::builder()
         .provider(router.clone())
@@ -353,6 +358,7 @@ pub(crate) async fn prepare(
         env,
         sandbox,
         servers,
+        mcp_connections,
         problems,
         approvals,
         exec,
@@ -461,8 +467,8 @@ pub(crate) fn with_skills(
     agent.with_instructions(text)
 }
 
-/// The agent again once an MCP server's tools changed: `tools` in place of the server's old ones (none when it
-/// stopped), and the prompt that lists them. Sessions opened from now get it; rho reopens an idle one on it.
+/// Replace the server's tools on the agent used for new sessions and subagents. Model steps also
+/// read the live connections so sessions already open can pick up changes.
 pub(crate) fn with_server_tools(
     agent: Agent,
     server: &str,

@@ -325,7 +325,13 @@ mod tests {
 
     fn servers() -> Vec<Server> {
         vec![
-            server("exa", Status::Connected(Started { tools: Vec::new() })),
+            server(
+                "exa",
+                Status::Connected(Started {
+                    tools: Vec::new(),
+                    instructions: None,
+                }),
+            ),
             server("linear", Status::NeedsSignIn),
             server(
                 "broken",

@@ -128,7 +128,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
 const MAX_COMPLETIONS: usize = 8;
 /// What a server started or signed in to from `/mcp` reports.
 enum McpEvent {
-    Started(String, crate::mcp::Status),
+    Started(String, Id, crate::mcp::Status),
     SignedIn(String, Result<(), String>),
 }
 
@@ -225,6 +225,7 @@ struct App {
     /// Initial MCP connections block sending, but not access to the local session.
     opening_mcp: JoinSet<crate::mcp::Status>,
     opening_servers: HashMap<Id, (String, AbortHandle)>,
+    reconnecting_servers: HashMap<String, AbortHandle>,
     /// Enter during startup submits once, to the conversation selected at the time.
     pending_message: Option<(Option<SessionId>, String)>,
     events: Option<broadcast::Receiver<Event>>,
@@ -678,6 +679,7 @@ impl App {
             mcp_events: mpsc::unbounded_channel(),
             opening_mcp: JoinSet::new(),
             opening_servers: HashMap::new(),
+            reconnecting_servers: HashMap::new(),
             pending_message: None,
             mcp_sign: None,
             model_pick: None,
@@ -1493,6 +1495,9 @@ impl App {
                 }
                 if off {
                     self.cancel_initial_mcp(&name);
+                    if let Some(task) = self.reconnecting_servers.remove(&name) {
+                        task.abort();
+                    }
                     self.set_status(&name, crate::mcp::Status::Disabled);
                     self.view.push(Item::Record {
                         kind: "mcp".into(),
@@ -1573,7 +1578,7 @@ impl App {
 
     /// Starts `name` again, in the background; [`McpEvent::Started`] reports where it stands.
     fn reconnect(&mut self, name: &str) {
-        let Some(server) = self.server_mut(name) else {
+        let Some(server) = self.server(name).filter(|server| !server.disabled) else {
             return;
         };
         let entry = crate::mcp::Entry {
@@ -1581,12 +1586,18 @@ impl App {
             disabled: false,
             jail: server.jail.clone(),
         };
-        server.status = crate::mcp::Status::Starting;
-        let (send, name) = (self.mcp_events.0.clone(), name.to_owned());
-        tokio::spawn(async move {
-            let status = crate::mcp::connect(&name, &entry, &crate::mcp::tokens()).await;
-            let _ = send.send(McpEvent::Started(name, status));
+        self.set_status(name, crate::mcp::Status::Starting);
+        let (send, connecting) = (self.mcp_events.0.clone(), name.to_owned());
+        let task = tokio::spawn(async move {
+            let status = crate::mcp::connect(&connecting, &entry, &crate::mcp::tokens()).await;
+            let _ = send.send(McpEvent::Started(connecting, tokio::task::id(), status));
         });
+        if let Some(old) = self
+            .reconnecting_servers
+            .insert(name.to_owned(), task.abort_handle())
+        {
+            old.abort();
+        }
     }
 
     /// Opens the sign-in to `name` in the browser; the address it ends on may also be pasted in the composer.
@@ -1671,6 +1682,7 @@ impl App {
         if matches!(status, crate::mcp::Status::Disabled) {
             server.disabled = true;
         }
+        ready.mcp_connections.update(name, &status);
         server.status = status;
         let tools = match &server.status {
             crate::mcp::Status::Connected(started) => started.tools.clone(),
@@ -1689,11 +1701,12 @@ impl App {
 
     async fn mcp_event(&mut self, event: McpEvent) {
         match event {
-            McpEvent::Started(name, status) => {
-                // A server turned off while it was starting stays off.
-                if self.server(&name).is_some_and(|server| server.disabled) {
+            McpEvent::Started(name, id, status) => {
+                // Ignore a cancelled or superseded connection, even if the server is enabled again.
+                if self.reconnecting_servers.get(&name).map(AbortHandle::id) != Some(id) {
                     return;
                 }
+                self.reconnecting_servers.remove(&name);
                 let record = |text: &str, note: String| Item::Record {
                     kind: "mcp".into(),
                     text: format!("{name} · {text}"),
@@ -3255,7 +3268,9 @@ mod tests {
                 } else {
                     ScriptedProvider::new().call("lookup__read", json!({}))
                 }
-                .text("done");
+                .text("done")
+                .text("reconnected")
+                .text("disabled");
                 ready.runtime = Runtime::builder()
                     .store(store.clone())
                     .env(ready.env.clone())
@@ -3272,7 +3287,13 @@ mod tests {
                     })
                     .with_remote_origin("lookup", "read")
                     .with_deferred(deferred);
-                app.set_status("lookup", Status::Connected(Started { tools: vec![tool] }));
+                app.set_status(
+                    "lookup",
+                    Status::Connected(Started {
+                        tools: vec![tool.clone()],
+                        instructions: Some("Search lookup before answering.".into()),
+                    }),
+                );
                 app.send_pending().await;
                 assert!(provider.requests().is_empty());
                 // Exercise both the unchanged first session and browsing away before delivery.
@@ -3298,6 +3319,12 @@ mod tests {
                 );
                 let requests = provider.requests();
                 assert_eq!(requests.len(), if deferred { 3 } else { 2 });
+                assert!(requests[0].system.contains("## MCP server \"lookup\""));
+                assert!(
+                    requests[0]
+                        .system
+                        .contains("Search lookup before answering.")
+                );
                 let offered = |name| requests[0].tools.iter().any(|t| t.name == name);
                 assert_eq!(offered("lookup__read"), !deferred);
                 assert_eq!(offered("find_tools") && offered("run_tool"), deferred);
@@ -3307,6 +3334,44 @@ mod tests {
                 if let Some(other) = other {
                     assert!(store.load(&other).await.unwrap().is_empty());
                 }
+
+                // Keep the same live session handle: replacing the template alone isn't enough.
+                let session = ready.session();
+                app.set_status(
+                    "lookup",
+                    Status::Connected(Started {
+                        tools: vec![tool],
+                        instructions: Some("Use the new lookup workflow.".into()),
+                    }),
+                );
+                session
+                    .prompt("check again")
+                    .await
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap();
+                app.set_status("lookup", Status::Disabled);
+                session
+                    .prompt("check offline")
+                    .await
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap();
+
+                let requests = provider.requests();
+                let reconnected = &requests[requests.len() - 2];
+                assert!(reconnected.system.contains("Use the new lookup workflow."));
+                assert!(
+                    !reconnected
+                        .system
+                        .contains("Search lookup before answering.")
+                );
+                let disabled = requests.last().unwrap();
+                assert!(!disabled.system.contains("# MCP server guidance"));
+                assert!(!disabled.tools.iter().any(|t| t.name == "lookup__read"));
+                assert!(!disabled.tools.iter().any(|t| t.name == "find_tools"));
                 std::fs::remove_dir_all(dir).unwrap();
             }
         }

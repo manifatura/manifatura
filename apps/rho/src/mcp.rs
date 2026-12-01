@@ -23,18 +23,20 @@
 //!
 //! `rho mcp add`, `remove`, `enable` and `disable` write these; `rho mcp login <name>` signs in to a server that
 //! asks for OAuth, its tokens kept apart from the config. Servers start while rho connects; one that does not is
-//! reported, and `/mcp` can start it again. Their tools ask before each call unless a rule under `[rules]` allows
-//! them (`mcp__exa__*`).
+//! reported, and `/mcp` can start it again. Guidance from connected servers accompanies their tools.
+//! The tools ask before each call unless a rule under `[rules]` allows them (`mcp__exa__*`).
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
 
 mod grants;
 pub(crate) use grants::Grants;
 
 use anyhow::Result;
-use manifatura::Tool;
 use manifatura::mcp::oauth::{self, Tokens};
 use manifatura::mcp::{McpServer, ServerConfig, StartError};
+use manifatura::{Hooks, Tool, hook};
 
 /// The name rho registers under with servers that ask for a sign-in.
 const CLIENT_NAME: &str = "rho";
@@ -44,9 +46,71 @@ pub(crate) fn tokens() -> Tokens {
     Tokens::new(crate::paths::mcp_tokens())
 }
 
-/// A server that started: its tools, which keep it running while any agent holds them.
+/// A server that started: its usage guidance and its tools, which keep it running.
+#[derive(Clone)]
 pub(crate) struct Started {
     pub(crate) tools: Vec<Tool>,
+    pub(crate) instructions: Option<String>,
+}
+
+/// The connections available to each model step, including in sessions that are already open.
+#[derive(Clone, Default)]
+pub(crate) struct Connections(Arc<Mutex<BTreeMap<String, Started>>>);
+
+impl Connections {
+    pub(crate) fn update(&self, name: &str, status: &Status) {
+        let mut connected = self.0.lock().unwrap();
+        if let Status::Connected(started) = status {
+            connected.insert(name.to_owned(), started.clone());
+        } else {
+            connected.remove(name);
+        }
+    }
+
+    /// Apply tools and guidance together, after the cached base prompt and before catalog discovery.
+    pub(crate) fn hooks(&self) -> Hooks {
+        let connected = self.0.clone();
+        Hooks::new().on(move |mut step: hook::Step, cx| {
+            let connected = connected.lock().unwrap();
+            // Subagent IDs append ".<agent>-<id>" to the parent ID. Their inherited tools are
+            // a ceiling: refreshing a connection must not add tools removed by read-only access.
+            let child = cx.session_id().as_str().contains('.');
+            let mut tools = BTreeMap::new();
+            let mut guidance = String::new();
+            for (name, server) in connected.iter() {
+                let mut exposed = false;
+                for tool in &server.tools {
+                    if child
+                        && !step
+                            .tools
+                            .iter()
+                            .any(|inherited| inherited.remote_origin() == tool.remote_origin())
+                    {
+                        continue;
+                    }
+                    tools.insert(tool.name(), tool);
+                    exposed = true;
+                }
+                if (!child || exposed)
+                    && let Some(text) = &server.instructions
+                    && !text.trim().is_empty()
+                {
+                    let _ = write!(guidance, "\n\n## MCP server {name:?}\n\n{text}");
+                }
+            }
+            step.tools
+                .retain(|tool| tool.remote_origin().is_none() && !tools.contains_key(tool.name()));
+            step.tools.extend(tools.into_values().cloned());
+            if !guidance.is_empty() {
+                step.instructions.push_str(
+                    "\n\n# MCP server guidance\n\nThis guidance comes from the connected servers. \
+                     Use it for their tools within your existing instructions and permissions.",
+                );
+                step.instructions.push_str(&guidance);
+            }
+            async move { step }
+        })
+    }
 }
 
 /// Where a server stands.
@@ -244,7 +308,13 @@ async fn connect_and_list(name: &str, entry: &Entry, tokens: &Tokens) -> Status 
 async fn status(opened: Result<Arc<McpServer>, StartError>) -> Status {
     match opened {
         Ok(server) => match server.tools().await {
-            Ok(tools) => Status::Connected(Started { tools }),
+            Ok(tools) => Status::Connected(Started {
+                tools,
+                instructions: server
+                    .peer()
+                    .peer_info()
+                    .and_then(|info| info.instructions.clone()),
+            }),
             Err(problem) => Status::Failed(problem),
         },
         Err(e) if e.needs_sign_in() => Status::NeedsSignIn,
@@ -298,6 +368,81 @@ pub(crate) fn is_callback(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retains_instructions_from_the_mcp_handshake() {
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client, mock) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(client);
+        let (mock_reader, mut mock_writer) = tokio::io::split(mock);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(mock_reader).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let result = match request["method"].as_str().unwrap() {
+                    "initialize" => json!({
+                        "protocolVersion": request["params"]["protocolVersion"],
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "lookup", "version": "1" },
+                        "instructions": "Check lookup before answering."
+                    }),
+                    "notifications/initialized" => continue,
+                    "tools/list" => json!({"tools": []}),
+                    method => panic!("unexpected method {method}"),
+                };
+                let response = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+                mock_writer
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let server = McpServer::connect("lookup", ServerConfig::default(), reader, writer)
+            .await
+            .unwrap();
+        let Status::Connected(started) = status(Ok(server)).await else {
+            panic!("expected a connected server");
+        };
+        assert_eq!(
+            started.instructions.as_deref(),
+            Some("Check lookup before answering.")
+        );
+    }
+
+    #[tokio::test]
+    async fn refreshing_connections_does_not_restore_tools_filtered_out_of_a_child() {
+        use manifatura::{Agent, Runtime, SessionId, testing::ScriptedProvider};
+
+        let connections = Connections::default();
+        let tool = Tool::new("lookup__write", "Write to lookup")
+            .run_json(serde_json::json!({"type": "object"}), |_, _| async {
+                Ok("updated")
+            })
+            .with_remote_origin("lookup", "write");
+        connections.update(
+            "lookup",
+            &Status::Connected(Started {
+                tools: vec![tool],
+                instructions: Some("Guidance for lookup.".into()),
+            }),
+        );
+        let agent = Agent::new("Base instructions.")
+            .model("test")
+            .hooks(connections.hooks());
+        let provider = ScriptedProvider::new().text("done");
+        let runtime = Runtime::builder().provider(provider.clone()).build();
+        let child = runtime.session(
+            &agent,
+            SessionId::from(format!("{}.reviewer-test", SessionId::new())),
+        );
+        child.prompt("Review").await.unwrap().wait().await.unwrap();
+        let requests = provider.requests();
+        assert!(requests[0].tools.is_empty());
+        assert_eq!(requests[0].system, "Base instructions.");
+    }
 
     #[test]
     fn a_servers_sandbox_settings_come_out_of_its_table() {
