@@ -109,7 +109,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/theme",
         "[name]",
-        "the colours: dark, light, terminal or one of yours",
+        "list themes or switch to a built-in or custom theme",
     ),
     (
         "/sidebar",

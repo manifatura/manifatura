@@ -1,5 +1,5 @@
-//! Colours. Every style the screen uses comes from the theme in use: `dark`, `light`, `terminal` (the terminal's
-//! own sixteen colours), or one of yours from `[themes.<name>]` in the config, each colour over a built-in base:
+//! Colours. Choose a built-in theme or define one under `[themes.<name>]` in the config,
+//! overriding colours on a built-in base:
 //!
 //! ```toml
 //! theme = "mine"
@@ -52,6 +52,7 @@ pub(crate) struct Theme {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SyntaxPalette {
     TrueColor(&'static str),
+    Dracula,
     Terminal,
 }
 
@@ -59,7 +60,7 @@ impl SyntaxPalette {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::TrueColor(name) => name,
-            Self::Terminal => "base16-ocean.dark",
+            Self::Terminal | Self::Dracula => "base16-ocean.dark",
         }
     }
 }
@@ -129,17 +130,22 @@ pub(crate) struct DiffStyles {
 
 impl Theme {
     pub(crate) fn token_ink(self, color: syntect::highlighting::Color) -> Color {
-        if self.syntax != SyntaxPalette::Terminal {
+        if let SyntaxPalette::TrueColor(_) = self.syntax {
             return Color::Rgb(color.r, color.g, color.b);
         }
-        // Base16 Ocean assigns these swatches to token classes. Resolve those classes
-        // to the user's ANSI inks; never approximate a terminal's RGB palette.
+        // Base16 Ocean assigns these swatches to token classes. Remap those classes
+        // rather than approximating colours by RGB distance.
+        let dracula = self.syntax == SyntaxPalette::Dracula;
         match [color.r, color.g, color.b] {
-            [0xb4, 0x8e, 0xad] => self.agent,                     // keyword
-            [0xa3, 0xbe, 0x8c] => self.ok,                        // string
+            [0xa3, 0xbe, 0x8c] if dracula => rgb(0xf1fa8c), // string
+            [0xd0, 0x87, 0x70] if dracula => self.accent,   // numeric literal
+            [0xeb, 0xcb, 0x8b] if dracula => self.info,     // type
+            [0x8f, 0xa1, 0xb3] if dracula => self.ok,       // function
+            [0xb4, 0x8e, 0xad] => self.agent,               // keyword
+            [0xa3, 0xbe, 0x8c] => self.ok,                  // string
             [0xd0, 0x87, 0x70] | [0xeb, 0xcb, 0x8b] => self.warn, // literal or type
             [0x8f, 0xa1, 0xb3] | [0x96, 0xb5, 0xb4] => self.code, // function or support
-            [0x65, 0x73, 0x7e] => self.dim.unwrap_or(self.text),  // comment
+            [0x65, 0x73, 0x7e] => self.dim.unwrap_or(self.text), // comment
             _ => self.text,
         }
     }
@@ -224,6 +230,32 @@ const CHARCOAL: Theme = Theme {
     ..DARK
 };
 
+const DRACULA: Theme = Palette {
+    foreground: rgb(0xf8f8f2),
+    strong: rgb(0xffffff),
+    muted: rgb(0x919dc4),
+    gold: rgb(0xbd93f9),
+    green: rgb(0x50fa7b),
+    amber: rgb(0xffb86c),
+    red: rgb(0xff5555),
+    blue: rgb(0x8be9fd),
+    purple: rgb(0xff79c6),
+    code: rgb(0x8be9fd),
+}
+.roles(
+    Surfaces {
+        band: rgb(0x21222c),
+        select: rgb(0x44475a),
+        added: rgb(0x24382f),
+        removed: rgb(0x412b36),
+        rule: rgb(0x6272a4),
+        block: rgb(0x282a36),
+        answer: rgb(0x252631),
+        waiting: rgb(0x383043),
+    },
+    SyntaxPalette::Dracula,
+);
+
 const TERMINAL: Theme = Palette {
     foreground: Color::Reset,
     strong: Color::Reset,
@@ -251,9 +283,13 @@ const TERMINAL: Theme = Palette {
 );
 
 /// The built-in themes, with what each is for.
-pub(crate) const BUILT_IN: [(&str, &str); 4] = [
+pub(crate) const BUILT_IN: [(&str, &str); 5] = [
     ("charcoal", "charcoal file cards with muted diff tints"),
     ("dark", "warm greys on a dark terminal"),
+    (
+        "dracula",
+        "violet accents and Dracula syntax on dark surfaces",
+    ),
     ("light", "ink on a light terminal"),
     ("terminal", "your terminal's own sixteen colours"),
 ];
@@ -303,29 +339,25 @@ pub(crate) fn resolve(name: Option<&str>, yours: &Themes) -> Result<(Theme, Stri
         None if light_terminal() => "light".to_owned(),
         None => "dark".to_owned(),
     };
-    match name.as_str() {
-        "charcoal" => return Ok((CHARCOAL, name)),
-        "dark" => return Ok((DARK, name)),
-        "light" => return Ok((LIGHT, name)),
-        "terminal" => return Ok((terminal(), name)),
-        _ => {}
+    let builtin = |base: &str| match base {
+        "charcoal" => Some(CHARCOAL),
+        "dark" => Some(DARK),
+        "dracula" => Some(DRACULA),
+        "light" => Some(LIGHT),
+        "terminal" => Some(terminal()),
+        _ => None,
+    };
+    if let Some(theme) = builtin(&name) {
+        return Ok((theme, name));
     }
     let Some(colours) = yours.get(&name) else {
         return Err(format!(
-            "no theme {name}: use charcoal, dark, light, terminal or one under [themes]"
+            "no theme {name}: use a built-in theme or one under [themes]"
         ));
     };
-    let mut theme = match colours.get("base").map(String::as_str) {
-        Some("charcoal") => CHARCOAL,
-        None | Some("dark") => DARK,
-        Some("light") => LIGHT,
-        Some("terminal") => terminal(),
-        Some(other) => {
-            return Err(format!(
-                "theme {name}: base {other} is not charcoal, dark, light or terminal"
-            ));
-        }
-    };
+    let base = colours.get("base").map_or("dark", String::as_str);
+    let mut theme = builtin(base)
+        .ok_or_else(|| format!("theme {name}: base {base} is not a built-in theme"))?;
     for (key, value) in colours {
         if key == "base" {
             continue;

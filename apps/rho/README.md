@@ -85,7 +85,7 @@ One file, `$XDG_CONFIG_HOME/rho/config.toml` (else `~/.config/rho/config.toml`):
 model = "openai/gpt-5.2"  # new sessions start on it
 effort = "medium"         # and on this effort, when the model has it
 mouse = true              # wheel scrolls the transcript; false leaves the mouse to the terminal
-theme = "dark"            # charcoal, dark, light, terminal or one below; unset: dark or light for the terminal
+theme = "dark"            # charcoal, dark, dracula, light, terminal or one below; unset: dark or light for the terminal
 sidebar = false           # start with the sidebar open (Ctrl-B toggles it)
 verbosity = "normal"      # normal (default) or verbose: how much of each call shows (/verbosity)
 compat = ["claude"]       # also read .claude/skills and ~/.claude/skills

@@ -296,7 +296,7 @@ mod tests {
             ]
         }]}]});
         let files = recorded(&data).unwrap();
-        for name in ["charcoal", "dark", "light", "terminal"] {
+        for name in ["charcoal", "dark", "dracula", "light", "terminal"] {
             let (theme, _) = crate::ui::theme::resolve(Some(name), &Default::default()).unwrap();
             for width in [80u16, 160] {
                 let rows = files[0]
@@ -335,6 +335,10 @@ mod tests {
                                 .all(|c| !matches!(c.fg, Color::Rgb(..) | Color::Indexed(_))
                                     && !matches!(c.bg, Color::Rgb(..) | Color::Indexed(_)))
                         );
+                    }
+                    if name == "dracula" {
+                        assert!(rows[4].spans.iter().any(|s| s.content == "fn"
+                            && s.style.fg == Some(ratatui::style::Color::Rgb(0xff, 0x79, 0xc6))));
                     }
                     if name == "charcoal" {
                         assert!(
