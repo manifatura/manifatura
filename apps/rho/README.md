@@ -10,7 +10,7 @@ cargo run -p rho -- --resume [ID]    # one of them, or the list
 cargo run -p rho -- models           # models for the active connection
 ```
 
-Use `/connect` → **OpenAI** to sign in with ChatGPT, enter an API key, or use `OPENAI_API_KEY`. The provider and the way to reach it are chosen in the command bar (← goes back a step); the key is typed in a block by the composer, and a record stays in the conversation once connected. Entered keys are masked and saved in `~/.config/rho/openai.json` (under `$XDG_CONFIG_HOME` if set), readable only by your user. Environment keys aren’t saved. An existing ChatGPT login stays active until you switch; the footer shows which connection pays for requests.
+Use `/connect` → **OpenAI** to sign in with ChatGPT, enter an API key, or use `OPENAI_API_KEY`. The provider and the way to reach it are chosen in the command bar (← goes back a step); the key is typed in a block by the composer, and a record stays in the conversation once connected. Entered keys are masked and saved in `~/.config/rho/openai.json` (under `$XDG_CONFIG_HOME` if set), readable only by your user. Environment keys aren’t saved. An existing ChatGPT login stays active until you switch; `/status` shows which connection pays for requests.
 
 Use `/models` to choose a model. ChatGPT lists your plan’s models. With an API key, `/models` and `rho models` list the IDs OpenAI returns for that key, including models for other tasks. Choose a Responses model that supports tool calls. If your key cannot list models, use `/models openai/<model-id>` or `rho --model openai/<model-id>` directly. Older model settings without a provider prefix still refer to OpenAI.
 
@@ -198,7 +198,7 @@ is a block of its own. Answers wrap to the available transcript width. The compo
 with its text aligned to the answer. A turn keeps one plan block, brought up to date as the plan moves on; when
 the turn finishes, a step still in progress is ticked. Secondary text is grey, never the terminal's faint mode. There is no header: the sandbox and the session are in
 `/status`, and rho only says at the start when it runs without a sandbox. The footer shows the model in bright, then
-effort, a context meter that turns yellow at 80% and red at 95%, the sandbox and the plan, and on the right the keys
+effort and a context meter that turns yellow at 80% and red at 95%, and on the right the keys
 that matter now. An approval is a block that waits for you, each answer led by its letter.
 
 `/models` lists the models, a row each with its efforts, each model's default in bright and the session's model

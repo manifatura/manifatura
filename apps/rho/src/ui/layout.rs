@@ -745,17 +745,6 @@ impl App {
             parts.push(format!("{running} in background"));
             parts.len() - 1
         });
-        if let Some(ready) = &self.ready {
-            parts.push(
-                match ready.sandbox.starts_with("sandbox") {
-                    true => "sandbox",
-                    false => "no sandbox",
-                }
-                .into(),
-            );
-            // OpenAI asks apps on the plan to say so.
-            parts.push(ready.connection.label().into());
-        }
         // A subagent shown: where you are, and how to get back.
         let viewing = self.viewing.and_then(|i| self.children.get(i));
         if let Some(child) = viewing {
