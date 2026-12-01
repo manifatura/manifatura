@@ -245,7 +245,7 @@ impl App {
             let current = self
                 .ready
                 .as_ref()
-                .is_some_and(|ready| ready.session.id() == &session.id);
+                .is_some_and(|ready| ready.id == session.id);
             let selected = Style::new().bg(theme.select).add_modifier(Modifier::BOLD);
             let mut body = Vec::new();
             if current {
@@ -531,7 +531,7 @@ impl App {
     /// The `/sessions` list: this directory's sessions, by title.
     pub(super) fn sessions_lines(&self, width: usize, height: usize) -> Vec<Line<'static>> {
         let selected = self.resume_pick.unwrap_or(0);
-        let current = self.ready.as_ref().map(|ready| ready.session.id());
+        let current = self.ready.as_ref().map(|ready| &ready.id);
         let found = self.resume_found();
         let rows: Vec<palette::Row> = found
             .iter()

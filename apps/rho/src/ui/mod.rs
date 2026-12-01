@@ -225,6 +225,8 @@ struct App {
     /// Initial MCP connections block sending, but not access to the local session.
     opening_mcp: JoinSet<crate::mcp::Status>,
     opening_servers: HashMap<Id, (String, AbortHandle)>,
+    /// Enter during startup submits once, to the conversation selected at the time.
+    pending_message: Option<(Option<SessionId>, String)>,
     events: Option<broadcast::Receiver<Event>>,
     approvals: Option<broadcast::Receiver<ApprovalEvent>>,
     commands: Option<broadcast::Receiver<ExecEvent>>,
@@ -510,13 +512,14 @@ async fn screen(
                 }
                 _ = ticker.tick(), if app.ticking() => app.tick += 1,
             }
+            app.send_pending().await;
         }
     }
     .await;
     if let Some(loading) = loading {
         loading.abort();
     }
-    let id = app.ready.as_ref().map(|ready| ready.session.id().clone());
+    let id = app.ready.as_ref().map(|ready| ready.id.clone());
     // Commands left running in the background end with the chat.
     if let (Some(ready), Some(id)) = (&app.ready, &id) {
         ready.exec.kill_all(id);
@@ -675,6 +678,7 @@ impl App {
             mcp_events: mpsc::unbounded_channel(),
             opening_mcp: JoinSet::new(),
             opening_servers: HashMap::new(),
+            pending_message: None,
             mcp_sign: None,
             model_pick: None,
             start_with: (
@@ -708,14 +712,14 @@ impl App {
     }
 
     async fn ready(&mut self, prepared: Prepared) -> Result<()> {
-        let session = &prepared.session;
+        if let Some((id @ None, _)) = &mut self.pending_message {
+            *id = Some(prepared.id.clone());
+        }
         self.model = prepared.model.clone();
         self.effort = prepared.effort;
         if !prepared.history.is_empty() {
-            self.view.notice(
-                Level::Info,
-                format!("Resumed session {}", session.id().as_str()),
-            );
+            self.view
+                .notice(Level::Info, format!("Resumed session {}", prepared.id));
             self.view.replay(&prepared.history);
         }
         // The sandbox is in /status; only running without one is worth saying at the start.
@@ -725,13 +729,13 @@ impl App {
         for problem in &prepared.problems {
             self.view.notice(Level::Warn, problem.clone());
         }
-        self.events = Some(session.subscribe());
         self.approvals = Some(prepared.approvals.subscribe());
         self.commands = Some(prepared.exec.subscribe());
         let mut prepared = prepared;
         self.progress = prepared.progress.take();
         self.sessions = recent_sessions(prepared.store.as_ref()).await?;
         self.ready = Some(prepared);
+        self.subscribe_when_ready();
         Ok(())
     }
 
@@ -825,7 +829,18 @@ impl App {
     }
 
     fn opening_workspace(&self) -> bool {
-        self.ready.is_none() || !self.opening_servers.is_empty()
+        self.ready.as_ref().is_none_or(|ready| {
+            ready
+                .servers
+                .iter()
+                .any(|server| matches!(server.status, crate::mcp::Status::Starting))
+        })
+    }
+
+    fn subscribe_when_ready(&mut self) {
+        if !self.opening_workspace() && self.events.is_none() {
+            self.events = self.ready.as_mut().map(Prepared::subscribe);
+        }
     }
 
     /// A subagent's event: a new one joins the task list, and the one shown follows it.
@@ -836,7 +851,7 @@ impl App {
                 at
             }
             None => {
-                let main = self.ready.as_ref().map(|ready| ready.session.id());
+                let main = self.ready.as_ref().map(|ready| &ready.id);
                 if main != Some(&progress.parent) {
                     return;
                 }
@@ -893,7 +908,7 @@ impl App {
         let Some(ready) = &self.ready else { return };
         let ours = {
             let mut overflowed = ready.overflowed.lock().unwrap();
-            let ours = overflowed.as_ref() == Some(ready.session.id());
+            let ours = overflowed.as_ref() == Some(&ready.id);
             if ours {
                 *overflowed = None;
             }
@@ -902,7 +917,7 @@ impl App {
         if !ours {
             return;
         }
-        let last = rewind_points(&ready.session)
+        let last = rewind_points(&ready.session())
             .await
             .ok()
             .and_then(|points| points.into_iter().next());
@@ -923,7 +938,7 @@ impl App {
         let Some(ready) = &self.ready else { return };
         let kept: BTreeSet<u32> = ready
             .exec
-            .processes(ready.session.id())
+            .processes(&ready.id)
             .iter()
             .map(|p| p.id)
             .collect();
@@ -962,7 +977,7 @@ impl App {
         else {
             return;
         };
-        if &session != ready.session.id() || !self.background.remove(&id) {
+        if session != ready.id || !self.background.remove(&id) {
             return;
         }
         let level = if code == 0 { Level::Info } else { Level::Warn };
@@ -1343,18 +1358,7 @@ impl App {
                     }
                     self.input.insert_newline();
                 } else {
-                    let text = self.text();
-                    if !text.trim().is_empty()
-                        && !text.trim_start().starts_with('/')
-                        && !self.can_send().await
-                    {
-                        return; // Keep the draft and cursor until it can actually be sent.
-                    }
-                    if !text.trim().is_empty() {
-                        self.input = composer();
-                        self.browsing = None;
-                        self.submit(text.trim().to_owned()).await;
-                    }
+                    self.submit_input().await;
                 }
             }
             // On an empty composer, ← → step through this session and its subagents, ↓ selects in the agents strip
@@ -1680,14 +1684,7 @@ impl App {
             &ready.skills,
             &ready.cwd,
         );
-        // An idle session continues on the agent with the server's tools; a working one gets them next session.
-        if !self.view.is_busy() && self.abort.is_none() {
-            let session = ready
-                .runtime
-                .session(&ready.agent, ready.session.id().clone());
-            self.events = Some(session.subscribe());
-            ready.session = session;
-        }
+        self.subscribe_when_ready();
     }
 
     async fn mcp_event(&mut self, event: McpEvent) {
@@ -1749,7 +1746,7 @@ impl App {
                 let stopped = self
                     .ready
                     .as_ref()
-                    .is_some_and(|ready| ready.exec.kill(ready.session.id(), id));
+                    .is_some_and(|ready| ready.exec.kill(&ready.id, id));
                 if stopped {
                     self.background.remove(&id);
                     self.view
@@ -1900,6 +1897,38 @@ impl App {
         }
     }
 
+    async fn submit_input(&mut self) {
+        let text = self.text().trim().to_owned();
+        let Some(first) = text.split_whitespace().next() else {
+            return;
+        };
+        // Built-in commands such as /sessions and /mcp stay interactive during startup.
+        if self.opening_workspace() && !is_command(first) {
+            if self.pending_message.is_some() {
+                self.view.notice(
+                    Level::Info,
+                    "A message is already waiting; this draft has not been sent",
+                );
+                return;
+            }
+            self.pending_message = Some((self.ready.as_ref().map(|r| r.id.clone()), text));
+            self.view.notice(
+                Level::Info,
+                "Waiting for MCP servers; your message will send when ready",
+            );
+        } else {
+            if !text.starts_with('/') && !self.can_send().await {
+                return;
+            }
+            self.input = composer();
+            self.browsing = None;
+            self.submit(text).await;
+            return;
+        }
+        self.input = composer();
+        self.browsing = None;
+    }
+
     async fn submit(&mut self, text: String) {
         if self.history.last() != Some(&text) {
             self.history.push(text.clone());
@@ -1908,6 +1937,34 @@ impl App {
             return self.command(&text).await;
         }
         self.send(text.clone(), text).await;
+    }
+
+    async fn send_pending(&mut self) {
+        if self.pending_message.is_none() || self.opening_workspace() {
+            return;
+        }
+        let Some((Some(id), text)) = self.pending_message.take() else {
+            return;
+        };
+        let ready = self.ready.as_ref().expect("workspace loaded");
+        if id != ready.id {
+            // The destination may be a fresh conversation with no history in the store yet.
+            if !self.show_session(id).await {
+                self.history.push(text);
+                self.view
+                    .notice(Level::Warn, "Message not sent; press Up to recall it");
+                return;
+            }
+        }
+        if self.can_send().await {
+            self.submit(text).await;
+        } else if self.text().is_empty() {
+            self.input.insert_str(text);
+        } else {
+            self.history.push(text);
+            self.view
+                .notice(Level::Info, "Message not sent; press Up to recall it");
+        }
     }
 
     fn activate(&mut self, method: Method, key: Option<String>) {
@@ -2081,7 +2138,7 @@ impl App {
         }
         if self.view.is_busy() {
             // Sent while the agent works: it reads it before its next step.
-            match ready.session.steer(text) {
+            match ready.session().steer(text) {
                 true => self
                     .view
                     .push(Item::User(format!("{shown}  (sent while working)"))),
@@ -2113,7 +2170,7 @@ impl App {
             return;
         };
         let id = session.id.clone();
-        let current = &id == ready.session.id();
+        let current = id == ready.id;
         // A background command can wake the current session while the picker is open.
         if current
             && (self.main_view_ref().is_busy()
@@ -2150,6 +2207,13 @@ impl App {
             return;
         }
         self.named.remove(&id);
+        if self
+            .pending_message
+            .as_ref()
+            .is_some_and(|(target, _)| target.as_ref() == Some(&id))
+        {
+            self.pending_message = None;
+        }
         self.sessions.remove(at);
         if current {
             self.resume_pick = None;
@@ -2172,8 +2236,14 @@ impl App {
     /// title, kept as the session's label for `/sessions`. Once a session, whether or not it works.
     fn name_session(&mut self, request: &str) {
         let Some(ready) = &self.ready else { return };
-        let session = ready.session.clone();
-        if session.status().label.is_some() || !self.named.insert(session.id().clone()) {
+        let session = ready.session();
+        if session.status().label.is_some()
+            || self
+                .sessions
+                .iter()
+                .any(|saved| saved.id == ready.id && saved.label.is_some())
+            || !self.named.insert(session.id().clone())
+        {
             return;
         }
         let titler = crate::agent::titler(&ready.models, &self.model, self.effort);
@@ -2208,7 +2278,7 @@ impl App {
     async fn prompt(&mut self, text: String) {
         self.pin().await;
         let Some(ready) = &self.ready else { return };
-        match ready.session.prompt(text).await {
+        match ready.session().prompt(text).await {
             Ok(turn) => {
                 self.abort = Some(turn.abort_handle());
                 // The screen follows the session's events; the turn's own result adds nothing to them.
@@ -2307,7 +2377,7 @@ impl App {
         }
         if command == "/kill" {
             match argument.parse::<u32>() {
-                Ok(id) if ready.exec.kill(ready.session.id(), id) => {
+                Ok(id) if ready.exec.kill(&ready.id, id) => {
                     self.background.remove(&id);
                     self.view
                         .notice(Level::Info, format!("stopped command {id}"));
@@ -2463,7 +2533,7 @@ impl App {
                 Ok(effort) => self.use_model(self.model.clone(), Some(effort)).await,
                 Err(error) => self.view.notice(Level::Warn, error),
             },
-            "/rewind" => match rewind_points(&ready.session).await {
+            "/rewind" => match rewind_points(&ready.session()).await {
                 Err(error) => self
                     .view
                     .notice(Level::Error, format!("could not read the session: {error}")),
@@ -2559,7 +2629,7 @@ impl App {
         let ready = self.ready.as_ref().expect("checked");
         let (subagents, session, prompt, name) = (
             ready.subagents.clone(),
-            ready.session.clone(),
+            ready.session(),
             task.to_owned(),
             agent.to_owned(),
         );
@@ -2644,10 +2714,10 @@ impl App {
             }
         }
         if restore != Restore::Code {
-            match ready.session.branch(point.parent.clone()).await {
+            match ready.session().branch(point.parent.clone()).await {
                 Ok(()) => {
                     // The transcript goes back too: what came after the message is gone from the screen.
-                    match ready.session.history().await {
+                    match ready.session().history().await {
                         Ok(history) => {
                             self.view.clear();
                             self.view.replay(&history);
@@ -2681,7 +2751,7 @@ impl App {
 
     fn new_session(&mut self) {
         let Some(ready) = &self.ready else { return };
-        let session = ready.runtime.session(&ready.agent, SessionId::new());
+        let id = SessionId::new();
         // It starts on the last model and effort chosen, which its first turn records.
         self.model = self
             .start_with
@@ -2692,11 +2762,8 @@ impl App {
         self.effort = fit_effort(&ready.models, &self.model, &[self.start_with.1]);
         self.forget_children();
         self.view.clear();
-        self.view.notice(
-            Level::Info,
-            format!("new session {}", session.id().as_str()),
-        );
-        self.switch(session);
+        self.view.notice(Level::Info, format!("new session {id}"));
+        self.switch(id);
     }
 
     async fn resume(&mut self, id: SessionId) {
@@ -2717,7 +2784,35 @@ impl App {
                 return;
             }
         }
-        let session = ready.runtime.session(&ready.agent, id);
+        self.show_session(id).await;
+    }
+
+    async fn show_session(&mut self, id: SessionId) -> bool {
+        let Some(ready) = &self.ready else {
+            return false;
+        };
+        if self.opening_workspace() {
+            use manifatura::Store;
+            match ready.store.load(&id).await {
+                Ok(entries) => {
+                    let (model, effort) = crate::agent::recorded_choice(&entries);
+                    if let Some(model) = model {
+                        self.model = qualified(&model);
+                    }
+                    self.effort = fit_effort(&ready.models, &self.model, &[effort, self.effort]);
+                    self.view.clear();
+                    self.view.replay(&manifatura::Entry::history(&entries));
+                    self.switch(id);
+                }
+                Err(error) => {
+                    self.view
+                        .notice(Level::Error, format!("Could not resume session: {error}"));
+                    return false;
+                }
+            }
+            return true;
+        }
+        let session = ready.runtime.session(&ready.agent, id.clone());
         match session.history().await {
             Ok(history) => {
                 self.forget_children();
@@ -2732,11 +2827,14 @@ impl App {
                     format!("Resumed {name} ({} messages)", history.len()),
                 );
                 self.adopt_choice(&session);
-                self.switch(session);
+                self.switch(id);
+                true
             }
-            Err(error) => self
-                .view
-                .notice(Level::Error, format!("Could not resume session: {error}")),
+            Err(error) => {
+                self.view
+                    .notice(Level::Error, format!("Could not resume session: {error}"));
+                false
+            }
         }
     }
 
@@ -2745,7 +2843,7 @@ impl App {
     async fn use_model(&mut self, model: String, effort: Option<Effort>) {
         let Some(ready) = &self.ready else { return };
         if model != self.model
-            && let Err(error) = ready.session.set_model(model.clone()).await
+            && let Err(error) = ready.session().set_model(model.clone()).await
         {
             self.view
                 .notice(Level::Error, format!("could not switch: {error}"));
@@ -2753,7 +2851,7 @@ impl App {
         }
         self.model = model;
         if let Some(effort) = effort.filter(|e| Some(*e) != self.effort) {
-            match ready.session.set_reasoning(effort).await {
+            match ready.session().set_reasoning(effort).await {
                 Ok(()) => self.effort = Some(effort),
                 Err(error) => self
                     .view
@@ -2800,14 +2898,15 @@ impl App {
         );
     }
 
-    fn switch(&mut self, session: Session) {
-        self.events = Some(session.subscribe());
+    fn switch(&mut self, id: SessionId) {
+        self.events = None;
         self.abort = None;
         self.context = None;
         self.background.clear();
         if let Some(ready) = &mut self.ready {
-            ready.session = session;
+            ready.select(id);
         }
+        self.subscribe_when_ready();
     }
 
     /// The current model's effort levels.
@@ -2859,7 +2958,10 @@ impl App {
             .as_ref()
             .map(|ready| crate::paths::save_verbosity(&ready.config_path, level.name()));
         // A turn under way is left as it is drawn; what comes next shows at the new level.
-        let redrawn = self.viewing.is_none() && !self.view.is_busy() && self.redraw().await;
+        let redrawn = !self.opening_workspace()
+            && self.viewing.is_none()
+            && !self.view.is_busy()
+            && self.redraw().await;
         let when = if redrawn { "" } else { " from here on" };
         self.view.notice(
             Level::Info,
@@ -2878,11 +2980,11 @@ impl App {
         let Some(ready) = &self.ready else {
             return false;
         };
-        let history = match ready.session.history_so_far().await {
+        let history = match ready.session().history_so_far().await {
             Ok(history) => history,
             Err(_) => return false,
         };
-        let mut calls = subagent_calls(ready, ready.session.id()).await;
+        let mut calls = subagent_calls(ready, &ready.id).await;
         let view = &mut self.view;
         view.clear();
         view.replay_with(&history, &mut calls);
@@ -2944,16 +3046,16 @@ impl App {
     /// (a flag, a model no longer on the plan), so it keeps them whatever the defaults are later.
     async fn pin(&mut self) {
         let Some(ready) = &self.ready else { return };
-        let status = ready.session.status();
+        let status = ready.session().status();
         if status.session_model.as_deref() != Some(self.model.as_str())
-            && let Err(error) = ready.session.set_model(self.model.clone()).await
+            && let Err(error) = ready.session().set_model(self.model.clone()).await
         {
             self.view
                 .notice(Level::Warn, format!("could not record the model: {error}"));
         }
         if let Some(effort) = self.effort
             && status.session_reasoning != Some(effort)
-            && let Err(error) = ready.session.set_reasoning(effort).await
+            && let Err(error) = ready.session().set_reasoning(effort).await
         {
             self.view
                 .notice(Level::Warn, format!("could not record the effort: {error}"));
@@ -2963,7 +3065,7 @@ impl App {
     /// The palette over everything (Ctrl-K), or narrowed to one kind of it.
     fn open_everything(&mut self, narrowed: Option<&str>) {
         let mut entries = Vec::new();
-        let current = self.ready.as_ref().map(|ready| ready.session.id().clone());
+        let current = self.ready.as_ref().map(|ready| ready.id.clone());
         for session in &self.sessions {
             let mut facts = ago(session.updated);
             if current.as_ref() == Some(&session.id) {
@@ -3041,7 +3143,7 @@ impl App {
             None => {}
         }
         if let Some(ready) = &self.ready {
-            rows.push(("session".into(), ready.session.id().as_str().to_owned()));
+            rows.push(("session".into(), ready.id.to_string()));
             rows.push(("sandbox".into(), ready.sandbox.clone()));
             for path in &ready.files {
                 rows.push(("instructions".into(), path.display().to_string()));
@@ -3099,6 +3201,114 @@ mod tests {
             let screen = term.backend().buffer();
             assert_eq!(screen[(left, 1)].symbol(), "╭");
             assert_eq!(screen[(right, 1)].symbol(), "╮");
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_startup_turn_uses_connected_tools_in_its_original_session() {
+        use crate::mcp::{Entry, Started, Status};
+        use manifatura::{
+            Agent, Runtime, Store, Tool, store::JsonlStore, testing::ScriptedProvider,
+        };
+        use serde_json::json;
+
+        for resumed in [false, true] {
+            for deferred in [false, true] {
+                let dir =
+                    std::env::temp_dir().join(format!("rho-startup-tools-{}", SessionId::new()));
+                let store = Arc::new(JsonlStore::new(dir.join("sessions")).unwrap());
+                let mut options = test_options();
+                options.model = Some("openai/custom-model".into());
+                options.rules.allow.push("mcp__lookup__*".into());
+                if resumed {
+                    let id = SessionId::new();
+                    Runtime::builder()
+                        .store(store.clone())
+                        .build()
+                        .session(&Agent::new("").name("rho"), id.clone())
+                        .set_label("Saved conversation")
+                        .await
+                        .unwrap();
+                    options.resume = Some(id.to_string());
+                }
+                let mut app = App::new(dir.clone(), &options);
+                let mut ready = crate::agent::prepare(
+                    dir.clone(),
+                    store.clone(),
+                    options,
+                    vec![
+                        ("lookup".into(), Entry::default()),
+                        ("slow".into(), Entry::default()),
+                    ],
+                    Ok(Connection::ApiKey {
+                        key: "unused".into(),
+                        environment: false,
+                    }),
+                )
+                .await
+                .unwrap();
+                let id = ready.id.clone();
+                let provider = if deferred {
+                    ScriptedProvider::new()
+                        .call("find_tools", json!({"query":"lookup"}))
+                        .call("run_tool", json!({"name":"lookup__read", "input":{}}))
+                } else {
+                    ScriptedProvider::new().call("lookup__read", json!({}))
+                }
+                .text("done");
+                ready.runtime = Runtime::builder()
+                    .store(store.clone())
+                    .env(ready.env.clone())
+                    .provider(provider.clone())
+                    .build();
+                // Only the conversation should call the scripted provider, not the background titler.
+                app.named.insert(id.clone());
+                app.input.insert_str("use lookup");
+                app.key(KeyEvent::from(KeyCode::Enter)).await;
+                app.ready(ready).await.unwrap();
+                let tool = Tool::new("lookup__read", "lookup")
+                    .run_json(json!({"type":"object"}), |_, _| async {
+                        Ok("lookup succeeded")
+                    })
+                    .with_remote_origin("lookup", "read")
+                    .with_deferred(deferred);
+                app.set_status("lookup", Status::Connected(Started { tools: vec![tool] }));
+                app.send_pending().await;
+                assert!(provider.requests().is_empty());
+                // Exercise both the unchanged first session and browsing away before delivery.
+                let other = if deferred {
+                    app.new_session();
+                    Some(app.ready.as_ref().unwrap().id.clone())
+                } else {
+                    None
+                };
+                app.set_status("slow", Status::Failed("timed out".into()));
+                app.send_pending().await;
+                app.send_pending().await;
+                let ready = app.ready.as_ref().unwrap();
+                assert_eq!(ready.id, id);
+                let history =
+                    tokio::time::timeout(Duration::from_secs(10), ready.session().history())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(
+                    history.iter().filter(|m| m.text() == "use lookup").count(),
+                    1
+                );
+                let requests = provider.requests();
+                assert_eq!(requests.len(), if deferred { 3 } else { 2 });
+                let offered = |name| requests[0].tools.iter().any(|t| t.name == name);
+                assert_eq!(offered("lookup__read"), !deferred);
+                assert_eq!(offered("find_tools") && offered("run_tool"), deferred);
+                assert!(requests.last().unwrap().messages.iter().flat_map(|m| &m.content).any(|c|
+                    matches!(c, manifatura::Content::ToolResult { output, is_error: false, .. } if output == "lookup succeeded")
+                ));
+                if let Some(other) = other {
+                    assert!(store.load(&other).await.unwrap().is_empty());
+                }
+                std::fs::remove_dir_all(dir).unwrap();
+            }
         }
     }
 
@@ -3169,7 +3379,7 @@ mod tests {
         assert!(app.resume_pick.is_some());
         app.resume_query = from_menu.to_string();
         app.key(enter).await;
-        assert_eq!(app.ready.as_ref().unwrap().session.id(), &from_menu);
+        assert_eq!(app.ready.as_ref().unwrap().id, from_menu);
 
         app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL))
             .await;
@@ -3178,7 +3388,7 @@ mod tests {
             app.key(KeyEvent::from(KeyCode::Char(ch))).await;
         }
         app.key(enter).await;
-        assert_eq!(app.ready.as_ref().unwrap().session.id(), &from_palette);
+        assert_eq!(app.ready.as_ref().unwrap().id, from_palette);
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
         let screen = |term: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
                       app: &mut App| {
@@ -3191,16 +3401,21 @@ mod tests {
 
         app.input.insert_str("/startup-review draft task");
         app.key(enter).await;
-        assert_eq!(app.text(), "/startup-review draft task");
+        assert!(app.text().is_empty());
         assert!(app.exploring.is_none());
 
         app.input = composer();
         app.input.insert_str("unfinished draft");
         app.key(KeyEvent::from(KeyCode::Left)).await;
-        let cursor = app.input.cursor();
         app.key(enter).await;
         assert_eq!(app.text(), "unfinished draft");
-        assert_eq!(app.input.cursor(), cursor);
+        assert_eq!(
+            app.pending_message,
+            Some((
+                Some(from_palette.clone()),
+                "/startup-review draft task".into()
+            ))
+        );
         assert!(app.abort.is_none());
         assert!(app.history.iter().all(|entry| entry != "unfinished draft"));
 
@@ -3213,9 +3428,7 @@ mod tests {
         app.initial_mcp_finished(done);
         assert!(!app.opening_workspace());
         assert!(app.can_send().await);
-        assert_eq!(app.ready.as_ref().unwrap().session.id(), &from_palette);
-        assert_eq!(app.text(), "unfinished draft");
-        assert_eq!(app.input.cursor(), cursor);
+        assert_eq!(app.ready.as_ref().unwrap().id, from_palette);
         assert!(app.abort.is_none());
         let after = screen(&mut term, &mut app);
         assert!(after.contains("saved question"));
@@ -3310,7 +3523,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loading_and_approval_preserve_the_composer() {
+    async fn startup_holds_one_message_and_approval_preserves_the_next_draft() {
         use ratatui::backend::TestBackend;
         use ratatui::{Terminal, TerminalOptions, Viewport};
 
@@ -3319,10 +3532,13 @@ mod tests {
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .await;
         assert_eq!(
-            app.text(),
-            "draft\nsecond line",
-            "nothing is sent before the agent is ready"
+            app.pending_message,
+            Some((None, "draft\nsecond line".into()))
         );
+        assert!(app.text().is_empty());
+        app.input(Input::Paste("another draft".into())).await;
+        app.key(KeyEvent::from(KeyCode::Enter)).await;
+        assert_eq!(app.text(), "another draft");
         assert!(app.history.is_empty());
 
         let input =
@@ -3359,7 +3575,7 @@ mod tests {
             answer: Answer::Allow,
         });
         assert!(app.asks.is_empty());
-        assert_eq!(app.text(), "draft\nsecond line");
+        assert_eq!(app.text(), "another draft");
     }
 
     #[tokio::test]
@@ -3927,7 +4143,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let current = prepared.session.clone();
+        let current = prepared.session();
         let child = SessionId::from(format!("{}.agent-child", current.id()).as_str());
         let other = SessionId::from("other-session");
         for id in [&child, &other] {
@@ -3951,7 +4167,7 @@ mod tests {
         app.key(delete).await;
         assert!(app.resume_delete);
         app.key(confirm).await;
-        assert_eq!(app.ready.as_ref().unwrap().session.id(), current.id());
+        assert_eq!(&app.ready.as_ref().unwrap().id, current.id());
         assert_eq!(app.resume_pick, Some(0));
         assert!(store.load(&other).await.unwrap().is_empty());
 
@@ -3966,20 +4182,20 @@ mod tests {
                 .any(|line| line.to_string().contains("A new session will start."))
         );
         app.key(KeyEvent::from(KeyCode::Esc)).await;
-        assert_eq!(app.ready.as_ref().unwrap().session.id(), current.id());
+        assert_eq!(&app.ready.as_ref().unwrap().id, current.id());
         assert!(!store.load(current.id()).await.unwrap().is_empty());
 
         app.key(delete).await;
         // A turn may start after the picker and confirmation were opened.
         app.abort = Some(Abort::new());
         app.key(confirm).await;
-        assert_eq!(app.ready.as_ref().unwrap().session.id(), current.id());
+        assert_eq!(&app.ready.as_ref().unwrap().id, current.id());
         assert!(!store.load(current.id()).await.unwrap().is_empty());
         app.abort = None;
 
         app.key(delete).await;
         app.key(confirm).await;
-        assert_ne!(app.ready.as_ref().unwrap().session.id(), current.id());
+        assert_ne!(&app.ready.as_ref().unwrap().id, current.id());
         assert_eq!(app.resume_pick, None);
         assert!(
             !app.view

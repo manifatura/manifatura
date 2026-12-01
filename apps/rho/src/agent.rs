@@ -94,7 +94,8 @@ pub(crate) struct Prepared {
     pub(crate) grants: crate::mcp::Grants,
     pub(crate) runtime: Runtime,
     pub(crate) agent: Agent,
-    pub(crate) session: Session,
+    pub(crate) id: SessionId,
+    session: Option<Session>,
     /// The session's conversation so far, when it was resumed.
     pub(crate) history: Vec<Message>,
     pub(crate) store: Arc<JsonlStore>,
@@ -133,6 +134,29 @@ pub(crate) struct Prepared {
     pub(crate) effort: Option<Effort>,
     pub(crate) connection: Connection,
     pub(crate) router: Router,
+}
+
+impl Prepared {
+    /// A local command can use a temporary handle during startup. Only the subscription
+    /// retains the actor for conversation turns, once its tool set is complete.
+    pub(crate) fn session(&self) -> Session {
+        self.session
+            .clone()
+            .unwrap_or_else(|| self.runtime.session(&self.agent, self.id.clone()))
+    }
+
+    pub(crate) fn subscribe(&mut self) -> tokio::sync::broadcast::Receiver<manifatura::Event> {
+        self.session
+            .get_or_insert_with(|| self.runtime.session(&self.agent, self.id.clone()))
+            .subscribe()
+    }
+
+    pub(crate) fn select(&mut self, id: SessionId) {
+        if self.id != id {
+            self.session.take();
+            self.id = id;
+        }
+    }
 }
 
 /// Builds the agent: its env, tools, instructions and hooks, the runtime, and the session to open.
@@ -185,11 +209,12 @@ pub(crate) async fn prepare(
     };
     // A new session is only written once it is used, so starting rho and quitting leaves nothing behind.
     let existed = known.iter().any(|s| s.id == id);
-    let (recorded_model, recorded_effort) = if existed {
-        recorded_choice(&store.load(&id).await?)
+    let entries = if existed {
+        store.load(&id).await?
     } else {
-        (None, None)
+        Vec::new()
     };
+    let (recorded_model, recorded_effort) = recorded_choice(&entries);
     let model = options
         .model
         .as_ref()
@@ -308,17 +333,13 @@ pub(crate) async fn prepare(
         .store(store.clone())
         .env(env.clone())
         .build();
-    let session = runtime.session(&agent, id);
-    let history = if existed {
-        session.history().await?
-    } else {
-        Vec::new()
-    };
+    let history = manifatura::Entry::history(&entries);
     Ok(Prepared {
         grants,
         runtime,
         agent,
-        session,
+        id,
+        session: None,
         history,
         store,
         files: files.iter().map(|file| file.path.clone()).collect(),
@@ -586,7 +607,7 @@ fn policy(
 }
 
 /// The model and effort a session last recorded, from its entries.
-fn recorded_choice(entries: &[manifatura::Entry]) -> (Option<String>, Option<Effort>) {
+pub(crate) fn recorded_choice(entries: &[manifatura::Entry]) -> (Option<String>, Option<Effort>) {
     let (mut model, mut effort) = (None, None);
     for entry in entries {
         if let manifatura::Record::ModelChange {

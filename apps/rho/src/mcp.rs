@@ -213,6 +213,17 @@ impl Server {
 /// Starts `name`, with its tokens when it was signed in to.
 /// Starts `entry`: a program in its sandbox, unless it says `sandbox = "off"`; a URL signed in with `tokens`.
 pub(crate) async fn connect(name: &str, entry: &Entry, tokens: &Tokens) -> Status {
+    // Bound the whole attempt, including OAuth discovery and tools/list after the handshake.
+    let seconds = entry.config.timeout.unwrap_or(120);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(seconds),
+        connect_and_list(name, entry, tokens),
+    )
+    .await
+    .unwrap_or_else(|_| Status::Failed(format!("mcp {name}: startup timed out after {seconds}s")))
+}
+
+async fn connect_and_list(name: &str, entry: &Entry, tokens: &Tokens) -> Status {
     let config = entry.config.clone();
     let program = config.command.is_some() && config.url.is_none();
     if program && entry.jail.sandbox != Confine::Off {

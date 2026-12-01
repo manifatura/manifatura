@@ -156,7 +156,7 @@ impl App {
         let mut commands = self
             .ready
             .as_ref()
-            .map(|ready| ready.exec.processes(ready.session.id()))
+            .map(|ready| ready.exec.processes(&ready.id))
             .unwrap_or_default();
         commands.sort_by_key(|p| std::cmp::Reverse(p.started));
         let (running, exited): (Vec<_>, Vec<_>) =
@@ -525,7 +525,7 @@ impl App {
         }
         let Some(ready) = &self.ready else { return };
         let session = match target {
-            None => ready.session.clone(),
+            None => ready.session(),
             Some(i) => ready
                 .runtime
                 .session(&ready.agent, self.children[i].id.clone()),
@@ -566,7 +566,7 @@ impl App {
                     self.stashed = Some(main);
                 }
                 // On a wide screen the session stays beside the subagent: its conversation again, for the left.
-                if let Ok(history) = ready.session.history_so_far().await
+                if let Ok(history) = ready.session().history_so_far().await
                     && let Some(main) = self.stashed.as_mut()
                 {
                     main.clear();
