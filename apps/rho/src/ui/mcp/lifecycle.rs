@@ -3,7 +3,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::task::{AbortHandle, Id, JoinError};
 
-use super::Outcome;
+use super::{Outcome, Scope};
 use crate::ui::view::{Item, Level};
 use crate::ui::{App, listing};
 
@@ -59,34 +59,63 @@ impl App {
             }
             Outcome::Reconnect(name) => self.reconnect(&name),
             Outcome::SignIn(name) => self.mcp_sign_in(&name).await,
-            Outcome::Disable(name, off) => {
-                let path = match &self.ready {
-                    Some(ready) => ready.config_path.clone(),
-                    None => return,
-                };
-                if let Err(error) = crate::paths::set_mcp_disabled(&path, &name, off) {
-                    self.view.notice(Level::Error, format!("{error:#}"));
-                    return;
-                }
-                if off {
-                    self.cancel_initial_mcp(&name);
-                    if let Some(task) = self.reconnecting_servers.remove(&name) {
-                        task.abort();
-                    }
-                    self.set_status(&name, crate::mcp::Status::Disabled);
-                    self.view.push(Item::Record {
-                        kind: "mcp".into(),
-                        text: format!("{name} · off"),
-                        note: "until it's turned on".into(),
-                    });
-                } else {
-                    if let Some(server) = self.server_mut(&name) {
-                        server.disabled = false;
-                    }
-                    self.reconnect(&name);
-                }
-            }
+            Outcome::Disable(name, scope, off) => self.set_mcp_disabled(&name, scope, off),
         }
+    }
+
+    fn set_mcp_disabled(&mut self, name: &str, scope: Scope, off: bool) {
+        let Some(ready) = &self.ready else { return };
+        let Some(server) = self.server(name) else {
+            return;
+        };
+        let before = server.availability;
+        let Some(after) = scope.change(before, off) else {
+            return;
+        };
+        let saved = match scope {
+            Scope::Workspace => {
+                let config = ready
+                    .config_path
+                    .parent()
+                    .expect("config path has a parent");
+                crate::paths::McpOverrides::new(config, &ready.cwd)
+                    .and_then(|settings| settings.set_disabled(name, off))
+            }
+            Scope::Global => crate::paths::set_mcp_disabled(&ready.config_path, name, off)
+                .and_then(|found| {
+                    anyhow::ensure!(
+                        found,
+                        "no MCP server {name} in {}",
+                        ready.config_path.display()
+                    );
+                    Ok(())
+                }),
+        };
+        if let Err(error) = saved {
+            self.view.notice(Level::Error, format!("{error:#}"));
+            return;
+        }
+        if let Some(server) = self.server_mut(name) {
+            server.availability = after;
+        }
+        if before.enabled() && !after.enabled() {
+            self.cancel_initial_mcp(name);
+            if let Some(task) = self.reconnecting_servers.remove(name) {
+                task.abort();
+            }
+            self.set_status(name, crate::mcp::Status::Disabled);
+        } else if !before.enabled() && after.enabled() {
+            self.reconnect(name);
+        }
+        self.view.push(Item::Record {
+            kind: "mcp".into(),
+            text: format!("{name} · {}", after.label()),
+            note: match scope {
+                Scope::Workspace => "workspace setting",
+                Scope::Global => "global setting",
+            }
+            .into(),
+        });
     }
 
     pub(in crate::ui) fn server(&self, name: &str) -> Option<&crate::mcp::Server> {
@@ -108,7 +137,10 @@ impl App {
     /// Starts enabled servers alongside local preparation, without waiting for either here.
     pub(in crate::ui) fn start_mcp(&mut self, entries: &[(String, crate::mcp::Entry)]) {
         let tokens = crate::mcp::tokens();
-        for (name, entry) in entries.iter().filter(|(_, entry)| !entry.disabled) {
+        for (name, entry) in entries
+            .iter()
+            .filter(|(_, entry)| entry.availability.enabled())
+        {
             let (server, entry, tokens) = (name.clone(), entry.clone(), tokens.clone());
             let task = self
                 .opening_mcp
@@ -156,12 +188,15 @@ impl App {
 
     /// Starts `name` again, in the background; [`McpEvent::Started`] reports where it stands.
     fn reconnect(&mut self, name: &str) {
-        let Some(server) = self.server(name).filter(|server| !server.disabled) else {
+        let Some(server) = self
+            .server(name)
+            .filter(|server| server.availability.enabled())
+        else {
             return;
         };
         let entry = crate::mcp::Entry {
             config: server.config.clone(),
-            disabled: false,
+            availability: server.availability,
             jail: server.jail.clone(),
         };
         self.set_status(name, crate::mcp::Status::Starting);
@@ -180,7 +215,10 @@ impl App {
 
     /// Opens the sign-in to `name` in the browser; the address it ends on may also be pasted in the composer.
     async fn mcp_sign_in(&mut self, name: &str) {
-        let Some(server) = self.server(name) else {
+        let Some(server) = self
+            .server(name)
+            .filter(|server| server.availability.enabled())
+        else {
             return;
         };
         let config = server.config.clone();
@@ -257,9 +295,6 @@ impl App {
         let Some(server) = ready.servers.iter_mut().find(|s| s.name == name) else {
             return;
         };
-        if matches!(status, crate::mcp::Status::Disabled) {
-            server.disabled = true;
-        }
         ready.mcp_connections.update(name, &status);
         server.status = status;
         let tools = match &server.status {

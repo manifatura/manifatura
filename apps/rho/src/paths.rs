@@ -13,7 +13,16 @@ use manifatura::skills::Visibility;
 use serde::Deserialize;
 use toml_edit::{Array, DocumentMut, Item, Table};
 
-pub(crate) use self::mcp::{NewServer, add_mcp, remove_mcp, set_mcp_disabled};
+pub(crate) use self::mcp::{McpOverrides, NewServer, add_mcp, remove_mcp, set_mcp_disabled};
+
+/// The identity of an opened folder after canonicalization.
+pub(crate) fn workspace_key(canonical: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{:x}",
+        Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+    )
+}
 
 /// A project's own config: rules (ask and deny only) and skill visibility.
 pub(crate) const PROJECT_CONFIG: &str = ".rho/config.toml";
@@ -539,13 +548,21 @@ args = ["-y", "server-filesystem"]
         assert_eq!(config.mcp["fs"].config.env["ROOT"], ".");
 
         assert!(set_mcp_disabled(&path, "fs", true).unwrap());
-        assert!(parse::<Config>(&path).unwrap().mcp["fs"].disabled);
+        assert!(
+            parse::<Config>(&path).unwrap().mcp["fs"]
+                .availability
+                .global_disabled
+        );
         // A program runs sandboxed unless it says otherwise; rho's keys stay out of ServerConfig.
         let fs = &parse::<Config>(&path).unwrap().mcp["fs"];
         assert_eq!(fs.jail, crate::mcp::Jail::default());
         assert!(fs.config.command.is_some());
         assert!(set_mcp_disabled(&path, "fs", false).unwrap());
-        assert!(!parse::<Config>(&path).unwrap().mcp["fs"].disabled);
+        assert!(
+            !parse::<Config>(&path).unwrap().mcp["fs"]
+                .availability
+                .global_disabled
+        );
         // `disabled` is rho's; anything else unknown is still refused, as manifatura's config refuses it.
         assert!(toml::from_str::<Config>("[mcp.x]\nurl = \"https://x\"\nbogus = 1\n").is_err());
         assert!(

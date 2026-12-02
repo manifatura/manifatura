@@ -1,7 +1,6 @@
 //! The `/mcp` list, in the palette: every server in the config and where it stands. Typing searches. Enter does
-//! what the selected server needs: lists a connected server's tools, signs in to one that asks, starts a failed or
-//! disabled one again. ←→ turn a server off or on (saved in `config.toml`), Ctrl-R reconnects it, Esc clears the
-//! search, then closes.
+//! what the selected server needs. Tab switches between workspace and global settings; ← turns a server off
+//! and → turns it on in that scope. Ctrl-R reconnects it; Esc clears the search, then closes.
 
 pub(super) mod lifecycle;
 
@@ -13,7 +12,33 @@ use unicode_width::UnicodeWidthStr;
 use super::palette;
 use super::theme::{error, ok, warn};
 use super::view::dim;
-use crate::mcp::{Server, Status};
+use crate::mcp::{Availability, Server, Status};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Scope {
+    #[default]
+    Workspace,
+    Global,
+}
+
+impl Scope {
+    pub(super) fn change(
+        self,
+        mut availability: Availability,
+        disabled: bool,
+    ) -> Option<Availability> {
+        let setting = match self {
+            Self::Workspace if availability.global_disabled => return None,
+            Self::Workspace => &mut availability.workspace_disabled,
+            Self::Global => &mut availability.global_disabled,
+        };
+        if *setting == disabled {
+            return None;
+        }
+        *setting = disabled;
+        Some(availability)
+    }
+}
 
 /// What a key asked for, by server name.
 #[derive(Debug, PartialEq, Eq)]
@@ -24,7 +49,7 @@ pub(crate) enum Outcome {
     SignIn(String),
     Reconnect(String),
     /// Turn it off (`true`) or on, and save that.
-    Disable(String, bool),
+    Disable(String, Scope, bool),
 }
 
 #[derive(Default)]
@@ -32,6 +57,7 @@ pub(crate) struct McpPicker {
     /// The selected row, among the servers the search matches.
     selected: usize,
     query: String,
+    scope: Scope,
 }
 
 /// The mark and the words for where a server stands.
@@ -70,19 +96,26 @@ pub(crate) fn state(server: &Server) -> (&'static str, Style, String) {
         Status::Failed(problem) => {
             format!("failed: {}", problem.lines().next().unwrap_or_default())
         }
+        Status::Disabled => server.availability.label().into(),
         _ => label.into(),
     };
     (mark, style, words)
 }
 
 /// What Enter does for `server`, in the hint and in [`McpPicker::key`].
-fn enter(server: &Server) -> Option<(&'static str, Outcome)> {
+fn enter(server: &Server, scope: Scope) -> Option<(&'static str, Outcome)> {
     let name = server.name.clone();
     match &server.status {
         Status::Connected(_) => Some(("tools", Outcome::Tools(name))),
         Status::NeedsSignIn => Some(("sign in", Outcome::SignIn(name))),
         Status::Failed(_) => Some(("retry", Outcome::Reconnect(name))),
-        Status::Disabled => Some(("turn on", Outcome::Disable(name, false))),
+        Status::Disabled => scope.change(server.availability, false).map(|_| {
+            let label = match scope {
+                Scope::Workspace => "on here",
+                Scope::Global => "enable globally",
+            };
+            (label, Outcome::Disable(name, scope, false))
+        }),
         Status::Starting => None,
     }
 }
@@ -123,11 +156,18 @@ impl McpPicker {
             KeyCode::Down => {
                 self.selected = (self.selected + 1).min(found.len().saturating_sub(1));
             }
-            KeyCode::Enter => return selected.and_then(enter).map(|(_, outcome)| outcome),
+            KeyCode::Tab if key.kind == KeyEventKind::Press => {
+                self.scope = match self.scope {
+                    Scope::Workspace => Scope::Global,
+                    Scope::Global => Scope::Workspace,
+                };
+            }
+            KeyCode::Enter => return selected.and_then(|s| enter(s, self.scope)).map(|(_, o)| o),
             KeyCode::Left | KeyCode::Right => {
                 let server = selected?;
-                let off = !matches!(server.status, Status::Disabled);
-                return Some(Outcome::Disable(server.name.clone(), off));
+                let off = key.code == KeyCode::Left;
+                self.scope.change(server.availability, off)?;
+                return Some(Outcome::Disable(server.name.clone(), self.scope, off));
             }
             _ => {
                 if palette::typed(&mut self.query, &key) {
@@ -159,8 +199,9 @@ impl McpPicker {
             .max()
             .unwrap_or(0)
             .max(7);
-        // Name and status first; reserve the mark, gaps and enabled toggle on every row.
-        let room = width.saturating_sub(4 + name_width + 2 + 11 + 2 + 7 + 1);
+        // Name and status first; reserve the mark, gaps and availability on every row.
+        let availability_width = "Off globally".width();
+        let room = width.saturating_sub(4 + name_width + 2 + 11 + 2 + availability_width + 1);
         let count_width = servers
             .iter()
             .map(|s| s.tools().len())
@@ -197,25 +238,17 @@ impl McpPicker {
             "SERVER",
             name_width,
             &Line::from(labels).to_string(),
-            "ENABLED",
+            "AVAILABILITY",
             width,
         );
         let rows: Vec<palette::Row> = found
             .iter()
-            .enumerate()
-            .map(|(at, (i, hits))| {
+            .map(|(i, hits)| {
                 let server = &servers[*i];
                 let (mark, mark_style, label) = status(server);
                 let count = match &server.status {
                     Status::Connected(started) => started.tools.len().to_string(),
                     _ => String::new(),
-                };
-                let on = !matches!(server.status, Status::Disabled);
-                let facts = match (at == selected, on) {
-                    (true, true) => "‹ on ›",
-                    (true, false) => "‹ off ›",
-                    (false, true) => "  on  ",
-                    (false, false) => "  off  ",
                 };
                 palette::Row {
                     mark: Some(Span::styled(mark, mark_style)),
@@ -232,7 +265,7 @@ impl McpPicker {
                         mark_style,
                         unsandboxed(server),
                     ),
-                    facts: format!("{facts:>7}"),
+                    facts: format!("{:>availability_width$}", server.availability.label()),
                     ..palette::Row::default()
                 }
             })
@@ -269,17 +302,28 @@ impl McpPicker {
             };
             detail.push(hint);
         }
-        let enter_word = chosen.and_then(enter).map_or("", |(what, _)| what);
-        let keys = [
-            ("↑↓", "move"),
-            ("←→", "on/off"),
-            ("Enter", enter_word),
-            ("Ctrl-R", "reconnect"),
-            ("Esc", "close"),
-        ];
-        let keys: Vec<(&str, &str)> = keys.into_iter().filter(|(_, w)| !w.is_empty()).collect();
+        let enter_word = chosen
+            .and_then(|s| enter(s, self.scope))
+            .map_or("", |(what, _)| what);
+        let (scope, other) = match self.scope {
+            Scope::Workspace => ("Workspace", "Global"),
+            Scope::Global => ("Global", "Workspace"),
+        };
+        let mut keys = vec![("Tab", other)];
+        match self.scope {
+            Scope::Workspace if chosen.is_some_and(|s| s.availability.global_disabled) => {
+                keys.push(("Off globally:", "enable globally first"));
+            }
+            Scope::Workspace => keys.extend([("←", "Off here"), ("→", "On here")]),
+            Scope::Global => keys.extend([("←", "Off everywhere"), ("→", "Enable globally")]),
+        }
+        if !enter_word.is_empty() {
+            keys.push(("Enter", enter_word));
+        }
+        keys.extend([("Ctrl-R", "reconnect"), ("Esc", "close")]);
+        let title = format!("servers · {scope}");
         palette::List {
-            scope: "servers",
+            scope: &title,
             query: &self.query,
             searches: true,
             reach: format!("{connected} of {} connected", servers.len()),
@@ -319,7 +363,10 @@ mod tests {
         Server {
             name: name.into(),
             config: ServerConfig::http(format!("https://{name}.example/mcp")),
-            disabled: matches!(status, Status::Disabled),
+            availability: Availability {
+                global_disabled: matches!(status, Status::Disabled),
+                ..Availability::default()
+            },
             jail: crate::mcp::Jail::default(),
             status,
         }
@@ -373,14 +420,14 @@ mod tests {
             picker.query = "外".into();
             let filtered = rows(&picker, width);
             assert_eq!(filtered[1], wide[1]);
-            assert_eq!(column(&filtered[2], "on "), column(&wide[3], "on "));
+            assert_eq!(column(&filtered[2], "On"), column(&wide[3], "On"));
             assert_eq!(column(&filtered[2], "remote"), column(&wide[3], "remote"));
             picker.query.clear();
         }
         let narrow = rows(&picker, 74);
         assert!(!narrow[1].contains("TARGET"));
-        assert!(narrow[1].contains("ENABLED"));
-        assert!(narrow[2].contains("connected") && narrow[2].contains("‹ on ›"));
+        assert!(narrow[1].contains("AVAILABILITY"));
+        assert!(narrow[2].contains("connected") && narrow[2].contains("On"));
         assert!(
             narrow
                 .iter()
@@ -389,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_does_what_each_server_needs_and_space_turns_it_off_or_on() {
+    fn enter_keeps_the_servers_primary_action() {
         let servers = servers();
         let mut picker = McpPicker::default();
         let key = |code| KeyEvent::from(code);
@@ -412,7 +459,7 @@ mod tests {
             "{rows:?}"
         );
         assert!(
-            rows[5].contains("○ old") && rows[5].contains("disabled"),
+            rows[5].contains("○ old") && rows[5].contains("Off globally"),
             "{rows:?}"
         );
         assert!(rows.last().unwrap().contains("Enter tools"), "{rows:?}");
@@ -426,7 +473,7 @@ mod tests {
             Some(Outcome::Tools("exa".into())),
             Some(Outcome::SignIn("linear".into())),
             Some(Outcome::Reconnect("broken".into())),
-            Some(Outcome::Disable("old".into(), false)),
+            None,
         ];
         for (at, want) in expected.into_iter().enumerate() {
             if at > 0 {
@@ -443,8 +490,8 @@ mod tests {
             .collect();
         assert!(rows.iter().any(|r| r.contains("second line")), "{rows:?}");
         assert_eq!(
-            picker.key(key(KeyCode::Right), &servers),
-            Some(Outcome::Disable("broken".into(), true))
+            picker.key(key(KeyCode::Left), &servers),
+            Some(Outcome::Disable("broken".into(), Scope::Workspace, true))
         );
         assert_eq!(
             picker.key(
@@ -457,5 +504,48 @@ mod tests {
             picker.key(key(KeyCode::Esc), &servers),
             Some(Outcome::Close)
         );
+    }
+
+    #[test]
+    fn arrows_set_values_in_the_selected_scope() {
+        let mut servers = servers();
+        let mut picker = McpPicker::default();
+        let key = KeyEvent::from;
+        picker.key(key(KeyCode::Char('l')), &servers);
+        picker.key(key(KeyCode::Char('i')), &servers);
+        assert_eq!(picker.key(key(KeyCode::Right), &servers), None);
+        assert_eq!(
+            picker.key(key(KeyCode::Left), &servers),
+            Some(Outcome::Disable("linear".into(), Scope::Workspace, true))
+        );
+        servers[1].availability.workspace_disabled = true;
+        servers[1].status = Status::Disabled;
+        assert_eq!(picker.key(key(KeyCode::Left), &servers), None);
+        assert_eq!(
+            picker.key(key(KeyCode::Right), &servers),
+            Some(Outcome::Disable("linear".into(), Scope::Workspace, false))
+        );
+        assert_eq!(picker.key(key(KeyCode::Tab), &servers), None);
+        assert_eq!(picker.query, "li");
+        assert_eq!(
+            picker.key(key(KeyCode::Left), &servers),
+            Some(Outcome::Disable("linear".into(), Scope::Global, true))
+        );
+        servers[1].availability.global_disabled = true;
+        let expected = Availability {
+            global_disabled: false,
+            workspace_disabled: true,
+        };
+        assert_eq!(
+            Scope::Global.change(servers[1].availability, false),
+            Some(expected)
+        );
+        assert_eq!(
+            picker.key(key(KeyCode::Right), &servers),
+            Some(Outcome::Disable("linear".into(), Scope::Global, false))
+        );
+        picker.key(key(KeyCode::Tab), &servers);
+        assert_eq!(picker.key(key(KeyCode::Right), &servers), None);
+        assert_eq!(picker.key(key(KeyCode::Left), &servers), None);
     }
 }

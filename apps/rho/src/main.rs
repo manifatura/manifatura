@@ -136,7 +136,13 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
         skill_dirs: config.skill_dirs,
         notices,
     };
-    let mcp: Vec<_> = config.mcp.into_iter().collect();
+    let mut mcp: Vec<_> = config.mcp.into_iter().collect();
+    if !mcp.is_empty() {
+        let overrides = paths::McpOverrides::new(&paths::config_dir(), &cwd)?;
+        for (name, entry) in &mut mcp {
+            overrides.apply(name, entry)?;
+        }
+    }
     let (sink, mut logs) = ui::logs::channel();
     start_logging(cli.logs, sink);
     let start = ui::Start {

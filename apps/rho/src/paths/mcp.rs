@@ -1,12 +1,65 @@
-//! Edits MCP server entries in Rho's TOML config.
+//! Edits MCP server entries and user-owned workspace overrides.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 use toml_edit::{Array, DocumentMut, Item, Table};
 
 use super::edit;
+
+/// Each disabled server has its own empty file so independent changes don't overwrite one another.
+pub(crate) struct McpOverrides(PathBuf);
+
+impl McpOverrides {
+    pub(crate) fn new(config: &Path, workspace: &Path) -> Result<Self> {
+        let canonical = workspace
+            .canonicalize()
+            .with_context(|| format!("resolving workspace {}", workspace.display()))?;
+        Ok(Self(
+            config
+                .join("workspace-mcp")
+                .join(super::workspace_key(&canonical)),
+        ))
+    }
+
+    fn marker(&self, name: &str) -> PathBuf {
+        self.0
+            .join(format!("{:x}", Sha256::digest(name.as_bytes())))
+    }
+
+    pub(crate) fn disabled(&self, name: &str) -> Result<bool> {
+        self.marker(name)
+            .try_exists()
+            .with_context(|| format!("reading workspace MCP setting for {name}"))
+    }
+
+    pub(crate) fn apply(&self, name: &str, entry: &mut crate::mcp::Entry) -> Result<()> {
+        entry.availability.workspace_disabled = self.disabled(name)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_disabled(&self, name: &str, disabled: bool) -> Result<()> {
+        let result = if disabled {
+            fs::create_dir_all(&self.0)
+                .with_context(|| format!("creating {}", self.0.display()))?;
+            match fs::File::create_new(self.marker(name)) {
+                Ok(_) => Ok(()),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+                Err(error) => Err(error),
+            }
+        } else {
+            fs::remove_file(self.marker(name)).or_else(|error| match error.kind() {
+                ErrorKind::NotFound => Ok(()),
+                _ => Err(error),
+            })
+        };
+        result.with_context(|| format!("saving workspace MCP setting for {name}"))
+    }
+}
 
 /// An MCP server as `rho mcp add` writes it under `[mcp.<name>]`.
 #[derive(Debug, Default)]
@@ -107,4 +160,49 @@ pub(crate) fn set_mcp_disabled(path: &Path, name: &str, disabled: bool) -> Resul
         }
         Ok(true)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::{self, Entry, Status};
+
+    #[tokio::test]
+    async fn workspace_mcp_overrides_persist_and_skip_connections() {
+        let root = std::env::temp_dir().join(format!(
+            "rho-mcp-overrides-{}",
+            manifatura::SessionId::new()
+        ));
+        let config = root.join("config");
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let open = |workspace: &Path| McpOverrides::new(&config, workspace).unwrap();
+        let first = open(&a);
+        assert!(!first.disabled("one").unwrap());
+        first.set_disabled("one", true).unwrap();
+        first.set_disabled("one", true).unwrap();
+        first.set_disabled("two", true).unwrap();
+
+        let reopened = open(&a.join("."));
+        let other = open(&b);
+        let mut entry = Entry::default();
+        other.apply("one", &mut entry).unwrap();
+        assert!(entry.availability.enabled());
+        reopened.apply("one", &mut entry).unwrap();
+        assert_eq!(entry.availability.label(), "Off here");
+        entry.availability.global_disabled = true;
+        assert_eq!(entry.availability.label(), "Off globally");
+        entry.availability.global_disabled = false;
+        let servers = mcp::start(vec![("one".into(), entry)]).await;
+        // The default entry has no endpoint or command; a probe would fail rather than return Disabled.
+        assert!(matches!(servers[0].status, Status::Disabled));
+
+        reopened.set_disabled("one", false).unwrap();
+        reopened.set_disabled("one", false).unwrap();
+        assert!(!first.disabled("one").unwrap());
+        assert!(first.disabled("two").unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

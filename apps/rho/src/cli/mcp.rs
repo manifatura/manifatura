@@ -43,7 +43,7 @@ pub(crate) enum Mcp {
         #[arg(last = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
-    /// Every server, started to see where it stands.
+    /// Every server, probing only those enabled in this workspace.
     #[command(alias = "ls")]
     List,
     /// One server's settings, and whether it is signed in.
@@ -55,10 +55,20 @@ pub(crate) enum Mcp {
     Login { name: String },
     /// Forget a server's sign-in.
     Logout { name: String },
-    /// Start a server again with the others.
-    Enable { name: String },
-    /// Keep a server in the config without starting it.
-    Disable { name: String },
+    /// Enable a server globally, or clear this workspace's override.
+    Enable {
+        name: String,
+        /// Change only the workspace at the current directory.
+        #[arg(long)]
+        workspace: bool,
+    },
+    /// Disable a server globally or in this workspace.
+    Disable {
+        name: String,
+        /// Change only the workspace at the current directory.
+        #[arg(long)]
+        workspace: bool,
+    },
 }
 
 /// `KEY=VALUE` pairs.
@@ -96,8 +106,18 @@ fn server(name: &str) -> Result<mcp::Entry> {
     })
 }
 
+fn overrides() -> Result<paths::McpOverrides> {
+    paths::McpOverrides::new(&paths::config_dir(), &std::env::current_dir()?)
+}
+
+fn workspace_server(name: &str) -> Result<mcp::Entry> {
+    let mut entry = server(name)?;
+    overrides()?.apply(name, &mut entry)?;
+    Ok(entry)
+}
+
 /// One line on where a server stands.
-fn describe(name: &str, status: &Status) -> (char, String) {
+fn describe(name: &str, availability: mcp::Availability, status: &Status) -> (char, String) {
     match status {
         Status::Connected(started) => {
             let n = started.tools.len();
@@ -111,7 +131,7 @@ fn describe(name: &str, status: &Status) -> (char, String) {
             '✗',
             format!("failed: {}", problem.lines().next().unwrap_or_default()),
         ),
-        Status::Disabled => ('○', "disabled: rho mcp enable to start it".into()),
+        Status::Disabled => ('○', availability.label().into()),
         Status::Starting => ('…', "starting".into()),
     }
 }
@@ -173,18 +193,18 @@ pub(crate) async fn run(command: Mcp) -> Result<()> {
                 );
             }
             println!("Added {name} to {}.", path.display());
-            let entry = server(&name)?;
+            let entry = workspace_server(&name)?;
             let config = entry.config.clone();
             match mcp::connect(&name, &entry, &mcp::tokens()).await {
                 Status::NeedsSignIn if std::io::stdin().is_terminal() => {
                     println!("{name} asks you to sign in.");
                     sign_in_to(&name, &config).await?;
-                    let (mark, text) =
-                        describe(&name, &mcp::connect(&name, &entry, &mcp::tokens()).await);
+                    let status = mcp::connect(&name, &entry, &mcp::tokens()).await;
+                    let (mark, text) = describe(&name, entry.availability, &status);
                     println!("{mark} {name}: {text}");
                 }
                 status => {
-                    let (mark, text) = describe(&name, &status);
+                    let (mark, text) = describe(&name, entry.availability, &status);
                     println!("{mark} {name}: {text}");
                 }
             }
@@ -198,7 +218,12 @@ pub(crate) async fn run(command: Mcp) -> Result<()> {
                 );
                 return Ok(());
             }
-            let servers = mcp::start(config.mcp.into_iter().collect()).await;
+            let settings = overrides()?;
+            let mut entries: Vec<_> = config.mcp.into_iter().collect();
+            for (name, entry) in &mut entries {
+                settings.apply(name, entry)?;
+            }
+            let servers = mcp::start(entries).await;
             let width = servers
                 .iter()
                 .map(|s| s.name.chars().count())
@@ -210,14 +235,14 @@ pub(crate) async fn run(command: Mcp) -> Result<()> {
                 .max()
                 .unwrap_or(0);
             for server in &servers {
-                let (mark, text) = describe(&server.name, &server.status);
+                let (mark, text) = describe(&server.name, server.availability, &server.status);
                 let shown = crate::ui::clip(&server.target(), 40);
                 println!("{mark} {:<width$}  {shown:<target$}  {text}", server.name);
             }
             Ok(())
         }
         Mcp::Get { name } => {
-            let entry = server(&name)?;
+            let entry = workspace_server(&name)?;
             let config = &entry.config;
             println!("{name}");
             if let Some(url) = &config.url {
@@ -261,9 +286,7 @@ pub(crate) async fn run(command: Mcp) -> Result<()> {
             if config.url.is_none() {
                 println!("  runs: {}", entry.jail.describe());
             }
-            if entry.disabled {
-                println!("  disabled");
-            }
+            println!("  availability: {}", entry.availability.label());
             println!("  in {}", path.display());
             Ok(())
         }
@@ -279,9 +302,16 @@ pub(crate) async fn run(command: Mcp) -> Result<()> {
             Ok(())
         }
         Mcp::Login { name } => {
-            let entry = server(&name)?;
+            let entry = workspace_server(&name)?;
+            if !entry.availability.enabled() {
+                bail!(
+                    "{name}: {}. Enable it before signing in.",
+                    entry.availability.label()
+                );
+            }
             sign_in_to(&name, &entry.config).await?;
-            let (mark, text) = describe(&name, &mcp::connect(&name, &entry, &mcp::tokens()).await);
+            let status = mcp::connect(&name, &entry, &mcp::tokens()).await;
+            let (mark, text) = describe(&name, entry.availability, &status);
             println!("{mark} {name}: {text}");
             Ok(())
         }
@@ -298,19 +328,31 @@ pub(crate) async fn run(command: Mcp) -> Result<()> {
             }
             Ok(())
         }
-        Mcp::Enable { name } => set_disabled(&path, &name, false),
-        Mcp::Disable { name } => set_disabled(&path, &name, true),
+        Mcp::Enable { name, workspace } => set_disabled(&path, &name, workspace, false),
+        Mcp::Disable { name, workspace } => set_disabled(&path, &name, workspace, true),
     }
 }
 
-fn set_disabled(path: &std::path::Path, name: &str, disabled: bool) -> Result<()> {
+fn set_disabled(path: &std::path::Path, name: &str, workspace: bool, disabled: bool) -> Result<()> {
+    if workspace {
+        if server(name)?.availability.global_disabled {
+            bail!("{name}: Off globally. Use `rho mcp enable {name}` to enable it globally first.");
+        }
+        overrides()?.set_disabled(name, disabled)?;
+        if disabled {
+            println!("Disabled {name} in this workspace.");
+        } else {
+            println!("Enabled {name} in this workspace.");
+        }
+        return Ok(());
+    }
     if !paths::set_mcp_disabled(path, name, disabled)? {
         bail!("no MCP server {name} in {}", path.display());
     }
     if disabled {
-        println!("Disabled {name}: rho starts without it.");
+        println!("Disabled {name} globally.");
     } else {
-        println!("Enabled {name}: rho starts it again.");
+        println!("Enabled {name} globally; workspace overrides still apply.");
     }
     Ok(())
 }
@@ -331,6 +373,30 @@ mod tests {
 
     use super::Mcp;
     use crate::{Cli, Command};
+
+    #[test]
+    fn workspace_scope_is_opt_in() {
+        let cli = Cli::try_parse_from(["rho", "mcp", "disable", "server", "--workspace"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Mcp {
+                command: Mcp::Disable {
+                    workspace: true,
+                    ..
+                }
+            })
+        ));
+        let cli = Cli::try_parse_from(["rho", "mcp", "enable", "server"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Mcp {
+                command: Mcp::Enable {
+                    workspace: false,
+                    ..
+                }
+            })
+        ));
+    }
 
     #[test]
     fn mcp_add_parses_http_and_stdio_options() {

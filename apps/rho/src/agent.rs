@@ -184,17 +184,7 @@ pub(crate) async fn prepare(
     let grants = crate::mcp::Grants::new(&paths::config_dir(), &cwd, &mcp)?;
     let servers: Vec<_> = mcp
         .into_iter()
-        .map(|(name, entry)| crate::mcp::Server {
-            name,
-            status: if entry.disabled {
-                crate::mcp::Status::Disabled
-            } else {
-                crate::mcp::Status::Starting
-            },
-            config: entry.config,
-            disabled: entry.disabled,
-            jail: entry.jail,
-        })
+        .map(|(name, entry)| crate::mcp::Server::new(name, entry))
         .collect();
     // The session to open, and what it last chose: a session keeps its model and effort, whatever the defaults
     // are now, until one is chosen for it (a flag, /model, /effort).

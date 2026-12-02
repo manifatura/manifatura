@@ -23,16 +23,15 @@ Use `/models` to choose a model. ChatGPT lists your plan’s models. With an API
 | `rho auth status` | Shows the active connection without printing keys; exits 1 if disconnected |
 | `rho mcp add <name> --url <url>` | Adds a server reached at a URL; `--header NAME=VALUE` and `--env-header NAME=VAR` (the value from the environment) for keys, `--eager` to offer its tools directly. When it asks for a sign-in, it signs in |
 | `rho mcp add <name> -- <command> [args]` | Adds a program; `--env KEY=VALUE` for its environment |
-| `rho mcp list` | Starts every server and says where each stands: `✓` connected with its tools, `!` asks for a sign-in, `✗` failed, `○` disabled |
-| `rho mcp get <name>` | A server's settings, and whether it is signed in |
+| `rho mcp list` | Probes servers enabled in this workspace and reports why any others are off |
+| `rho mcp get <name>` | A server's settings, availability in this workspace, and sign-in status |
 | `rho mcp login <name>` / `logout <name>` | Signs in to a server that asks (OAuth), with the same paste fallback, or forgets its tokens |
-| `rho mcp enable <name>` / `disable <name>` | Starts a server with the others again, or keeps it in the config without starting it |
+| `rho mcp enable <name>` / `disable <name>` | Enables or disables a server globally; add `--workspace` to change only the current folder's setting |
 | `rho mcp remove <name>` | Removes a server and its sign-in |
 
-`add`, `remove`, `enable` and `disable` edit `[mcp]` in your config and keep the rest of the file as it is. In a
-session, `/mcp` lists the servers the same way: Enter does what the selected one needs (lists a connected server's
-tools, opens the sign-in for one that asks, retries a failed one, turns on a disabled one), ← → turn it off or
-on, Ctrl-R reconnects. A server that comes back while rho is idle is usable at once.
+In `/mcp`, select a server and press `←` to turn it off or `→` to turn it on. The picker opens in **Workspace** scope, so these changes apply only to the folder you opened. To turn a server off everywhere, press `Tab` to switch to **Global**, then `←`. Tab doesn’t change any settings. A globally disabled server can’t be enabled from Workspace scope. Enabling it globally preserves any workspace overrides.
+
+`Enter` lists tools, opens sign-in, retries a failed connection, or enables a disabled server when the active scope allows it. `Ctrl-R` reconnects an enabled server. The picker applies changes immediately in this Rho process; other running instances pick up changes the next time they start. Workspace settings are saved in your user config directory, not in the checkout.
 
 For a pre-registered OAuth client, set the loopback port and path to match its registered URI. For example, `http://127.0.0.1:19876/mcp/oauth/callback` uses:
 

@@ -121,7 +121,7 @@ pub(crate) enum Status {
     /// It asks for a sign-in (`rho mcp login <name>`).
     NeedsSignIn,
     Failed(String),
-    /// `disabled = true`: kept in the config, not started.
+    /// Kept in the config, not started.
     Disabled,
 }
 
@@ -130,8 +130,30 @@ pub(crate) enum Status {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Entry {
     pub(crate) config: ServerConfig,
-    pub(crate) disabled: bool,
+    pub(crate) availability: Availability,
     pub(crate) jail: Jail,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Availability {
+    pub(crate) global_disabled: bool,
+    pub(crate) workspace_disabled: bool,
+}
+
+impl Availability {
+    pub(crate) fn enabled(self) -> bool {
+        !self.global_disabled && !self.workspace_disabled
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        if self.global_disabled {
+            "Off globally"
+        } else if self.workspace_disabled {
+            "Off here"
+        } else {
+            "On"
+        }
+    }
 }
 
 /// How a server that is a program runs: in rho's sandbox, read-only, or as you.
@@ -226,7 +248,10 @@ impl<'de> serde::Deserialize<'de> for Entry {
             .map_err(D::Error::custom)?;
         Ok(Self {
             config,
-            disabled,
+            availability: Availability {
+                global_disabled: disabled,
+                workspace_disabled: false,
+            },
             jail,
         })
     }
@@ -246,12 +271,26 @@ impl Server {
 pub(crate) struct Server {
     pub(crate) name: String,
     pub(crate) config: ServerConfig,
-    pub(crate) disabled: bool,
+    pub(crate) availability: Availability,
     pub(crate) jail: Jail,
     pub(crate) status: Status,
 }
 
 impl Server {
+    pub(crate) fn new(name: String, entry: Entry) -> Self {
+        Self {
+            name,
+            config: entry.config,
+            availability: entry.availability,
+            jail: entry.jail,
+            status: if entry.availability.enabled() {
+                Status::Starting
+            } else {
+                Status::Disabled
+            },
+        }
+    }
+
     /// Its tools' names, when connected.
     /// The tools it offers, while it is connected.
     pub(crate) fn tools(&self) -> &[Tool] {
@@ -277,6 +316,9 @@ impl Server {
 /// Starts `name`, with its tokens when it was signed in to.
 /// Starts `entry`: a program in its sandbox, unless it says `sandbox = "off"`; a URL signed in with `tokens`.
 pub(crate) async fn connect(name: &str, entry: &Entry, tokens: &Tokens) -> Status {
+    if !entry.availability.enabled() {
+        return Status::Disabled;
+    }
     // Bound the whole attempt, including OAuth discovery and tools/list after the handshake.
     let seconds = entry.config.timeout.unwrap_or(120);
     tokio::time::timeout(
@@ -328,18 +370,10 @@ pub(crate) async fn start(servers: Vec<(String, Entry)>) -> Vec<Server> {
     let starting = servers.into_iter().map(|(name, entry)| {
         let tokens = tokens.clone();
         async move {
-            let status = if entry.disabled {
-                Status::Disabled
-            } else {
-                connect(&name, &entry, &tokens).await
-            };
-            Server {
-                name,
-                config: entry.config,
-                disabled: entry.disabled,
-                jail: entry.jail,
-                status,
-            }
+            let status = connect(&name, &entry, &tokens).await;
+            let mut server = Server::new(name, entry);
+            server.status = status;
+            server
         }
     });
     futures_util::future::join_all(starting).await

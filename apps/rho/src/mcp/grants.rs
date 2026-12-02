@@ -62,7 +62,7 @@ impl Grants {
         let workspace = workspace.canonicalize()?;
         let dir = config
             .join("workspace-grants")
-            .join(digest(workspace.as_os_str().as_encoded_bytes()));
+            .join(crate::paths::workspace_key(&workspace));
         let servers = servers
             .iter()
             .map(|(name, entry)| {
@@ -345,8 +345,7 @@ mod tests {
                     "jira".into(),
                     Entry {
                         config: manifatura::mcp::ServerConfig::http(url),
-                        disabled: false,
-                        jail: Default::default(),
+                        ..Entry::default()
                     },
                 )],
             )

@@ -2722,6 +2722,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_mcp_disable_ignores_late_startup_and_reconnect_results() {
+        use manifatura::store::JsonlStore;
+
+        use crate::mcp::{Entry, Status};
+        use crate::ui::mcp::{Outcome, Scope, lifecycle::McpEvent};
+
+        let dir = std::env::temp_dir().join(format!("rho-mcp-cancel-{}", SessionId::new()));
+        let store = Arc::new(JsonlStore::new(dir.join("sessions")).unwrap());
+        let options = test_options();
+        let mut app = App::new(dir.clone(), &options);
+        let mut prepared = crate::agent::prepare(
+            dir.clone(),
+            store,
+            options,
+            vec![("slow".into(), Entry::default())],
+            Ok(Connection::Disconnected),
+        )
+        .await
+        .unwrap();
+        prepared.config_path = dir.join("config.toml");
+        app.ready = Some(prepared);
+        let initial = app.opening_mcp.spawn(std::future::pending());
+        let initial_id = initial.id();
+        app.opening_servers
+            .insert(initial_id, ("slow".into(), initial));
+        let retry = tokio::spawn(std::future::pending::<()>());
+        app.reconnecting_servers
+            .insert("slow".into(), retry.abort_handle());
+
+        app.mcp_outcome(Outcome::Disable("slow".into(), Scope::Workspace, true))
+            .await;
+        assert!(app.opening_servers.is_empty() && app.reconnecting_servers.is_empty());
+        let late = || Status::Failed("stale result".into());
+        app.initial_mcp_finished(Ok((initial_id, late())));
+        app.mcp_event(McpEvent::Started("slow".into(), retry.id(), late()))
+            .await;
+        let server = app.server("slow").unwrap();
+        assert!(matches!(server.status, Status::Disabled));
+        assert_eq!(server.availability.label(), "Off here");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn explicit_api_model_works_without_loading_the_inventory() {
         use manifatura::store::JsonlStore;
         let dir = std::env::temp_dir().join(format!("rho-explicit-{}", SessionId::new()));
