@@ -155,6 +155,8 @@ effort, a server on or off, who sees a skill), Enter does the row's thing, Ctrl-
 the search, then closes. Ctrl-K opens it on everything at once, grouped by kind; Tab narrows it to one kind and
 Backspace on an empty search widens it again.
 
+In `/skills`, `←` makes a skill less visible and `→` makes it more visible. The arrows stop at the ends of the visibility range.
+
 Use `/sessions` or Ctrl-R to open this directory's sessions. Select a session and press Ctrl-D, then press Enter or
 `y` to confirm deletion of the session and its subagent conversations. If you delete the current session, rho opens
 a new one.

@@ -23,6 +23,16 @@ struct Row {
     seen: Visibility,
 }
 
+fn step_visibility(seen: Visibility, more: bool) -> Visibility {
+    use Visibility::{NameOnly, Off, On, UserOnly};
+    match (seen, more) {
+        (Off, true) | (NameOnly, false) => UserOnly,
+        (UserOnly, true) | (On, false) => NameOnly,
+        (On | NameOnly, true) => On,
+        (Off | UserOnly, false) => Off,
+    }
+}
+
 /// What a key did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -114,15 +124,10 @@ impl SkillsPicker {
             KeyCode::Esc => return Some(Outcome::Save(self.choices())),
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => self.selected = (self.selected + 1).min(shown.len().saturating_sub(1)),
-            KeyCode::Right => {
+            KeyCode::Left | KeyCode::Right => {
                 if let Some(i) = at {
-                    self.rows[i].seen = self.rows[i].seen.next();
-                }
-            }
-            KeyCode::Left => {
-                if let Some(i) = at {
-                    // Three steps on is one back.
-                    self.rows[i].seen = self.rows[i].seen.next().next().next();
+                    self.rows[i].seen =
+                        step_visibility(self.rows[i].seen, key.code == KeyCode::Right);
                 }
             }
             KeyCode::Enter => {
@@ -211,7 +216,8 @@ impl SkillsPicker {
             )],
             keys: &[
                 ("↑↓", "move"),
-                ("←→", "who sees it"),
+                ("←", "less visible"),
+                ("→", "more visible"),
                 ("Enter", "start it"),
                 ("Ctrl-S", "sort by cost"),
                 ("Esc", "save and close"),
@@ -246,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_filters_space_cycles_and_esc_saves() {
+    fn typing_filters_arrows_adjust_visibility_and_esc_saves() {
         let mut picker = SkillsPicker::new(&set());
         let key = |code| KeyEvent::from(code);
         let rows: Vec<String> = picker.lines(100, 10).iter().map(Line::to_string).collect();
@@ -266,17 +272,29 @@ mod tests {
             picker.key(key(KeyCode::Char(c)));
         }
         assert_eq!(picker.shown().len(), 1);
+        picker.key(key(KeyCode::Left)); // Already at Off.
+        assert_eq!(picker.choices()["deploy"], Visibility::Off);
         picker.key(key(KeyCode::Right));
         // Esc clears the search, then saves.
         assert_eq!(picker.key(key(KeyCode::Esc)), None);
         assert_eq!(
             picker.key(key(KeyCode::Esc)),
             Some(Outcome::Save(BTreeMap::from([
-                ("deploy".to_string(), Visibility::On),
+                ("deploy".to_string(), Visibility::UserOnly),
                 ("tour".to_string(), Visibility::On),
             ])))
         );
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert_eq!(picker.key(ctrl_c), Some(Outcome::Cancel));
+    }
+
+    #[test]
+    fn visibility_steps_stop_at_both_ends() {
+        use Visibility::{NameOnly, Off, On, UserOnly};
+        let levels = [Off, UserOnly, NameOnly, On];
+        for (i, level) in levels.into_iter().enumerate() {
+            assert_eq!(step_visibility(level, false), levels[i.saturating_sub(1)]);
+            assert_eq!(step_visibility(level, true), levels[(i + 1).min(3)]);
+        }
     }
 }
