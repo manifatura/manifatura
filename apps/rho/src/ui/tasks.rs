@@ -587,10 +587,12 @@ impl App {
                 return;
             }
         };
+        let entries = session.entries().await.unwrap_or_default();
         match target {
             None => {
                 let mut main = self.stashed.take().unwrap_or_else(View::new);
                 main.clear();
+                main.recall_edits(&entries);
                 main.replay(&history);
                 self.view = main;
             }
@@ -603,6 +605,7 @@ impl App {
                     Level::Info,
                     format!("{} subagent · {}", child.agent, child.label),
                 );
+                view.recall_edits(&entries);
                 view.replay(&history);
                 if child.finished.is_none() {
                     view.follow(&history);
@@ -616,6 +619,7 @@ impl App {
                     && let Some(main) = self.stashed.as_mut()
                 {
                     main.clear();
+                    main.recall_edits(&ready.session().entries().await.unwrap_or_default());
                     main.replay(&history);
                 }
                 self.beside = super::screen::Transcript::default();

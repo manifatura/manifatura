@@ -546,6 +546,7 @@ impl App {
         if !prepared.history.is_empty() {
             self.view
                 .notice(Level::Info, format!("Resumed session {}", prepared.id));
+            self.view.recall_edits(&prepared.entries);
             self.view.replay(&prepared.history);
         }
         // The sandbox is in /status; only running without one is worth saying at the start.
@@ -2198,8 +2199,10 @@ impl App {
             Err(_) => return false,
         };
         let mut calls = subagent_calls(ready, &ready.id).await;
+        let entries = ready.session().entries().await.unwrap_or_default();
         let view = &mut self.view;
         view.clear();
+        view.recall_edits(&entries);
         view.replay_with(&history, &mut calls);
         true
     }

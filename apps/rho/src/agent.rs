@@ -104,6 +104,8 @@ pub(crate) struct Prepared {
     session: Option<Session>,
     /// The session's conversation so far, when it was resumed.
     pub(crate) history: Vec<Message>,
+    /// Its records, for what the transcript shows beside the conversation.
+    pub(crate) entries: Vec<manifatura::Entry>,
     pub(crate) store: Arc<JsonlStore>,
     /// The instruction files the prompt includes.
     pub(crate) files: Vec<PathBuf>,
@@ -242,8 +244,8 @@ pub(crate) async fn prepare(
     );
     let sandbox = env.describe();
     let exec = Exec::new().escalation(true);
-    use manifatura::tools::{apply_patch_with_preview, glob, grep, read};
-    let mut tools = vec![read(), grep(), glob(), apply_patch_with_preview()];
+    use manifatura::tools::{glob, grep, read};
+    let mut tools = vec![read(), grep(), glob(), crate::tools::apply_patch()];
     tools.extend(exec.tools());
     tools.push(crate::tools::update_plan());
     let (progress, watched) = tokio::sync::mpsc::unbounded_channel();
@@ -352,6 +354,7 @@ pub(crate) async fn prepare(
         id,
         session: None,
         history,
+        entries,
         store,
         files: files.iter().map(|file| file.path.clone()).collect(),
         context: files,

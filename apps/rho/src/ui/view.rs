@@ -10,7 +10,7 @@ mod exec;
 mod patch;
 mod plan;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -1292,6 +1292,8 @@ pub(crate) struct View {
     thinking_since: Option<Instant>,
     running: Vec<Running>,
     commands: BTreeMap<u32, Arc<ToolOutput>>,
+    /// The diffs `apply_patch` recorded, by call id, for replaying its cards.
+    edits: HashMap<String, Vec<patch::FileEdit>>,
     /// Reads and searches finished back to back, shown live until something else comes.
     exploring: Vec<Arc<ToolOutput>>,
     /// Whether the message streaming now is an update rather than the answer, whether its first paragraph is
@@ -1317,6 +1319,7 @@ pub(crate) struct View {
 impl View {
     pub(crate) fn new() -> Self {
         Self {
+            edits: HashMap::new(),
             committed: Vec::new(),
             streaming: String::new(),
             streamed: 0,
@@ -1739,6 +1742,19 @@ impl View {
         self.flush_explored();
     }
 
+    /// Keeps the diffs `apply_patch` recorded in a session's entries, for the next [`replay`](Self::replay).
+    pub(crate) fn recall_edits(&mut self, entries: &[manifatura::Entry]) {
+        self.edits = entries
+            .iter()
+            .filter_map(|entry| match &entry.record {
+                manifatura::Record::Custom { kind, data } if kind == crate::tools::patch::KIND => {
+                    patch::recorded(data)
+                }
+                _ => None,
+            })
+            .collect();
+    }
+
     /// A stored conversation as items, when a session is resumed.
     pub(crate) fn replay(&mut self, messages: &[Message]) {
         self.replay_with(messages, &mut std::collections::HashMap::new());
@@ -1821,9 +1837,9 @@ impl View {
                             true => subagent_calls.remove(call_id).unwrap_or_default(),
                             false => Vec::new(),
                         };
-                        let details = match (&details, message.tool_display.get(call_id)) {
-                            (Details::Patch(_), Some(data)) if !is_error => {
-                                patch::recorded(data).map(Details::Patch).unwrap_or(details)
+                        let details = match (&details, self.edits.get(call_id)) {
+                            (Details::Patch(_), Some(files)) if !is_error => {
+                                Details::Patch(files.clone())
                             }
                             _ => details,
                         };
@@ -1921,14 +1937,15 @@ impl View {
                     running.children.push(subagent_call(text));
                 }
             }
-            Event::ActionDisplay { call_id, data, .. } => {
-                if let Some(running) = self
-                    .running
-                    .iter_mut()
-                    .find(|r| &r.call_id == call_id && r.name == "apply_patch")
-                    && let Some(files) = patch::recorded(data)
+            Event::Custom { kind, data, .. } if kind == crate::tools::patch::KIND => {
+                if let Some((call_id, files)) = patch::recorded(data)
+                    && let Some(running) = self
+                        .running
+                        .iter_mut()
+                        .find(|r| r.call_id == call_id && r.name == "apply_patch")
                 {
-                    running.details = Details::Patch(files);
+                    running.details = Details::Patch(files.clone());
+                    self.edits.insert(call_id, files);
                 }
             }
             Event::ActionResult {
@@ -2404,7 +2421,7 @@ mod tests {
     fn assert_patch_parity(is_error: bool, output: &str) {
         let input =
             json!({"input":"*** Begin Patch\n*** Update File: main.rs\n-old\n+new\n*** End Patch"});
-        let display = json!({"patch_v1":[{"path":"main.rs","single_side":false,"hunks":[{
+        let record = json!({"call_id":"p","files":[{"path":"main.rs","single_side":false,"hunks":[{
             "old":42,"new":42,"lines":[" preserved", "-old", "+new"]
         }]}]});
         let mut view = View::new();
@@ -2414,11 +2431,12 @@ mod tests {
             name: "apply_patch".into(),
             input: input.clone(),
         });
+        // The wrapper records a diff only when the patch applied; it comes before the result.
         if !is_error {
-            view.apply(&Event::ActionDisplay {
+            view.apply(&Event::Custom {
                 turn: "t".into(),
-                call_id: "p".into(),
-                data: display.clone(),
+                kind: crate::tools::patch::KIND.into(),
+                data: record.clone(),
             });
         }
         view.apply(&Event::ActionResult {
@@ -2444,7 +2462,7 @@ mod tests {
                 input,
             }],
         );
-        let mut result = Message::new(
+        let result = Message::new(
             Role::Tool,
             vec![Content::ToolResult {
                 call_id: "p".into(),
@@ -2452,18 +2470,29 @@ mod tests {
                 is_error,
             }],
         );
-        result.tool_display.insert("p".into(), display);
-        let persisted = serde_json::to_vec(&[call, result]).unwrap();
-        let history: Vec<Message> = serde_json::from_slice(&persisted).unwrap();
+        use manifatura::{Entry, Record};
+        let mut records = vec![
+            Record::Message { message: call },
+            Record::Message { message: result },
+        ];
+        if !is_error {
+            records.push(Record::Custom {
+                kind: crate::tools::patch::KIND.into(),
+                data: record,
+            });
+        }
+        let mut entries: Vec<Entry> = Vec::new();
+        for record in records {
+            let parent = entries.last().map(|e| e.id.clone());
+            entries.push(Entry::new(parent, record));
+        }
+        let persisted = serde_json::to_vec(&entries).unwrap();
+        let entries: Vec<Entry> = serde_json::from_slice(&persisted).unwrap();
         let mut resumed = View::new();
-        resumed.replay(&history);
+        resumed.recall_edits(&entries);
+        resumed.replay(&Entry::history(&entries));
         assert_eq!(squash(&resumed.take_committed()[0].lines(80)), live);
         assert_eq!(resumed.changes(), &expected_changes);
-        assert!(
-            manifatura::ModelRequest::new("test", history).messages[1]
-                .tool_display
-                .is_empty()
-        );
     }
 
     #[test]

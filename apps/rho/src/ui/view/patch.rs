@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
-use manifatura::tools::{PatchFile, PatchHunk};
+use crate::tools::patch::{PatchFile, PatchHunk};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use syntect::{easy::HighlightLines, parsing::SyntaxSet};
@@ -18,8 +18,10 @@ static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_no
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FileEdit(PatchFile);
 
-pub(super) fn recorded(data: &serde_json::Value) -> Option<Vec<FileEdit>> {
-    let files: Vec<PatchFile> = serde_json::from_value(data.get("patch_v1")?.clone()).ok()?;
+/// The files of a [`KIND`](crate::tools::patch::KIND) record, and the call it belongs to.
+pub(super) fn recorded(data: &serde_json::Value) -> Option<(String, Vec<FileEdit>)> {
+    let call_id = data.get("call_id")?.as_str()?.to_owned();
+    let files: Vec<PatchFile> = serde_json::from_value(data.get("files")?.clone()).ok()?;
     files
         .iter()
         .all(|file| {
@@ -27,7 +29,7 @@ pub(super) fn recorded(data: &serde_json::Value) -> Option<Vec<FileEdit>> {
                 .iter()
                 .all(|h| h.lines.iter().all(|l| l.starts_with([' ', '+', '-'])))
         })
-        .then(|| files.into_iter().map(FileEdit).collect())
+        .then(|| (call_id, files.into_iter().map(FileEdit).collect()))
 }
 
 /// Old records only have the requested edit. Keep its literal context, without guessing offsets.
@@ -309,14 +311,14 @@ mod tests {
 
     #[test]
     fn numbered_context_realigns_after_an_insertion() {
-        let data = json!({"patch_v1":[{"path":"src/ui.rs","single_side":false,"hunks":[{
+        let data = json!({"call_id":"p","files":[{"path":"src/ui.rs","single_side":false,"hunks":[{
             "old":20,"new":20,"lines":[
                 " use crate::theme::Theme;", " ", " fn draw(theme: Theme) {",
                 "-    let tint = theme.error;", "+    let tint = theme.removed;",
                 "+    paint(tint);", " }"
             ]
         }]}]});
-        let files = recorded(&data).unwrap();
+        let (_, files) = recorded(&data).unwrap();
         for name in ["charcoal", "dark", "dracula", "light", "terminal"] {
             let (theme, _) = crate::ui::theme::Themes::default()
                 .resolve(Some(name))

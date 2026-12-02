@@ -66,7 +66,9 @@ impl App {
                     // The transcript goes back too: what came after the message is gone from the screen.
                     match ready.session().history().await {
                         Ok(history) => {
+                            let entries = ready.session().entries().await.unwrap_or_default();
                             self.view.clear();
+                            self.view.recall_edits(&entries);
                             self.view.replay(&history);
                         }
                         Err(error) => self.view.notice(

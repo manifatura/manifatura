@@ -180,6 +180,7 @@ impl App {
                     }
                     self.effort = fit_effort(&ready.models, &self.model, &[effort, self.effort]);
                     self.view.clear();
+                    self.view.recall_edits(&entries);
                     self.view.replay(&manifatura::Entry::history(&entries));
                     self.switch(id);
                 }
@@ -196,6 +197,8 @@ impl App {
             Ok(history) => {
                 self.forget_children();
                 self.view.clear();
+                self.view
+                    .recall_edits(&session.entries().await.unwrap_or_default());
                 self.view.replay(&history);
                 let name = session
                     .status()
