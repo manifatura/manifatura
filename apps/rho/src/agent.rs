@@ -7,9 +7,9 @@
 
 mod model_choice;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::provider::{Connection, Model, Router, qualified};
 use anyhow::{Context, Result, bail};
@@ -17,7 +17,7 @@ use manifatura::kit::context::{ContextFile, ContextFiles, SystemPrompt};
 use manifatura::kit::{self, Approvals, Summarizer};
 use manifatura::policy::{Decision, Policy, Rules};
 use manifatura::sandbox::Sandbox;
-use manifatura::skills::{AGENTS_DIR, SkillSet, Skills, SystemPromptExt};
+use manifatura::skills::{AGENTS_DIR, SKILL_TOOL, SkillSet, Skills, SystemPromptExt, Visibility};
 use manifatura::snapshots::Snapshots;
 use manifatura::store::JsonlStore;
 use manifatura::subagents::{Definition, Progress, Subagent, Subagents};
@@ -114,6 +114,10 @@ pub(crate) struct Prepared {
     pub(crate) cwd: PathBuf,
     /// The skills the prompt lists, which `/skill:name` also starts.
     pub(crate) skills: SkillSet,
+    pub(crate) project_skills: BTreeMap<String, Visibility>,
+    pub(crate) disabled_skills: BTreeSet<String>,
+    pub(crate) skill_overrides: paths::WorkspaceOverrides,
+    live_skills: LiveSkills,
     /// The session whose turn last failed for want of room, even after a summary.
     pub(crate) overflowed: Overflowed,
     /// The subagents behind the `task` tool, which `/name task` also starts.
@@ -274,10 +278,17 @@ pub(crate) async fn prepare(
         files = files.home(home);
     }
     let files = files.load(&*env).await;
-    let skills = skills
-        .load(&*env)
-        .await
-        .with_visibility(project.skills.clone());
+    let skills = skills.load(&*env).await;
+    let skill_overrides = paths::WorkspaceOverrides::skills(&paths::config_dir(), &cwd)?;
+    let mut disabled_skills = BTreeSet::new();
+    for skill in skills.skills() {
+        if skill_overrides.disabled(&skill.name)? {
+            disabled_skills.insert(skill.name.clone());
+        }
+    }
+    let skills = skills.with_visibility(effective_visibility(&project.skills, &disabled_skills));
+    let live_skills = LiveSkills::default();
+    live_skills.update(&skills);
     problems.extend(skills.warnings().iter().cloned());
     tools.extend(skills.tool());
     let instructions = instructions(&tools, &files, &skills, &cwd);
@@ -318,6 +329,7 @@ pub(crate) async fn prepare(
         agent = agent.hooks(kit::catalog());
     }
     let agent = agent
+        .hooks(live_skills.hooks())
         .hooks(grants.hooks(policy.clone(), approvals.clone()))
         .hooks(policy.hooks_when(&approvals, |tool| {
             tool.and_then(Tool::remote_origin).is_none()
@@ -350,6 +362,10 @@ pub(crate) async fn prepare(
         context: files,
         cwd: cwd.clone(),
         skills,
+        project_skills: project.skills,
+        disabled_skills,
+        skill_overrides,
+        live_skills,
         overflowed,
         subagents,
         progress: Some(watched),
@@ -450,14 +466,71 @@ fn instructions(tools: &[Tool], files: &[ContextFile], skills: &SkillSet, cwd: &
         .build()
 }
 
-/// The agent again once the skills' visibility changed: its prompt and its skill tool. Sessions open already keep
-/// theirs; those opened from now get this one.
-pub(crate) fn with_skills(
-    agent: Agent,
-    files: &[ContextFile],
-    skills: &SkillSet,
-    cwd: &Path,
-) -> Agent {
+fn effective_visibility(
+    project: &BTreeMap<String, Visibility>,
+    disabled: &BTreeSet<String>,
+) -> BTreeMap<String, Visibility> {
+    let mut visibility = project.clone();
+    visibility.extend(disabled.iter().cloned().map(|name| (name, Visibility::Off)));
+    visibility
+}
+
+/// Sessions share this gate even if their catalog and tool schema were built earlier.
+#[derive(Clone, Default)]
+struct LiveSkills(Arc<Mutex<BTreeSet<String>>>);
+
+impl LiveSkills {
+    fn update(&self, skills: &SkillSet) {
+        *self.0.lock().unwrap() = skills
+            .skills()
+            .iter()
+            .filter(|s| {
+                matches!(
+                    skills.visibility(&s.name),
+                    Visibility::On | Visibility::NameOnly
+                )
+            })
+            .map(|s| s.name.clone())
+            .collect();
+    }
+
+    fn hooks(&self) -> manifatura::Hooks {
+        use manifatura::hook::{Decision, ToolCall};
+        let live = self.clone();
+        manifatura::Hooks::new().on(move |event: ToolCall, _| {
+            let blocked = event.call.name == SKILL_TOOL
+                && !event
+                    .call
+                    .input
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| live.0.lock().unwrap().contains(name));
+            async move {
+                if blocked {
+                    Decision::Deny(
+                        "This skill is not available to the model in this workspace.".into(),
+                    )
+                } else {
+                    Decision::Run(event)
+                }
+            }
+        })
+    }
+}
+
+impl Prepared {
+    pub(crate) fn refresh_skills(&mut self) {
+        self.skills = self.skills.clone().with_visibility(effective_visibility(
+            &self.project_skills,
+            &self.disabled_skills,
+        ));
+        self.live_skills.update(&self.skills);
+        self.agent = with_skills(self.agent.clone(), &self.context, &self.skills, &self.cwd);
+    }
+}
+
+/// Update the catalog and skill tool used by new sessions.
+fn with_skills(agent: Agent, files: &[ContextFile], skills: &SkillSet, cwd: &Path) -> Agent {
     let agent = match skills.tool() {
         Some(tool) => agent.with_tool(tool),
         None => agent.without_tool(manifatura::skills::SKILL_TOOL),
@@ -669,6 +742,70 @@ mod tests {
             name: name.into(),
             input,
         }
+    }
+
+    #[tokio::test]
+    async fn disabling_skills_blocks_an_existing_sessions_skill_tool() {
+        use manifatura::{Content, skills::Skill, testing::ScriptedProvider};
+
+        let name = "release";
+        let project = BTreeMap::from([(name.into(), Visibility::NameOnly)]);
+        let skills = SkillSet::of([Skill::parse(
+            "---\nname: release\ndescription: Release checklist\n---\nVerify the packaged files.\n",
+        )
+        .unwrap()])
+        .with_visibility(project.clone());
+        let live = LiveSkills::default();
+        live.update(&skills);
+        let agent = Agent::new("test").tools(skills.tool()).hooks(live.hooks());
+        let provider = ScriptedProvider::new()
+            .call(SKILL_TOOL, json!({"name": name}))
+            .text("done")
+            .call(SKILL_TOOL, json!({"name": name}))
+            .text("done");
+        let runtime = Runtime::builder().provider(provider.clone()).build();
+        let session = runtime.session(&agent, SessionId::new());
+        let off = skills.clone().with_visibility(effective_visibility(
+            &project,
+            &BTreeSet::from([name.into()]),
+        ));
+        assert_eq!(off.for_user().count(), 0);
+        assert!(off.tool().is_none());
+        live.update(&off);
+        session
+            .prompt("Load it")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        live.update(&skills);
+        session
+            .prompt("Try again")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let requests = provider.requests();
+        let results = |index: usize| {
+            requests[index]
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .filter_map(|c| match c {
+                    Content::ToolResult { output, .. } => Some(output.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(results(1).last().unwrap().contains("not available"));
+        assert!(
+            results(3)
+                .last()
+                .unwrap()
+                .contains("Verify the packaged files.")
+        );
     }
 
     #[cfg(target_os = "macos")]

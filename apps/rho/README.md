@@ -155,7 +155,9 @@ effort, a server on or off, who sees a skill), Enter does the row's thing, Ctrl-
 the search, then closes. Ctrl-K opens it on everything at once, grouped by kind; Tab narrows it to one kind and
 Backspace on an empty search widens it again.
 
-In `/skills`, `←` makes a skill less visible and `→` makes it more visible. The arrows stop at the ends of the visibility range.
+In `/skills`, use `←` to turn a skill off in this workspace and `→` to restore it. This personal setting saves immediately without changing the project config. An off skill stays in the picker but can’t be loaded by you or the model, including in an open session. This doesn’t remove instructions already loaded into the conversation. A skill marked **Off by project** can’t be enabled in the picker.
+
+Press `Tab` for **Model discovery**: `←` sets **Manual only**, and `→` makes the skill **Discoverable**. These changes save to the project’s `.rho/config.toml`; use `/new` to refresh the model’s catalog. Turning a skill off and back on preserves its discovery setting, including `name-only`. `Enter` inserts `/skill:<name>` for an enabled skill without submitting it.
 
 Use `/sessions` or Ctrl-R to open this directory's sessions. Select a session and press Ctrl-D, then press Enter or
 `y` to confirm deletion of the session and its subagent conversations. If you delete the current session, rho opens

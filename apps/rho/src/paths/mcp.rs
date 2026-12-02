@@ -11,19 +11,27 @@ use toml_edit::{Array, DocumentMut, Item, Table};
 
 use super::edit;
 
-/// Each disabled server has its own empty file so independent changes don't overwrite one another.
-pub(crate) struct McpOverrides(PathBuf);
+/// Each disabled item has its own empty file so independent changes don't overwrite one another.
+pub(crate) struct WorkspaceOverrides(PathBuf);
 
-impl McpOverrides {
-    pub(crate) fn new(config: &Path, workspace: &Path) -> Result<Self> {
+impl WorkspaceOverrides {
+    fn open(config: &Path, workspace: &Path, directory: &str) -> Result<Self> {
         let canonical = workspace
             .canonicalize()
             .with_context(|| format!("resolving workspace {}", workspace.display()))?;
         Ok(Self(
             config
-                .join("workspace-mcp")
+                .join(directory)
                 .join(super::workspace_key(&canonical)),
         ))
+    }
+
+    pub(crate) fn new(config: &Path, workspace: &Path) -> Result<Self> {
+        Self::open(config, workspace, "workspace-mcp")
+    }
+
+    pub(crate) fn skills(config: &Path, workspace: &Path) -> Result<Self> {
+        Self::open(config, workspace, "workspace-skills")
     }
 
     fn marker(&self, name: &str) -> PathBuf {
@@ -34,7 +42,7 @@ impl McpOverrides {
     pub(crate) fn disabled(&self, name: &str) -> Result<bool> {
         self.marker(name)
             .try_exists()
-            .with_context(|| format!("reading workspace MCP setting for {name}"))
+            .with_context(|| format!("reading workspace setting for {name}"))
     }
 
     pub(crate) fn apply(&self, name: &str, entry: &mut crate::mcp::Entry) -> Result<()> {
@@ -57,7 +65,7 @@ impl McpOverrides {
                 _ => Err(error),
             })
         };
-        result.with_context(|| format!("saving workspace MCP setting for {name}"))
+        result.with_context(|| format!("saving workspace setting for {name}"))
     }
 }
 
@@ -167,6 +175,36 @@ mod tests {
     use super::*;
     use crate::mcp::{self, Entry, Status};
 
+    #[test]
+    fn skill_overrides_are_personal_and_workspace_local() {
+        let root = std::env::temp_dir().join(manifatura::new_id());
+        let a = root.join("a");
+        let b = root.join("b");
+        let config = root.join("config");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let settings = WorkspaceOverrides::skills(&config, &a).unwrap();
+        settings.set_disabled("release", true).unwrap();
+        let reopened = WorkspaceOverrides::skills(&config, &a.join(".")).unwrap();
+        assert!(reopened.disabled("release").unwrap());
+        assert!(
+            !WorkspaceOverrides::skills(&config, &b)
+                .unwrap()
+                .disabled("release")
+                .unwrap()
+        );
+        assert!(
+            !WorkspaceOverrides::new(&config, &a)
+                .unwrap()
+                .disabled("release")
+                .unwrap()
+        );
+        assert!(!a.join(super::super::PROJECT_CONFIG).exists());
+        reopened.set_disabled("release", false).unwrap();
+        assert!(!settings.disabled("release").unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn workspace_mcp_overrides_persist_and_skip_connections() {
         let root = std::env::temp_dir().join(format!(
@@ -178,7 +216,7 @@ mod tests {
         let b = root.join("b");
         fs::create_dir_all(&a).unwrap();
         fs::create_dir_all(&b).unwrap();
-        let open = |workspace: &Path| McpOverrides::new(&config, workspace).unwrap();
+        let open = |workspace: &Path| WorkspaceOverrides::new(&config, workspace).unwrap();
         let first = open(&a);
         assert!(!first.disabled("one").unwrap());
         first.set_disabled("one", true).unwrap();

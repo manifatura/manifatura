@@ -25,7 +25,7 @@ mod view;
 
 pub(crate) use view::{Verbosity, clip};
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -970,16 +970,17 @@ impl App {
         }
         if let Some(pick) = &mut self.skills_pick {
             match pick.key(key) {
-                Some(skills::Outcome::Cancel) => self.skills_pick = None,
-                Some(skills::Outcome::Save(choices)) => {
+                Some(skills::Outcome::Close) => self.skills_pick = None,
+                Some(skills::Outcome::Insert(name)) => {
                     self.skills_pick = None;
-                    self.save_skills(choices);
-                }
-                Some(skills::Outcome::Start(name, choices)) => {
-                    self.skills_pick = None;
-                    self.save_skills(choices);
                     self.input = composer();
                     self.input.insert_str(format!("/skill:{name} "));
+                }
+                Some(skills::Outcome::Availability(name, off)) => {
+                    self.change_skill_availability(name, off);
+                }
+                Some(skills::Outcome::Discovery(name, visibility)) => {
+                    self.change_skill_discovery(name, visibility);
                 }
                 None => {}
             }
@@ -1198,17 +1199,22 @@ impl App {
         }
     }
 
-    /// Saves who sees each skill for this project, and rebuilds the agent's prompt and skill tool for the sessions
-    /// opened from now; the `/skill:` menu follows at once.
-    fn save_skills(&mut self, choices: BTreeMap<String, manifatura::skills::Visibility>) {
+    fn change_skill_availability(&mut self, name: String, off: bool) {
         let Some(ready) = &mut self.ready else { return };
-        let changed = choices
-            .iter()
-            .filter(|(name, seen)| ready.skills.visibility(name) != **seen)
-            .count();
-        if changed == 0 {
+        if let Err(error) = ready.skill_overrides.set_disabled(&name, off) {
+            self.view.notice(Level::Error, format!("{error:#}"));
             return;
         }
+        if off {
+            ready.disabled_skills.insert(name);
+        } else {
+            ready.disabled_skills.remove(&name);
+        }
+        self.refresh_skills();
+    }
+
+    fn change_skill_discovery(&mut self, name: String, visibility: manifatura::skills::Visibility) {
+        let Some(ready) = &mut self.ready else { return };
         let path = ready.cwd.join(crate::paths::PROJECT_CONFIG);
         let mut all = match crate::paths::project_config(&ready.cwd) {
             Ok(project) => project.skills,
@@ -1217,26 +1223,28 @@ impl App {
                 return;
             }
         };
-        all.extend(choices);
+        if all.get(&name) == Some(&manifatura::skills::Visibility::Off) {
+            self.view
+                .notice(Level::Warn, format!("{name} is off by project"));
+            ready.project_skills = all;
+            self.refresh_skills();
+            return;
+        }
+        all.insert(name, visibility);
         if let Err(error) = crate::paths::save_skills(&path, &all) {
             self.view.notice(Level::Error, format!("{error:#}"));
             return;
         }
-        ready.skills = ready.skills.clone().with_visibility(all);
-        ready.agent = crate::agent::with_skills(
-            ready.agent.clone(),
-            &ready.context,
-            &ready.skills,
-            &ready.cwd,
-        );
-        let plural = if changed == 1 { "" } else { "s" };
-        self.view.notice(
-            Level::Info,
-            format!(
-                "Updated {changed} skill{plural} in this workspace ({}); the model sees the change from the next session (/new)",
-                crate::paths::PROJECT_CONFIG
-            ),
-        );
+        ready.project_skills = all;
+        self.refresh_skills();
+    }
+
+    fn refresh_skills(&mut self) {
+        let Some(ready) = &mut self.ready else { return };
+        ready.refresh_skills();
+        if let Some(picker) = &mut self.skills_pick {
+            picker.refresh(&ready.project_skills, &ready.disabled_skills);
+        }
     }
 
     /// Does what the task panel asked.
@@ -1977,7 +1985,11 @@ impl App {
                         "no skills; add .agents/skills/<name>/SKILL.md in this workspace or ~/.agents/skills/<name>/SKILL.md to share it across workspaces",
                     );
                 } else {
-                    self.skills_pick = Some(SkillsPicker::new(&ready.skills));
+                    self.skills_pick = Some(SkillsPicker::new(
+                        &ready.skills,
+                        &ready.project_skills,
+                        &ready.disabled_skills,
+                    ));
                 }
             }
             _ => self.view.notice(

@@ -13,7 +13,10 @@ use manifatura::skills::Visibility;
 use serde::Deserialize;
 use toml_edit::{Array, DocumentMut, Item, Table};
 
-pub(crate) use self::mcp::{McpOverrides, NewServer, add_mcp, remove_mcp, set_mcp_disabled};
+pub(crate) use self::mcp::{
+    NewServer, WorkspaceOverrides, WorkspaceOverrides as McpOverrides, add_mcp, remove_mcp,
+    set_mcp_disabled,
+};
 
 /// The identity of an opened folder after canonicalization.
 pub(crate) fn workspace_key(canonical: &Path) -> String {

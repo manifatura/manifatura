@@ -44,7 +44,7 @@ pub(super) const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/skills",
         "",
-        "the skills: who sees each; start one with /skill:name",
+        "turn skills off here or change model discovery; use one with /skill:name",
     ),
     ("/help", "", "what the keys and commands do"),
     (
