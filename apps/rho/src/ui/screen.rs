@@ -218,10 +218,20 @@ impl Transcript {
         };
         let end = self.starts.get(i + 1).copied().unwrap_or(self.rows.len());
         let rows = self.render(i, self.width);
+        let new_end = start + rows.len();
         let grown = rows.len() as isize - (end - start) as isize;
         self.rows.splice(start..end, rows);
         for later in &mut self.starts[i + 1..] {
             *later = later.saturating_add_signed(grown);
+        }
+        // Keep what a scrolled reader sees in place: rows above it moved by the change, and rows that are gone
+        // leave the reader at the block.
+        if let Some(top) = self.top {
+            if end <= top {
+                self.top = Some(top.saturating_add_signed(grown));
+            } else if start < top && top >= new_end {
+                self.top = Some(start);
+            }
         }
     }
 
@@ -405,8 +415,9 @@ impl Transcript {
         Some((text, self.items[owner].kind()))
     }
 
+    /// Scrolls when the pointer is over the pane as last drawn; a pane hidden or covered since does not scroll.
     pub(super) fn wheel(&mut self, column: u16, row: u16, up: bool) {
-        if self.area.contains((column, row).into()) {
+        if !self.visible.is_empty() && self.area.contains((column, row).into()) {
             self.scroll(up, 3);
         }
     }
@@ -482,7 +493,8 @@ impl Transcript {
 
     /// Normal terminal output (including newlines) leaves these rows in shell scrollback.
     pub(super) fn write(&self, mut out: impl Write) -> io::Result<()> {
-        let margin = conversation_area(self.area).x;
+        // The pane's own margin: a pane drawn beside another starts further right on the screen.
+        let margin = conversation_area(self.area).x - self.area.x;
         for line in &self.rows {
             write!(out, "{:width$}", "", width = usize::from(margin))?;
             // A block's fill stops at its text in the shell's scrollback, which rewraps it on a resize.
@@ -508,6 +520,15 @@ impl Transcript {
 }
 
 impl App {
+    /// The session's transcript, finished, to leave in the shell: the session's own, even when a subagent is
+    /// shown.
+    pub(super) fn into_transcript(mut self) -> Transcript {
+        self.unstash_session();
+        self.viewing = None;
+        self.transcript.finish(&mut self.view);
+        self.transcript
+    }
+
     pub(super) fn draw_screen(&mut self, f: &mut Frame) {
         let (screen, sidebar) = self.sidebar_layout(f.area());
         let dock = self.pane_height(screen.width, screen.height);
@@ -1267,6 +1288,97 @@ mod tests {
         transcript.write(&mut out).unwrap();
         let text = String::from_utf8(strip_ansi_escapes::strip(out)).unwrap();
         assert_eq!(text.trim(), "▎\n▎ other conversation\n▎");
+    }
+
+    #[tokio::test]
+    async fn quitting_while_a_subagent_is_shown_leaves_the_sessions_transcript() {
+        let mut app = super::super::tests::loading_app();
+        let mut main = View::new();
+        main.push(Item::User("first question".into()));
+        app.stashed = Some(main);
+        app.viewing = Some(0);
+        app.view.push(Item::User("child work".into()));
+        let mut term = Terminal::new(TestBackend::new(180, 32)).unwrap();
+        term.draw(|f| app.draw_screen(f)).unwrap();
+        let mut out = Vec::new();
+        app.into_transcript().write(&mut out).unwrap();
+        let text = String::from_utf8(strip_ansi_escapes::strip(out)).unwrap();
+        assert!(text.contains("first question"), "{text}");
+        assert!(!text.contains("child work"), "{text}");
+        assert!(
+            text.lines()
+                .filter(|l| !l.trim().is_empty())
+                .all(|l| l.starts_with("  ▎")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_block_above_the_view_that_changes_height_leaves_the_text_in_place() {
+        let mut view = View::new();
+        view.push(Item::Reasoning {
+            text: (0..30)
+                .map(|n| format!("thought {n}"))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            seconds: Some(3),
+        });
+        for n in 0..30 {
+            view.push(Item::User(format!("message {n:02}")));
+        }
+        let mut transcript = Transcript::default();
+        let area = Rect::new(0, 0, 80, 10);
+        let mut term = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        transcript.update(&mut view, conversation_area(area).width.into());
+        term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+        let reasoning = transcript
+            .items
+            .iter()
+            .position(|i| matches!(i, Item::Reasoning { .. }))
+            .unwrap();
+        let top = transcript.starts[reasoning + 1] + 4;
+        transcript.top = Some(top);
+        term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+        let before = transcript.visible[0].to_string();
+        for _ in 0..2 {
+            transcript.toggle_block(reasoning);
+            term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+            assert_eq!(transcript.visible[0].to_string(), before);
+        }
+    }
+
+    #[test]
+    fn the_wheel_leaves_a_hidden_pane_alone() {
+        let mut view = View::new();
+        for n in 0..30 {
+            view.push(Item::User(format!("message {n:02}")));
+        }
+        let mut transcript = Transcript::default();
+        let area = Rect::new(0, 0, 80, 10);
+        let mut term = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        transcript.update(&mut view, conversation_area(area).width.into());
+        term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+        transcript.hide_mouse_target();
+        transcript.wheel(5, 5, true);
+        assert_eq!(transcript.top, None, "hidden: not scrolled");
+        term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+        transcript.wheel(5, 5, true);
+        assert!(transcript.top.is_some(), "drawn: scrolled");
+    }
+
+    #[test]
+    fn a_pane_beside_another_writes_with_its_own_margin() {
+        let mut view = View::new();
+        view.push(Item::User("question".into()));
+        let mut transcript = Transcript::default();
+        let area = Rect::new(90, 0, 90, 10);
+        let mut term = Terminal::new(TestBackend::new(180, 10)).unwrap();
+        transcript.update(&mut view, conversation_area(area).width.into());
+        term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+        let mut out = Vec::new();
+        transcript.write(&mut out).unwrap();
+        let text = String::from_utf8(strip_ansi_escapes::strip(out)).unwrap();
+        assert!(text.contains("\n  ▎ you"), "{text:?}");
     }
 
     #[tokio::test]

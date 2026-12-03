@@ -375,8 +375,7 @@ async fn screen(
     if let (Some(ready), Some(id)) = (&app.ready, &id) {
         ready.exec.kill_all(id);
     }
-    app.transcript.finish(&mut app.view);
-    (id, result, app.transcript)
+    (id, result, app.into_transcript())
 }
 
 /// The calls of each subagent `parent` started, by the id of the task call that started it, read from their
@@ -1765,6 +1764,10 @@ impl App {
                 qualified(argument)
             };
             if !self.load_models(&requested).await {
+                // Before the workspace is ready there are no models to list yet: say so rather than nothing.
+                if self.ready.is_none() {
+                    self.view.notice(Level::Info, "still connecting");
+                }
                 return;
             }
         }
@@ -1793,7 +1796,7 @@ impl App {
             return;
         }
         if command == "/trust" {
-            const NOTHING: &str = "this workspace grants nothing; nothing to trust";
+            const NOTHING: &str = "this workspace allows nothing; nothing to trust";
             const STOPPED: &str =
                 "stopped trusting this workspace: its allow rules no longer apply";
             const USAGE: &str = "/trust applies this workspace's allow rules; /trust off stops";
@@ -2422,6 +2425,24 @@ impl App {
 mod tests {
     use super::tasks::Task;
     use super::*;
+
+    #[tokio::test]
+    async fn model_commands_say_they_wait_while_connecting() {
+        for command in ["/models", "/effort"] {
+            let mut app = loading_app();
+            app.command(command).await;
+            let said: Vec<_> = app
+                .view
+                .take_committed()
+                .into_iter()
+                .filter_map(|item| match item {
+                    Item::Notice(_, text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(said, ["still connecting"], "{command}");
+        }
+    }
 
     pub(super) fn loading_app() -> App {
         App::new(PathBuf::from("."), &test_options())
