@@ -192,8 +192,15 @@ impl App {
                     }
                     self.effort = fit_effort(&ready.models, &self.model, &[effort, self.effort]);
                     self.view.clear();
-                    self.view.recall_edits(&entries);
-                    self.view.replay(&manifatura::Entry::history(&entries));
+                    let history = manifatura::Entry::history(&entries);
+                    super::restore_view(
+                        &mut self.view,
+                        ready,
+                        &id,
+                        Ok::<_, String>(entries),
+                        &history,
+                    )
+                    .await;
                     self.switch(id);
                 }
                 Err(error) => {
@@ -209,9 +216,11 @@ impl App {
             Ok(history) => {
                 self.forget_children();
                 self.view.clear();
-                self.view
-                    .recall_edits(&session.entries().await.unwrap_or_default());
-                self.view.replay(&history);
+                let entries = session.entries().await;
+                let Some(ready) = &self.ready else {
+                    return false;
+                };
+                super::restore_view(&mut self.view, ready, &id, entries, &history).await;
                 let name = session
                     .status()
                     .label

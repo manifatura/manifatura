@@ -605,7 +605,7 @@ impl App {
                 return;
             }
         };
-        let entries = session.entries().await.unwrap_or_default();
+        let entries = session.entries().await;
         let child = &self.children[i];
         let mut view = View::new();
         view.verbosity = self.main_view_ref().verbosity;
@@ -614,8 +614,7 @@ impl App {
             Level::Info,
             format!("{} subagent · {}", child.agent, child.label),
         );
-        view.recall_edits(&entries);
-        view.replay(&history);
+        super::restore_view(&mut view, ready, &child.id, entries, &history).await;
         if child.finished.is_none() {
             view.follow(&history);
         }

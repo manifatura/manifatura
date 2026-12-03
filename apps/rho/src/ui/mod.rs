@@ -374,6 +374,27 @@ async fn screen(
     (id, result, app.into_transcript())
 }
 
+/// Draws session `id`'s records into `view`, after what it holds: the edits recalled from `entries`, then
+/// `history`, with each subagent's own calls under its task. Every way of showing a session again goes through it,
+/// so they agree; edits that could not be read are said, and the conversation still shows.
+async fn restore_view(
+    view: &mut View,
+    ready: &Prepared,
+    id: &SessionId,
+    entries: Result<Vec<manifatura::Entry>, impl std::fmt::Display>,
+    history: &[manifatura::Message],
+) {
+    let mut calls = subagent_calls(ready, id).await;
+    match entries {
+        Ok(entries) => view.recall_edits(&entries),
+        Err(error) => view.notice(
+            Level::Warn,
+            format!("could not read this session's edits: {error}"),
+        ),
+    }
+    view.replay_with(history, &mut calls);
+}
+
 /// The calls of each subagent `parent` started, by the id of the task call that started it, read from their
 /// sessions: a child's id is its parent's, a dot, and its own part.
 async fn subagent_calls(ready: &Prepared, parent: &SessionId) -> HashMap<String, Vec<String>> {
@@ -532,8 +553,14 @@ impl App {
         if !prepared.history.is_empty() {
             self.view
                 .notice(Level::Info, format!("Resumed session {}", prepared.id));
-            self.view.recall_edits(&prepared.entries);
-            self.view.replay(&prepared.history);
+            restore_view(
+                &mut self.view,
+                &prepared,
+                &prepared.id,
+                Ok::<_, String>(prepared.entries.clone()),
+                &prepared.history,
+            )
+            .await;
         }
         // The sandbox is in /status; only running without one is worth saying at the start.
         if !prepared.sandbox.starts_with("sandbox") {
@@ -2255,14 +2282,17 @@ impl App {
         };
         let history = match ready.session().history_so_far().await {
             Ok(history) => history,
-            Err(_) => return false,
+            Err(error) => {
+                self.view.notice(
+                    Level::Warn,
+                    format!("could not read the conversation: {error}"),
+                );
+                return false;
+            }
         };
-        let mut calls = subagent_calls(ready, &ready.id).await;
-        let entries = ready.session().entries().await.unwrap_or_default();
-        let view = &mut self.view;
-        view.clear();
-        view.recall_edits(&entries);
-        view.replay_with(&history, &mut calls);
+        let entries = ready.session().entries().await;
+        self.view.clear();
+        restore_view(&mut self.view, ready, &ready.id, entries, &history).await;
         true
     }
 

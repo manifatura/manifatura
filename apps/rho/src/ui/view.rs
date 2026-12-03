@@ -1755,7 +1755,8 @@ impl View {
             .collect();
     }
 
-    /// A stored conversation as items, when a session is resumed.
+    /// A stored conversation as items, without its subagents' calls.
+    #[cfg(test)]
     pub(crate) fn replay(&mut self, messages: &[Message]) {
         self.replay_with(messages, &mut std::collections::HashMap::new());
     }
