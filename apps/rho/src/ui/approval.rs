@@ -50,9 +50,14 @@ impl Ask {
             },
         ];
         if let Some(rules) = &request.remember {
+            // A read-only subagent remembers that a tool only reads; anything else, that it may run.
+            let (verb, suffix) = match request.remember_as.as_deref() {
+                Some("read_only") => ("Trust", " as read-only"),
+                _ => ("Always allow", ""),
+            };
             match request.places.as_slice() {
                 [] => choices.push(Choice {
-                    label: format!("Always allow {rules}"),
+                    label: format!("{verb} {rules}{suffix}"),
                     short: "Always".into(),
                     key: 'r',
                     answer: Answer::AllowAndRemember,
@@ -72,7 +77,7 @@ impl Ask {
                                 .unwrap_or('?'),
                         };
                         choices.push(Choice {
-                            label: format!("Always allow {rules} {place}"),
+                            label: format!("{verb} {rules}{suffix} {place}"),
                             short: format!("Always {place}"),
                             key,
                             answer: Answer::AllowAndRememberIn(place.clone()),
@@ -131,6 +136,14 @@ impl Ask {
     }
 
     fn title(&self) -> String {
+        let title = self.question();
+        match self.request.agent.as_deref() {
+            Some(agent) if agent != crate::agent::AGENT_NAME => format!("{agent}: {title}"),
+            _ => title,
+        }
+    }
+
+    fn question(&self) -> String {
         let call = &self.request.call;
         let escalated = call.input["sandbox_permissions"] == "require_escalated";
         match call.name.as_str() {
@@ -289,6 +302,41 @@ mod tests {
             r = r.remember(rules);
         }
         r
+    }
+
+    #[test]
+    fn a_subagent_asking_to_trust_a_tool_as_read_only_says_so() {
+        let call = ToolCall {
+            id: "1".into(),
+            name: "datadog__execute_code".into(),
+            input: serde_json::json!({"code": "return 1"}),
+        };
+        let r = Request::new(SessionId::from("s.researcher-1"), call)
+            .agent("researcher")
+            .remember("mcp__datadog__execute_code")
+            .remember_as("read_only")
+            .places(["in this workspace", "everywhere"]);
+        let ask = Ask::new(r);
+        let text: String = ask
+            .lines(110, 14)
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("researcher: Run datadog__execute_code?"),
+            "{text}"
+        );
+        assert!(
+            text.contains("r Trust mcp__datadog__execute_code as read-only in this workspace"),
+            "{text}"
+        );
+        let main = Ask::new(request(serde_json::json!({"cmd": "ls"}), None).agent("rho"));
+        assert_eq!(
+            main.title(),
+            "Run this command?",
+            "the main agent is not named"
+        );
     }
 
     #[test]

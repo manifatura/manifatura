@@ -266,6 +266,7 @@ pub(crate) async fn prepare(
     let subagents = subagents(
         &paths::config_dir().join("agents"),
         &cwd.join(PROJECT_AGENTS),
+        &policy,
         &mut problems,
     )
     .with_read_only(move |agent| {
@@ -399,27 +400,37 @@ pub(crate) fn mcp_alias(tool: &Tool) -> Option<String> {
         .map(|(server, name)| format!("mcp__{server}__{name}"))
 }
 
-/// Drop tools that cannot run read-only before catalog discovery. Check again at
-/// dispatch so a rule removed since applies to an already running child as well.
+/// The built-in tools a read-only agent keeps: they read, or act only in its read-only sandbox.
+const READ_ONLY_TOOLS: &[&str] = &[
+    "read",
+    "grep",
+    "glob",
+    "exec_command",
+    "write_stdin",
+    "update_plan",
+    "skill",
+    "task",
+    kit::SEARCH_TOOL,
+];
+
+/// Drop tools that cannot run read-only before catalog discovery: built-ins that change things, and MCP tools
+/// a rule always denies the agent. The policy asks about any other MCP tool not known to only read. Check again
+/// at dispatch so a rule added since applies to an already running child as well.
 fn read_only_agent(agent: Agent, workspace: &Path, policy: &Policy) -> Result<Agent> {
-    // An MCP tool stays when a `read_only` rule for the agent names it.
     fn permitted(tool: &Tool, policy: &Policy, agent: &str) -> bool {
-        if let Some(alias) = mcp_alias(tool) {
-            let call = manifatura::ToolCall {
-                id: String::new(),
-                name: tool.name().to_owned(),
-                input: serde_json::Value::Null,
-            };
-            let session = SessionId::from("");
-            let cx = manifatura::policy::Context::new(&session)
-                .agent(agent)
-                .alias(&alias);
-            return policy.is_read_only(&call, cx);
-        }
-        matches!(
-            tool.name(),
-            "read" | "grep" | "glob" | "exec_command" | "write_stdin" | "task" | kit::SEARCH_TOOL
-        )
+        let Some(alias) = mcp_alias(tool) else {
+            return READ_ONLY_TOOLS.contains(&tool.name());
+        };
+        let call = manifatura::ToolCall {
+            id: String::new(),
+            name: tool.name().to_owned(),
+            input: serde_json::Value::Null,
+        };
+        let session = SessionId::from("");
+        let cx = manifatura::policy::Context::new(&session)
+            .agent(agent)
+            .alias(&alias);
+        !policy.denies_tool(&call, cx)
     }
     let name = agent.agent_name().to_owned();
     if std::env::temp_dir()
@@ -625,21 +636,68 @@ fn skill_sources(
     skills.project(AGENTS_DIR)
 }
 
-/// A project definition replaces the entire personal definition of the same name.
-fn subagents(personal: &Path, project: &Path, problems: &mut Vec<String>) -> Subagents {
+/// A project definition replaces the entire personal definition of the same name, its rules included. A
+/// definition's `rules` apply to that agent and may only ask and deny: what an agent may do is yours to grant.
+fn subagents(
+    personal: &Path,
+    project: &Path,
+    policy: &Policy,
+    problems: &mut Vec<String>,
+) -> Subagents {
     let mut agents = BTreeMap::new();
     for dir in [personal, project] {
         for (path, definition) in read_agents(dir, problems) {
             let mut definition = definition;
             definition.body = format!("{AGENT_PREAMBLE}\n\n{}", definition.body.trim());
             tracing::debug!("subagent {} from {}", definition.name, path.display());
-            agents.insert(
-                definition.name.clone(),
-                Subagent::from_definition(definition),
-            );
+            agents.insert(definition.name.clone(), (path, definition));
         }
     }
-    Subagents::new(agents.into_values())
+    let mut list = Vec::new();
+    for (name, (path, definition)) in agents {
+        // An agent whose rules do not read is left out, so it never runs without them.
+        if let Some(rules) = &definition.rules
+            && let Err(error) = agent_rules(&name, &path, rules, policy, problems)
+        {
+            problems.push(format!("{}: rules: {error}", path.display()));
+            continue;
+        }
+        list.push(Subagent::from_definition(definition));
+    }
+    Subagents::new(list)
+}
+
+/// Adds the `rules` of the agent `name`'s definition at `path` to `policy`, for that agent only, leaving out
+/// what they grant.
+fn agent_rules(
+    name: &str,
+    path: &Path,
+    rules: &serde_json::Value,
+    policy: &Policy,
+    problems: &mut Vec<String>,
+) -> Result<()> {
+    let own: manifatura::policy::AgentRules = serde_json::from_value(rules.clone())?;
+    let rules = Rules {
+        agents: BTreeMap::from([(name.to_owned(), own)]),
+        ..Rules::default()
+    };
+    let grants = rules.grants();
+    if !grants.is_empty() {
+        problems.push(format!(
+            "{} grants {}: an agent's own rules may only ask and deny, so these were left out; add them under \
+             [rules.agents.{name}] in your config.toml to grant them",
+            path.display(),
+            grants.join(", ")
+        ));
+    }
+    for entry in rules
+        .restrictions()
+        .entries(&path.display().to_string())
+        .map_err(anyhow::Error::msg)?
+    {
+        policy.add_entry(entry);
+    }
+    Ok(())
 }
 
 /// The agents in `dir`, one Markdown file each; a file that does not read is left out with a problem.
@@ -714,18 +772,34 @@ fn policy(
     for tool in ALLOWED {
         policy = policy.tool_default(*tool, Decision::Allow);
     }
+    // Commands are classified by what they run; the other built-ins a read-only agent keeps are known to read.
+    for tool in READ_ONLY_TOOLS
+        .iter()
+        .filter(|t| !matches!(**t, "exec_command"))
+    {
+        policy = policy.entry(Entry::new(Rule::tool(*tool), Effect::ReadOnly).source("rho"));
+    }
+    let policy = policy
+        .read_only_sessions(|cx| {
+            cx.state::<bool>(manifatura::subagents::READ_ONLY_KEY) == Some(true)
+        })
+        // A session and its subagents share their "always" answers.
+        .session_tree(|cx| {
+            cx.state::<String>(manifatura::subagents::ROOT_KEY)
+                .unwrap_or_else(|| cx.session_id().as_str().to_owned())
+        });
     let (everywhere, here) = (config_path.to_path_buf(), cwd.join(paths::LOCAL_CONFIG));
     Ok(policy
         .default(Decision::Ask)
         .remember_places([REMEMBER_HERE, REMEMBER_EVERYWHERE])
         // An MCP tool's approval may be kept as a rule for the tool, whatever its arguments.
         .remember_tools(|_, cx| cx.alias.is_some_and(|a| a.starts_with("mcp__")))
-        .on_remember(move |rule, place| {
+        .on_remember(move |rule, effect, place| {
             let path = match place {
                 Some(REMEMBER_EVERYWHERE) => &everywhere,
                 _ => &here,
             };
-            if let Err(error) = paths::remember(path, rule) {
+            if let Err(error) = paths::remember(path, rule, effect) {
                 tracing::warn!("could not save the rule {rule}: {error:#}");
             }
         }))
@@ -857,7 +931,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_read_only_agent_keeps_only_the_mcp_tools_read_only_rules_name_for_it() {
+    fn a_read_only_agent_keeps_the_mcp_tools_no_rule_denies_it_and_no_writing_built_ins() {
         let workspace = std::env::temp_dir().join(manifatura::new_id());
         std::fs::create_dir_all(&workspace).unwrap();
         let remote = |server: &str, name: &str| {
@@ -867,14 +941,17 @@ mod tests {
         };
         let agent = Agent::new("…")
             .name("researcher")
+            .tool(manifatura::tools::read())
+            .tool(crate::tools::apply_patch())
+            .tool(crate::tools::update_plan())
             .tool(remote("exa", "search"))
             .tool(remote("exa", "crawl"))
             .tool(remote("slack", "read_thread"));
         let rules: Rules = serde_json::from_value(json!({
-            "read_only": ["mcp__exa__search"],
+            "deny": ["mcp__exa__crawl"],
             "agents": {
-                "researcher": { "read_only": ["mcp__slack__*"] },
-                "other": { "read_only": ["mcp__exa__crawl"] }
+                "researcher": { "deny": ["mcp__slack__*"] },
+                "other": { "deny": ["mcp__exa__search"] }
             }
         }))
         .unwrap();
@@ -885,7 +962,7 @@ mod tests {
             .iter()
             .map(|t| t.name().to_owned())
             .collect();
-        assert_eq!(kept, ["exa__search", "slack__read_thread"]);
+        assert_eq!(kept, ["read", "update_plan", "exa__search"]);
         let _ = std::fs::remove_dir_all(workspace);
     }
 
@@ -953,6 +1030,96 @@ mod tests {
             b"original"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_only_subagent_asks_to_trust_an_mcp_tool_and_remembers_it_read_only() {
+        use manifatura::kit::{Answer, ApprovalEvent};
+        use manifatura::{Content, testing::ScriptedProvider};
+        let dir = std::env::temp_dir().join(manifatura::new_id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = crate::trust::WorkspaceRules::load(&dir, &dir, Rules::default()).unwrap();
+        let user = Rules {
+            allow: vec!["mcp__exa__*".into()],
+            ..Rules::default()
+        };
+        let mut problems = Vec::new();
+        let policy = policy(
+            &user,
+            &workspace,
+            &[],
+            &dir.join("config.toml"),
+            &dir,
+            &Exec::new(),
+            &mut problems,
+        )
+        .unwrap();
+        let reviewer = Definition::parse(
+            "---\nname: reviewer\ndescription: Inspect\naccess: read_only\n---\n",
+        )
+        .unwrap();
+        let (ws, read_policy) = (dir.clone(), policy.clone());
+        let subs =
+            Subagents::new([Subagent::from_definition(reviewer)]).with_read_only(move |agent| {
+                read_only_agent(agent, &ws, &read_policy).map_err(|e| e.to_string())
+            });
+        let crawl = Tool::new("exa__crawl", "Crawls.")
+            .run_json(json!({"type": "object"}), |_, _| async { Ok("crawled") })
+            .with_remote_origin("exa", "crawl");
+        let approvals = Approvals::new();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (a, seen, mut events) = (approvals.clone(), asked.clone(), approvals.subscribe());
+        tokio::spawn(async move {
+            while let Ok(ApprovalEvent::Requested(r)) = events.recv().await {
+                seen.lock().unwrap().push(r.clone());
+                a.answer(&r.id, Answer::AllowAndRememberIn(REMEMBER_HERE.into()));
+            }
+        });
+        let provider = ScriptedProvider::new()
+            .call("exa__crawl", json!({}))
+            .call("task", json!({"agent": "reviewer", "prompt": "crawl"}))
+            .call("exa__crawl", json!({}))
+            .call("exa__crawl", json!({}))
+            .text("crawled twice")
+            .text("done");
+        let agent = Agent::new("test")
+            .name(AGENT_NAME)
+            .tool(&crawl)
+            .tool(subs.tool())
+            .hooks(policy.hooks_with(&approvals, mcp_alias));
+        let rt = Runtime::builder().provider(provider.clone()).build();
+        rt.session(&agent, SessionId::new())
+            .prompt("Go")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let child: Vec<_> = provider.requests()[4]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|c| match c {
+                Content::ToolResult { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(child, ["crawled", "crawled"], "{child:?}");
+        let asked = asked.lock().unwrap();
+        assert_eq!(
+            asked.len(),
+            1,
+            "the main agent is allowed; the child asks once"
+        );
+        assert_eq!(asked[0].agent.as_deref(), Some("reviewer"));
+        assert_eq!(asked[0].remember_as.as_deref(), Some("read_only"));
+        let local = std::fs::read_to_string(dir.join(paths::LOCAL_CONFIG)).unwrap();
+        assert!(
+            local.contains("read_only = [\"mcp__exa__crawl\"]"),
+            "{local}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1047,37 +1214,58 @@ mod tests {
         let personal = dir.join("personal");
         let project = dir.join(PROJECT_AGENTS);
         let mut problems = Vec::new();
+        let policy = Policy::new();
         assert!(
-            subagents(&personal, &project, &mut problems)
+            subagents(&personal, &project, &policy, &mut problems)
                 .list()
                 .is_empty()
         );
         std::fs::create_dir_all(&personal).unwrap();
         std::fs::write(
             personal.join("reviewer.md"),
-            "---\nname: reviewer\ndescription: Personal.\ntools: '*'\n---\nReview.\n",
+            "---\nname: reviewer\ndescription: Personal.\nrules:\n  deny: [\"mcp__slack__*\"]\n---\nReview.\n",
         )
         .unwrap();
         std::fs::create_dir_all(dir.join(PROJECT_AGENTS)).unwrap();
         std::fs::write(
             dir.join(PROJECT_AGENTS).join("reviewer.md"),
-            "---\nname: reviewer\ndescription: Reviews a diff.\ntools: read, exec_command\n---\nFind bugs.\n",
+            "---\nname: reviewer\ndescription: Reviews a diff.\nrules:\n  deny: [\"mcp__github__*\"]\n  allow: [\"mcp__exa__*\"]\n---\nFind bugs.\n",
         )
         .unwrap();
         std::fs::write(dir.join(PROJECT_AGENTS).join("broken.md"), "no frontmatter").unwrap();
-        let subagents = subagents(&personal, &project, &mut problems);
+        std::fs::write(
+            dir.join(PROJECT_AGENTS).join("old.md"),
+            "---\nname: old\ndescription: Old.\ntools: read\n---\n",
+        )
+        .unwrap();
+        let subagents = subagents(&personal, &project, &policy, &mut problems);
         assert_eq!(subagents.list().len(), 1);
         let tool = subagents.tool();
         assert_eq!(tool.name(), "task");
         let about = &tool.spec().description;
         assert!(about.contains("- reviewer: Reviews a diff."), "{about}");
-        assert_eq!(
-            subagents.list()[0].allowed_tools().unwrap(),
-            ["read", "exec_command"]
+        // The project's rules replace the personal ones, for the reviewer only, and grant nothing.
+        let rules: Vec<String> = policy.list().iter().map(ToString::to_string).collect();
+        assert_eq!(rules.len(), 1, "{rules:?}");
+        assert!(
+            rules[0].starts_with("`mcp__github__*` for reviewer in "),
+            "{rules:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("reviewer.md grants reviewer: allow mcp__exa__*")),
+            "{problems:?}"
         );
         assert!(
             problems.iter().any(|p| p.contains("broken.md")),
             "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("old.md") && p.contains("tools")),
+            "a tools list is an error now: {problems:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
