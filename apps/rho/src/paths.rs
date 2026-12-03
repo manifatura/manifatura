@@ -27,8 +27,12 @@ pub(crate) fn workspace_key(canonical: &Path) -> String {
     )
 }
 
-/// A project's own config: rules (ask and deny only) and skill visibility.
+/// A project's own config: rules (what they grant once you trust the workspace) and skill
+/// visibility.
 pub(crate) const PROJECT_CONFIG: &str = ".rho/config.toml";
+
+/// Your own rules for one workspace, which "always allow … in this workspace" writes.
+pub(crate) const LOCAL_CONFIG: &str = ".rho/config.local.toml";
 
 fn home() -> PathBuf {
     std::env::var_os("HOME")
@@ -131,6 +135,14 @@ pub(crate) struct ProjectConfig {
     pub(crate) skills: BTreeMap<String, Visibility>,
 }
 
+/// A workspace's `.rho/config.local.toml`: your rules for it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LocalConfig {
+    #[serde(default)]
+    pub(crate) rules: Rules,
+}
+
 fn read(path: &Path) -> Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
@@ -159,6 +171,11 @@ pub(crate) fn config() -> Result<Config> {
 /// The project's `.rho/config.toml`, under `cwd`.
 pub(crate) fn project_config(cwd: &Path) -> Result<ProjectConfig> {
     parse(&cwd.join(PROJECT_CONFIG))
+}
+
+/// The workspace's `.rho/config.local.toml`, under `cwd`.
+pub(crate) fn local_config(cwd: &Path) -> Result<LocalConfig> {
+    parse(&cwd.join(LOCAL_CONFIG))
 }
 
 /// Writes who sees each skill under `[skills]` in `path`, leaving out those that are on and keeping the rest of

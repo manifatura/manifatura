@@ -35,6 +35,11 @@ pub(super) const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     ("/kill", "<id>", "stop a background command"),
     ("/rules", "", "the approval rules and where they are kept"),
+    (
+        "/trust",
+        "[off]",
+        "apply this workspace's allow and read_only rules, or stop",
+    ),
     ("/status", "", "model, session, sandbox and plan"),
     (
         "/mcp",

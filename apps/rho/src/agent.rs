@@ -138,8 +138,9 @@ pub(crate) struct Prepared {
     pub(crate) approvals: Approvals,
     pub(crate) exec: Exec,
     pub(crate) policy: Policy,
-    /// Where remembered rules are saved.
-    /// Your `config.toml`, where "always allow" writes.
+    /// The workspace's rule files, and whether you trust what they grant.
+    pub(crate) workspace_rules: crate::trust::WorkspaceRules,
+    /// Your `config.toml`, where "always allow … everywhere" writes.
     pub(crate) config_path: PathBuf,
     /// The models the plan offers, and the one in use.
     pub(crate) models: Vec<Model>,
@@ -296,10 +297,13 @@ pub(crate) async fn prepare(
     // rho's own repository, outside the workspace: git writes there unsandboxed, which only rho asks for.
     let snapshots = Snapshots::new(paths::snapshots_dir(&cwd)).unsandboxed(true);
     let config_path = paths::config_path();
+    let workspace_rules =
+        crate::trust::WorkspaceRules::load(&paths::config_dir(), &cwd, project.rules.clone())?;
     let policy = policy(
         &options.rules,
-        project.rules.clone(),
+        &workspace_rules,
         &config_path,
+        &cwd,
         &exec,
         &mut problems,
     )?;
@@ -378,6 +382,7 @@ pub(crate) async fn prepare(
         approvals,
         exec,
         policy,
+        workspace_rules,
         config_path,
         models: Vec::new(),
         model,
@@ -641,31 +646,33 @@ fn read_agents(dir: &Path, problems: &mut Vec<String>) -> Vec<(PathBuf, Definiti
     found
 }
 
-/// What asks and what may run: your rules, the project's (which may only ask and deny: a repository must not let
-/// commands out of the sandbox), then rho's defaults.
+/// Where "always allow" may keep a rule: the first is the workspace's `.rho/config.local.toml`,
+/// the second your `config.toml`.
+pub(crate) const REMEMBER_HERE: &str = "in this workspace";
+pub(crate) const REMEMBER_EVERYWHERE: &str = "everywhere";
+
+/// What asks and what may run: your rules, the workspace's (whose grants wait for trust, and which never let a
+/// command out of the sandbox), then rho's defaults.
 fn policy(
     user: &Rules,
-    project: Rules,
+    workspace: &crate::trust::WorkspaceRules,
     config_path: &Path,
+    cwd: &Path,
     exec: &Exec,
     problems: &mut Vec<String>,
 ) -> Result<Policy> {
     let user_source = config_path.display().to_string();
-    let mut policy = Policy::new()
+    let policy = Policy::new()
         .rules(&user_source, user)
         .map_err(|e| anyhow::anyhow!("[rules] in {user_source}: {e}"))?;
-    let grants = project.grants();
-    if !grants.is_empty() {
+    let policy = workspace.apply(policy)?;
+    let waiting = workspace.needing_trust();
+    if !waiting.is_empty() && !workspace.trusted() {
         problems.push(format!(
-            "{} grants {}: workspace rules may only ask and deny, so these were left out; add them under [rules] \
-             in {user_source} to allow them",
-            paths::PROJECT_CONFIG,
-            grants.join(", "),
+            "this workspace grants {}; type /trust to apply these rules",
+            waiting.join(", "),
         ));
     }
-    policy = policy
-        .rules(paths::PROJECT_CONFIG, &project.restrictions())
-        .map_err(|e| anyhow::anyhow!("[rules] in {}: {e}", paths::PROJECT_CONFIG))?;
     let typing = exec.clone();
     let mut policy = policy
         .when(|call, _| is_escalation(call), Decision::Ask)
@@ -676,12 +683,19 @@ fn policy(
     for tool in ALLOWED {
         policy = policy.tool_default(*tool, Decision::Allow);
     }
-    let save = config_path.to_path_buf();
-    Ok(policy.default(Decision::Ask).on_remember(move |rule| {
-        if let Err(error) = paths::remember(&save, rule) {
-            tracing::warn!("could not save the rule {rule}: {error:#}");
-        }
-    }))
+    let (everywhere, here) = (config_path.to_path_buf(), cwd.join(paths::LOCAL_CONFIG));
+    Ok(policy
+        .default(Decision::Ask)
+        .remember_places([REMEMBER_HERE, REMEMBER_EVERYWHERE])
+        .on_remember(move |rule, place| {
+            let path = match place {
+                Some(REMEMBER_EVERYWHERE) => &everywhere,
+                _ => &here,
+            };
+            if let Err(error) = paths::remember(path, rule) {
+                tracing::warn!("could not save the rule {rule}: {error:#}");
+            }
+        }))
 }
 
 /// The model Codex names sessions with on the plan.
@@ -884,10 +898,12 @@ mod tests {
             ..Rules::default()
         };
         let mut problems = Vec::new();
+        let workspace = crate::trust::WorkspaceRules::load(&dir, &dir, project).unwrap();
         let policy = policy(
             &Rules::default(),
-            project,
+            &workspace,
             &dir.join("config.toml"),
+            &dir,
             &Exec::new(),
             &mut problems,
         )
@@ -924,9 +940,14 @@ mod tests {
             Decision::Ask,
             "the project cannot allow"
         );
-        assert!(
-            problems[0].contains("may only ask and deny"),
-            "{problems:?}"
+        assert!(problems[0].contains("type /trust"), "{problems:?}");
+        workspace.trust().unwrap();
+        workspace.reapply(&policy).unwrap();
+        let curl = json!({"cmd": "curl x", "sandbox_permissions": "require_escalated"});
+        assert_eq!(
+            decide(&call("exec_command", curl)),
+            Decision::Ask,
+            "trusted, the project still cannot let a command out of the sandbox"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

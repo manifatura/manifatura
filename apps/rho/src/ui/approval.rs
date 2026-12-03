@@ -18,7 +18,7 @@ use super::view::{accent, clip, dim};
 /// One choice: its label, a shorter one for narrow terminals, its key and its answer.
 struct Choice {
     label: String,
-    short: &'static str,
+    short: String,
     key: char,
     answer: Answer,
 }
@@ -38,28 +38,52 @@ impl Ask {
         let mut choices = vec![
             Choice {
                 label: "Allow once".into(),
-                short: "Once",
+                short: "Once".into(),
                 key: 'y',
                 answer: Answer::Allow,
             },
             Choice {
                 label: session.into(),
-                short: "Session",
+                short: "Session".into(),
                 key: 'a',
                 answer: Answer::AllowAlways,
             },
         ];
         if let Some(rules) = &request.remember {
-            choices.push(Choice {
-                label: format!("Always allow {rules}"),
-                short: "Always",
-                key: 'r',
-                answer: Answer::AllowAndRemember,
-            });
+            match request.places.as_slice() {
+                [] => choices.push(Choice {
+                    label: format!("Always allow {rules}"),
+                    short: "Always".into(),
+                    key: 'r',
+                    answer: Answer::AllowAndRemember,
+                }),
+                places => {
+                    // `r` remembers in the first place, as it does with one; the others take the
+                    // first letter of their place that is free.
+                    for (i, place) in places.iter().enumerate() {
+                        let taken: Vec<char> = choices.iter().map(|c| c.key).collect();
+                        let key = match i {
+                            0 => 'r',
+                            _ => place
+                                .chars()
+                                .map(|c| c.to_ascii_lowercase())
+                                .filter(|c| c.is_ascii_alphabetic())
+                                .find(|c| !taken.contains(c) && *c != 'n')
+                                .unwrap_or('?'),
+                        };
+                        choices.push(Choice {
+                            label: format!("Always allow {rules} {place}"),
+                            short: format!("Always {place}"),
+                            key,
+                            answer: Answer::AllowAndRememberIn(place.clone()),
+                        });
+                    }
+                }
+            }
         }
         choices.push(Choice {
             label: "Deny".into(),
-            short: "Deny",
+            short: "Deny".into(),
             key: 'n',
             answer: Answer::Deny(None),
         });
@@ -187,7 +211,7 @@ impl Ask {
             let label = if choice.label.chars().count() + 6 <= inner {
                 choice.label.clone()
             } else {
-                choice.short.to_owned()
+                choice.short.clone()
             };
             let mut line = Line::from(vec![
                 Span::styled(
@@ -265,6 +289,40 @@ mod tests {
             r = r.remember(rules);
         }
         r
+    }
+
+    #[test]
+    fn each_place_to_remember_in_is_a_choice_with_its_own_key() {
+        let input = serde_json::json!({"cmd": "npm run build"});
+        let r = request(input, Some("exec_command(npm run build)"))
+            .places(["in this workspace", "everywhere"]);
+        let mut ask = Ask::new(r);
+        let text: String = ask
+            .lines(100, 14)
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("r Always allow exec_command(npm run build) in this workspace"),
+            "{text}"
+        );
+        assert!(
+            text.contains("e Always allow exec_command(npm run build) everywhere"),
+            "{text}"
+        );
+        assert_eq!(
+            ask.key(KeyEvent::from(KeyCode::Char('r'))),
+            Some(Answer::AllowAndRememberIn("in this workspace".into()))
+        );
+        assert_eq!(
+            ask.key(KeyEvent::from(KeyCode::Char('e'))),
+            Some(Answer::AllowAndRememberIn("everywhere".into()))
+        );
+        assert_eq!(
+            ask.key(KeyEvent::from(KeyCode::Char('n'))),
+            Some(Answer::Deny(None))
+        );
     }
 
     #[test]

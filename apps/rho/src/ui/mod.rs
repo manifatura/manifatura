@@ -1794,6 +1794,32 @@ impl App {
             }
             return;
         }
+        if command == "/trust" {
+            const NOTHING: &str = "this workspace grants nothing; nothing to trust";
+            const STOPPED: &str =
+                "stopped trusting this workspace: its allow and read_only rules no longer apply";
+            const USAGE: &str =
+                "/trust applies this workspace's allow and read_only rules; /trust off stops";
+            let workspace = &ready.workspace_rules;
+            let waiting = workspace.needing_trust();
+            let result = match argument {
+                "" if waiting.is_empty() => Ok(NOTHING.to_owned()),
+                "" => workspace
+                    .trust()
+                    .and_then(|()| workspace.reapply(&ready.policy))
+                    .map(|()| format!("trusted this workspace: {} now apply", waiting.join(", "))),
+                "off" => workspace
+                    .untrust()
+                    .and_then(|()| workspace.reapply(&ready.policy))
+                    .map(|()| STOPPED.to_owned()),
+                _ => Ok(USAGE.to_owned()),
+            };
+            match result {
+                Ok(text) => self.view.notice(Level::Info, text),
+                Err(error) => self.view.notice(Level::Warn, format!("{error:#}")),
+            }
+            return;
+        }
         if command == "/rules" {
             let rules = ready.policy.list();
             let count = rules.len();
@@ -1812,12 +1838,22 @@ impl App {
                 "yours",
                 format!("[rules] in {}", ready.config_path.display()),
             ));
+            let trust = match ready.workspace_rules.needing_trust().is_empty() {
+                true => "nothing to trust",
+                false if ready.workspace_rules.trusted() => "trusted (/trust off to stop)",
+                false => "not trusted: allow and read_only wait for /trust",
+            };
             entries.push(listing::Entry::new(
                 "where",
                 "workspace",
+                format!("[rules] in {}: {trust}", crate::paths::PROJECT_CONFIG),
+            ));
+            entries.push(listing::Entry::new(
+                "where",
+                "yours here",
                 format!(
-                    "[rules] in {}: ask and deny only",
-                    crate::paths::PROJECT_CONFIG
+                    "[rules] in {}: \"always allow … in this workspace\" writes here",
+                    crate::paths::LOCAL_CONFIG
                 ),
             ));
             let reach = match count {

@@ -8,6 +8,7 @@ mod mcp;
 mod paths;
 mod provider;
 mod tools;
+mod trust;
 mod ui;
 
 use std::io::IsTerminal;

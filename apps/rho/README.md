@@ -90,9 +90,13 @@ verbosity = "normal"      # normal (default) or verbose: how much of each call s
 compat = ["claude"]       # also read .claude/skills and ~/.claude/skills
 skill_dirs = ["~/shared/skills", "/opt/team/skills"]  # additional folders containing <name>/SKILL.md
 
-[rules]                   # "always allow" adds here
+[rules]                   # "always allow … everywhere" adds here
 allow = ["exec_command(cargo test)", "mcp__exa__*"]
 deny = ["exec_command(git push)"]
+read_only = ["mcp__exa__search"]   # tools that only read; this decides no calls
+
+[rules.agents.researcher] # rules for one subagent only
+deny = ["mcp__github__*"]
 
 [mcp.exa]                 # a server: `url` (streamable HTTP) or `command` and `args` (stdio)
 url = "https://mcp.exa.ai/mcp"
@@ -122,6 +126,12 @@ The Markdown body supplies the instructions. Frontmatter sets `name`, `descripti
 
 Set `access: read_only` to restrict a subagent and its descendants. This does not add tools. Include `exec_command` in `tools` if the subagent needs shell commands such as `git diff`. On macOS, those commands cannot write to the workspace, reach network or local services, or escalate. On platforms without this isolation, the subagent refuses to start. Omit `access` to keep the existing behavior.
 
+### Workspace rules
+
+A workspace can bring rules too: the project's `.rho/config.toml`, which you may share in the repository, and your own `.rho/config.local.toml`, which "always allow … in this workspace" writes. Each takes the same `[rules]` as `config.toml`. Rules from all three files are checked together, deny first: a `deny` in any of them beats an `allow` in another, and `/rules` shows every rule and where it came from.
+
+Their `ask` and `deny` rules always apply. Their `allow` and `read_only` rules grant something, so the project's apply only once you trust the workspace: rho lists them at start, and `/trust` applies them. Trusting records exactly those rules; when they change, they wait for `/trust` again. `/trust off` stops. Your `.rho/config.local.toml` needs no trust unless git tracks it, since then it is the repository's too; keep it out of version control. Neither file can let a command out of the sandbox: only your `config.toml` can allow that.
+
 ### Workspace MCP approvals
 
 Choose **Always allow this tool in this workspace** at an MCP prompt to allow later calls with any arguments to that exact tool on the same configured connection. A workspace is the folder you opened; it need not be a Git repository. Opening a nested folder separately does not inherit the grant.
@@ -133,7 +143,9 @@ Use `/mcp grants` to see this workspace's grants and `/mcp revoke <grant-id>` to
 | Path | What |
 | --- | --- |
 | `~/.config/rho/config.toml` | Everything rho is configured with (below) |
-| `.rho/config.toml` | Workspace `[rules]` (`ask` and `deny` only) and `[skills]` visibility |
+| `.rho/config.toml` | Workspace `[rules]` (`allow` and `read_only` once you `/trust` it) and `[skills]` visibility |
+| `.rho/config.local.toml` | Your own `[rules]` for this workspace; "always allow … in this workspace" writes here |
+| `~/.config/rho/workspace-trust/` | The workspaces you trust, and the rules you trusted in each |
 | `~/.config/rho/agents/*.md`, `.rho/agents/*.md` | Personal and workspace [subagent definitions](#optional-subagents) |
 | `.agents/skills`, `~/.config/rho/skills`, `skill_dirs`, `~/.agents/skills` | Skills, one folder each with a `SKILL.md`. For duplicate names, workspace skills win, then rho's, then `skill_dirs` (later entries win), then shared user skills. Relative `skill_dirs` entries resolve from the directory containing rho's `config.toml`; `~/` resolves from your home directory. `$XDG_CONFIG_HOME` overrides `~/.config`. `/skill:<name> [request]` starts one; `/skills` lists them and sets their workspace visibility. |
 | `~/.config/rho/AGENTS.md`, `AGENTS.md` | Instructions, with the workspace's from its root down |
