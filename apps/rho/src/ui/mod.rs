@@ -1799,12 +1799,12 @@ impl App {
             let count = rules.len();
             let mut entries: Vec<listing::Entry> = rules
                 .into_iter()
-                .map(|(rule, decision)| {
-                    listing::Entry::new(
-                        "rules",
-                        format!("{decision:?}").to_lowercase(),
-                        rule.to_string(),
-                    )
+                .map(|entry| {
+                    let mut text = entry.rule.to_string();
+                    if let Some(agent) = &entry.agent {
+                        text.push_str(&format!(" · {agent}"));
+                    }
+                    listing::Entry::new("rules", entry.effect.to_string(), text)
                 })
                 .collect();
             entries.push(listing::Entry::new(

@@ -217,7 +217,12 @@ impl Grants {
                     return hook::Decision::Deny("unknown MCP connection".into());
                 };
                 let selector = format!("mcp__{}__{}", grant.server, grant.tool);
-                let verdict = policy.decide_with_alias(&e.call, cx.session_id(), Some(&selector));
+                let verdict = policy.decide(
+                    &e.call,
+                    manifatura::policy::Context::new(cx.session_id())
+                        .agent(cx.agent_name())
+                        .alias(&selector),
+                );
                 let always_ask = grants.servers[&grant.server].approve;
                 match verdict.decision {
                     Decision::Deny => {

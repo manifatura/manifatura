@@ -645,26 +645,26 @@ fn read_agents(dir: &Path, problems: &mut Vec<String>) -> Vec<(PathBuf, Definiti
 /// commands out of the sandbox), then rho's defaults.
 fn policy(
     user: &Rules,
-    mut project: Rules,
+    project: Rules,
     config_path: &Path,
     exec: &Exec,
     problems: &mut Vec<String>,
 ) -> Result<Policy> {
+    let user_source = config_path.display().to_string();
     let mut policy = Policy::new()
-        .rules(user)
-        .map_err(|e| anyhow::anyhow!("[rules] in {}: {e}", config_path.display()))?;
-    if !project.allow.is_empty() {
+        .rules(&user_source, user)
+        .map_err(|e| anyhow::anyhow!("[rules] in {user_source}: {e}"))?;
+    let grants = project.grants();
+    if !grants.is_empty() {
         problems.push(format!(
-            "{} allows {}: workspace rules may only ask and deny, so these were left out; add them under [rules] \
-             in {} to allow them",
+            "{} grants {}: workspace rules may only ask and deny, so these were left out; add them under [rules] \
+             in {user_source} to allow them",
             paths::PROJECT_CONFIG,
-            project.allow.join(", "),
-            config_path.display()
+            grants.join(", "),
         ));
-        project.allow.clear();
     }
     policy = policy
-        .rules(&project)
+        .rules(paths::PROJECT_CONFIG, &project.restrictions())
         .map_err(|e| anyhow::anyhow!("[rules] in {}: {e}", paths::PROJECT_CONFIG))?;
     let typing = exec.clone();
     let mut policy = policy
@@ -893,7 +893,11 @@ mod tests {
         )
         .unwrap();
         let s = SessionId::from("s");
-        let decide = |c: &ToolCall| policy.decide(c, &s).decision;
+        let decide = |c: &ToolCall| {
+            policy
+                .decide(c, manifatura::policy::Context::new(&s))
+                .decision
+        };
         assert_eq!(
             decide(&call("exec_command", json!({"cmd": "npm install"}))),
             Decision::Allow,
