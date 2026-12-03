@@ -261,27 +261,6 @@ pub(crate) async fn prepare(
         &exec,
         &mut problems,
     )?;
-    let workspace = cwd.clone();
-    let read_policy = policy.clone();
-    let subagents = subagents(
-        &paths::config_dir().join("agents"),
-        &cwd.join(PROJECT_AGENTS),
-        &policy,
-        &mut problems,
-    )
-    .with_read_only(move |agent| {
-        read_only_agent(agent, &workspace, &read_policy).map_err(|e| e.to_string())
-    })
-    .on_event(move |p: &Progress| {
-        let _ = progress.send(p.clone());
-    });
-    if !subagents.list().is_empty() {
-        tools.push(subagents.tool());
-    }
-
-    // The UI adds MCP tools as servers connect. Install their catalog even if all are disabled.
-    let deferred = tools.iter().any(|tool| tool.is_deferred()) || !servers.is_empty();
-
     let home = std::env::var_os("HOME");
     let mut files = ContextFiles::new()
         .max_bytes(32 * 1024)
@@ -308,6 +287,42 @@ pub(crate) async fn prepare(
     let live_skills = LiveSkills::default();
     live_skills.update(&skills);
     problems.extend(skills.warnings().iter().cloned());
+    let parts = PromptParts {
+        files: files.clone(),
+        skills: skills.clone(),
+        cwd: cwd.clone(),
+    };
+    // Every tool rho has when a subagent is built: its own, the task tool, and the skill and catalog tools.
+    let mut known: Vec<String> = tools.iter().map(|t| t.name().to_owned()).collect();
+    known.extend(
+        [
+            manifatura::subagents::TASK_TOOL,
+            SKILL_TOOL,
+            kit::SEARCH_TOOL,
+            kit::CALL_TOOL,
+        ]
+        .map(str::to_owned),
+    );
+    let workspace = cwd.clone();
+    let subagents = subagents(
+        &paths::config_dir().join("agents"),
+        &cwd.join(PROJECT_AGENTS),
+        &policy,
+        &parts,
+        &known,
+        &mut problems,
+    )
+    .with_read_only(move |agent| read_only_agent(agent, &workspace).map_err(|e| e.to_string()))
+    .on_event(move |p: &Progress| {
+        let _ = progress.send(p.clone());
+    });
+    if !subagents.list().is_empty() {
+        tools.push(subagents.tool());
+    }
+
+    // The UI adds MCP tools as servers connect. Install their catalog even if all are disabled.
+    let deferred = tools.iter().any(|tool| tool.is_deferred()) || !servers.is_empty();
+
     tools.extend(skills.tool());
     let instructions = instructions(&tools, &files, &skills, &cwd);
 
@@ -332,9 +347,11 @@ pub(crate) async fn prepare(
     }
     // Keep live MCP guidance out of the fixed prompt. The catalog sees the live tool set and
     // unwraps run_tool before the approval hooks see the call.
+    // Tools a rule denies as a whole are left out once the MCP tools are in and before the catalog indexes them.
     agent = agent
         .hooks(kit::system_delta())
-        .hooks(mcp_connections.hooks());
+        .hooks(mcp_connections.hooks())
+        .hooks(policy.hide_denied(mcp_alias));
     if deferred {
         agent = agent.hooks(kit::catalog());
     }
@@ -413,26 +430,15 @@ const READ_ONLY_TOOLS: &[&str] = &[
     kit::SEARCH_TOOL,
 ];
 
-/// Drop tools that cannot run read-only before catalog discovery: built-ins that change things, and MCP tools
-/// a rule always denies the agent. The policy asks about any other MCP tool not known to only read. Check again
-/// at dispatch so a rule added since applies to an already running child as well.
-fn read_only_agent(agent: Agent, workspace: &Path, policy: &Policy) -> Result<Agent> {
-    fn permitted(tool: &Tool, policy: &Policy, agent: &str) -> bool {
-        let Some(alias) = mcp_alias(tool) else {
-            return READ_ONLY_TOOLS.contains(&tool.name());
-        };
-        let call = manifatura::ToolCall {
-            id: String::new(),
-            name: tool.name().to_owned(),
-            input: serde_json::Value::Null,
-        };
-        let session = SessionId::from("");
-        let cx = manifatura::policy::Context::new(&session)
-            .agent(agent)
-            .alias(&alias);
-        !policy.denies_tool(&call, cx)
-    }
-    let name = agent.agent_name().to_owned();
+/// Whether a read-only agent keeps `tool`: a built-in that reads or acts only in its sandbox, or any MCP tool,
+/// which the policy asks about until a `read_only` rule names it.
+fn permitted(tool: &Tool) -> bool {
+    tool.remote_origin().is_some() || READ_ONLY_TOOLS.contains(&tool.name())
+}
+
+/// Drop the built-ins that change things before catalog discovery, and check again at dispatch. Tools a rule
+/// denies as a whole are hidden for every agent by the policy's own hook.
+fn read_only_agent(agent: Agent, workspace: &Path) -> Result<Agent> {
     if std::env::temp_dir()
         .canonicalize()?
         .starts_with(workspace.canonicalize()?)
@@ -443,13 +449,12 @@ fn read_only_agent(agent: Agent, workspace: &Path, policy: &Policy) -> Result<Ag
     let remove: Vec<_> = agent
         .tool_list()
         .iter()
-        .filter(|t| !permitted(t, policy, &name))
+        .filter(|t| !permitted(t))
         .map(|t| t.name().to_owned())
         .collect();
     let agent = remove
         .into_iter()
         .fold(agent, |a, name| a.without_tool(&name));
-    let policy = policy.clone();
     Ok(agent.env(sandbox).hooks_first(manifatura::Hooks::new().on(
         move |e: manifatura::hook::ToolCall, cx| {
             let target = if e.call.name == kit::CALL_TOOL {
@@ -458,9 +463,7 @@ fn read_only_agent(agent: Agent, workspace: &Path, policy: &Policy) -> Result<Ag
                 Some(e.call.clone())
             };
             let ok = target.as_ref().is_some_and(|call| {
-                cx.tool(&call.name)
-                    .is_some_and(|t| permitted(t, &policy, cx.agent_name()))
-                    && !is_escalation(call)
+                cx.tool(&call.name).is_some_and(permitted) && !is_escalation(call)
             });
             async move {
                 if ok {
@@ -636,21 +639,58 @@ fn skill_sources(
     skills.project(AGENTS_DIR)
 }
 
+/// What a subagent's own prompt holds besides its body and its tools' guidelines.
+#[derive(Clone)]
+pub(crate) struct PromptParts {
+    /// The context files (`AGENTS.md`), for a definition with `agents_md`.
+    pub(crate) files: Vec<ContextFile>,
+    /// The skills, for a subagent with the skill tool.
+    pub(crate) skills: SkillSet,
+    pub(crate) cwd: PathBuf,
+}
+
+/// A defined subagent's own agent, built from its parent's when its task starts: only the tools its `tools` name
+/// (and, read-only, none that change things), and a prompt of its own: rho's subagent preamble and its body, the
+/// guidelines of the tools it has, `AGENTS.md` unless it says not to, the skills when it can load them, and where
+/// and when it runs. The hooks are its parent's.
+fn subagent_agent(parent: Agent, definition: &Definition, parts: &PromptParts) -> Agent {
+    let mut agent = manifatura::subagents::keep_tools(parent, definition.tools.as_deref());
+    if definition.access == Some(manifatura::subagents::Access::ReadOnly) {
+        let writing: Vec<String> = agent
+            .tool_list()
+            .iter()
+            .filter(|t| !permitted(t))
+            .map(|t| t.name().to_owned())
+            .collect();
+        agent = writing.iter().fold(agent, |a, name| a.without_tool(name));
+    }
+    let tools = agent.tool_list().to_vec();
+    let body = format!("{AGENT_PREAMBLE}\n\n{}", definition.body.trim());
+    let mut prompt = SystemPrompt::new(body).tools(&tools);
+    if definition.agents_md {
+        prompt = prompt.context_files(&parts.files);
+    }
+    if tools.iter().any(|t| t.name() == SKILL_TOOL) {
+        prompt = prompt.skills(&parts.skills);
+    }
+    agent.with_instructions(prompt.cwd(&parts.cwd).date(today()).build())
+}
+
 /// A project definition replaces the entire personal definition of the same name, its rules included. A
 /// definition's `rules` apply to that agent and may only ask and deny: what an agent may do is yours to grant.
+/// A defined subagent is an agent of its own ([`subagent_agent`]); one with `fork` runs the session's agent, with
+/// its body before the task. A `tools` name that is no tool rho has is a problem, as a likely typo.
 fn subagents(
     personal: &Path,
     project: &Path,
     policy: &Policy,
+    parts: &PromptParts,
+    known: &[String],
     problems: &mut Vec<String>,
 ) -> Subagents {
     let mut agents = BTreeMap::new();
     for dir in [personal, project] {
         for (path, definition) in read_agents(dir, problems) {
-            let mut definition = definition;
-            definition.body = format!("{AGENT_PREAMBLE}\n\n{}", definition.body.trim());
-            // Until rho builds a subagent's own prompt, every subagent runs as a fork of the session's agent.
-            definition.fork = true;
             tracing::debug!("subagent {} from {}", definition.name, path.display());
             agents.insert(definition.name.clone(), (path, definition));
         }
@@ -664,7 +704,27 @@ fn subagents(
             problems.push(format!("{}: rules: {error}", path.display()));
             continue;
         }
-        list.push(Subagent::from_definition(definition));
+        for name in definition.tools.iter().flatten() {
+            if !name.contains('*') && !name.starts_with("mcp__") && !known.contains(name) {
+                problems.push(format!(
+                    "{}: tools names `{name}`, which is no tool rho has",
+                    path.display()
+                ));
+            }
+        }
+        let subagent = match definition.fork {
+            true => {
+                let mut definition = definition;
+                definition.body = format!("{AGENT_PREAMBLE}\n\n{}", definition.body.trim());
+                Subagent::from_definition(definition)
+            }
+            false => {
+                let (definition, parts) = (definition.clone(), parts.clone());
+                Subagent::from_definition(definition.clone())
+                    .shape(move |parent| Ok(subagent_agent(parent, &definition, &parts)))
+            }
+        };
+        list.push(subagent);
     }
     Subagents::new(list)
 }
@@ -933,39 +993,95 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_read_only_agent_keeps_the_mcp_tools_no_rule_denies_it_and_no_writing_built_ins() {
+    fn a_read_only_agent_keeps_its_mcp_tools_and_drops_the_built_ins_that_change_things() {
         let workspace = std::env::temp_dir().join(manifatura::new_id());
         std::fs::create_dir_all(&workspace).unwrap();
-        let remote = |server: &str, name: &str| {
-            Tool::new(format!("{server}__{name}"), "A remote tool.")
-                .run_json(json!({"type": "object"}), |_, _| async { Ok("ok") })
-                .with_remote_origin(server, name)
-        };
         let agent = Agent::new("…")
             .name("researcher")
             .tool(manifatura::tools::read())
             .tool(crate::tools::apply_patch())
             .tool(crate::tools::update_plan())
             .tool(remote("exa", "search"))
-            .tool(remote("exa", "crawl"))
             .tool(remote("slack", "read_thread"));
-        let rules: Rules = serde_json::from_value(json!({
-            "deny": ["mcp__exa__crawl"],
-            "agents": {
-                "researcher": { "deny": ["mcp__slack__*"] },
-                "other": { "deny": ["mcp__exa__search"] }
-            }
-        }))
-        .unwrap();
-        let policy = Policy::new().rules("config.toml", &rules).unwrap();
-        let kept: Vec<String> = read_only_agent(agent, &workspace, &policy)
+        let kept: Vec<String> = read_only_agent(agent, &workspace)
             .unwrap()
             .tool_list()
             .iter()
             .map(|t| t.name().to_owned())
             .collect();
-        assert_eq!(kept, ["read", "update_plan", "exa__search"]);
+        assert_eq!(
+            kept,
+            ["read", "update_plan", "exa__search", "slack__read_thread"]
+        );
         let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    /// A tool from the MCP server `server`.
+    fn remote(server: &str, name: &str) -> Tool {
+        Tool::new(format!("{server}__{name}"), "A remote tool.")
+            .run_json(json!({"type": "object"}), |_, _| async { Ok("ok") })
+            .with_remote_origin(server, name)
+    }
+
+    #[test]
+    fn a_defined_subagent_gets_a_prompt_of_its_own_for_the_tools_it_has() {
+        let parent = Agent::new("You are rho, a coding agent.")
+            .tool(manifatura::tools::read())
+            .tool(crate::tools::apply_patch())
+            .tool(crate::tools::update_plan())
+            .tool(remote("exa", "search"))
+            .tool(remote("exa", "crawl"));
+        let parts = PromptParts {
+            files: vec![ContextFile {
+                path: PathBuf::from("/w/AGENTS.md"),
+                text: "Prefer small commits.".into(),
+            }],
+            skills: SkillSet::default(),
+            cwd: PathBuf::from("/w"),
+        };
+        let definition = |front: &str| {
+            Definition::parse(&format!(
+                "---\nname: researcher\ndescription: Researches.\n{front}---\nYou research one question.\n"
+            ))
+            .unwrap()
+        };
+        let names = |a: &Agent| -> Vec<String> {
+            a.tool_list().iter().map(|t| t.name().to_owned()).collect()
+        };
+
+        let child = subagent_agent(
+            parent.clone(),
+            &definition("tools: [read, update_plan, \"mcp__exa__search\"]\n"),
+            &parts,
+        );
+        assert_eq!(names(&child), ["read", "update_plan", "exa__search"]);
+        let prompt = child.instructions();
+        assert!(prompt.starts_with(AGENT_PREAMBLE.trim_end()), "{prompt}");
+        assert!(prompt.contains("You research one question."), "{prompt}");
+        assert!(
+            !prompt.contains("You are rho, a coding agent."),
+            "not the main prompt"
+        );
+        assert!(
+            prompt.contains("Prefer small commits."),
+            "AGENTS.md by default"
+        );
+        assert!(
+            !prompt.contains("apply_patch"),
+            "no guideline for a tool it lacks: {prompt}"
+        );
+        assert!(prompt.contains("update_plan"), "{prompt}");
+
+        let without = subagent_agent(parent.clone(), &definition("agents_md: false\n"), &parts);
+        assert!(!without.instructions().contains("Prefer small commits."));
+        assert_eq!(names(&without).len(), 5, "without `tools`, all of them");
+
+        let read_only = subagent_agent(parent, &definition("access: read_only\n"), &parts);
+        assert_eq!(
+            names(&read_only),
+            ["read", "update_plan", "exa__search", "exa__crawl"]
+        );
+        assert!(!read_only.instructions().contains("apply_patch"));
     }
 
     #[cfg(target_os = "macos")]
@@ -976,7 +1092,6 @@ mod tests {
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(workspace.join("notes"), "original").unwrap();
-        let policy = Policy::new();
         let reviewer = Definition::parse(
             "---\nname: reviewer\ndescription: Inspect\naccess: read_only\n---\n",
         )
@@ -986,9 +1101,7 @@ mod tests {
             Subagent::like_parent("helper", "Inspect"),
         ])
         .max_depth(2)
-        .with_read_only(move |agent| {
-            read_only_agent(agent, &workspace, &policy).map_err(|e| e.to_string())
-        });
+        .with_read_only(move |agent| read_only_agent(agent, &workspace).map_err(|e| e.to_string()));
         let provider = ScriptedProvider::new()
             .call("task",json!({"agent":"reviewer","prompt":"inspect"}))
             .call("task",json!({"agent":"helper","prompt":"inspect"}))
@@ -1044,6 +1157,7 @@ mod tests {
         let workspace = crate::trust::WorkspaceRules::load(&dir, &dir, Rules::default()).unwrap();
         let user = Rules {
             allow: vec!["mcp__exa__*".into()],
+            deny: vec!["mcp__exa__delete".into()],
             ..Rules::default()
         };
         let mut problems = Vec::new();
@@ -1061,11 +1175,9 @@ mod tests {
             "---\nname: reviewer\ndescription: Inspect\naccess: read_only\n---\n",
         )
         .unwrap();
-        let (ws, read_policy) = (dir.clone(), policy.clone());
-        let subs =
-            Subagents::new([Subagent::from_definition(reviewer)]).with_read_only(move |agent| {
-                read_only_agent(agent, &ws, &read_policy).map_err(|e| e.to_string())
-            });
+        let ws = dir.clone();
+        let subs = Subagents::new([Subagent::from_definition(reviewer)])
+            .with_read_only(move |agent| read_only_agent(agent, &ws).map_err(|e| e.to_string()));
         let crawl = Tool::new("exa__crawl", "Crawls.")
             .run_json(json!({"type": "object"}), |_, _| async { Ok("crawled") })
             .with_remote_origin("exa", "crawl");
@@ -1085,10 +1197,15 @@ mod tests {
             .call("exa__crawl", json!({}))
             .text("crawled twice")
             .text("done");
+        let delete = Tool::new("exa__delete", "Deletes.")
+            .run_json(json!({"type": "object"}), |_, _| async { Ok("deleted") })
+            .with_remote_origin("exa", "delete");
         let agent = Agent::new("test")
             .name(AGENT_NAME)
             .tool(&crawl)
+            .tool(&delete)
             .tool(subs.tool())
+            .hooks(policy.hide_denied(mcp_alias))
             .hooks(policy.hooks_with(&approvals, mcp_alias));
         let rt = Runtime::builder().provider(provider.clone()).build();
         rt.session(&agent, SessionId::new())
@@ -1108,6 +1225,13 @@ mod tests {
             })
             .collect();
         assert_eq!(child, ["crawled", "crawled"], "{child:?}");
+        assert!(
+            provider
+                .requests()
+                .iter()
+                .all(|r| r.tools.iter().all(|t| t.name != "exa__delete")),
+            "a tool denied as a whole is offered to neither"
+        );
         let asked = asked.lock().unwrap();
         assert_eq!(
             asked.len(),
@@ -1217,8 +1341,14 @@ mod tests {
         let project = dir.join(PROJECT_AGENTS);
         let mut problems = Vec::new();
         let policy = Policy::new();
+        let parts = PromptParts {
+            files: Vec::new(),
+            skills: SkillSet::default(),
+            cwd: dir.clone(),
+        };
+        let known = ["read".to_string(), "grep".into()];
         assert!(
-            subagents(&personal, &project, &policy, &mut problems)
+            subagents(&personal, &project, &policy, &parts, &known, &mut problems)
                 .list()
                 .is_empty()
         );
@@ -1236,12 +1366,12 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join(PROJECT_AGENTS).join("broken.md"), "no frontmatter").unwrap();
         std::fs::write(
-            dir.join(PROJECT_AGENTS).join("old.md"),
-            "---\nname: old\ndescription: Old.\ntools: read\n---\n",
+            dir.join(PROJECT_AGENTS).join("typo.md"),
+            "---\nname: typo\ndescription: Typo.\ntools: [read, gerp, \"mcp__exa__*\"]\n---\n",
         )
         .unwrap();
-        let subagents = subagents(&personal, &project, &policy, &mut problems);
-        assert_eq!(subagents.list().len(), 1);
+        let subagents = subagents(&personal, &project, &policy, &parts, &known, &mut problems);
+        assert_eq!(subagents.list().len(), 2);
         let tool = subagents.tool();
         assert_eq!(tool.name(), "task");
         let about = &tool.spec().description;
@@ -1266,8 +1396,14 @@ mod tests {
         assert!(
             problems
                 .iter()
-                .any(|p| p.contains("old.md") && p.contains("tools")),
-            "a tools list is an error now: {problems:?}"
+                .any(|p| p.contains("typo.md: tools names `gerp`, which is no tool rho has")),
+            "{problems:?}"
+        );
+        assert!(
+            !problems
+                .iter()
+                .any(|p| p.contains("names `read`") || p.contains("names `mcp__exa__*`")),
+            "known names and MCP patterns pass: {problems:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

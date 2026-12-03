@@ -69,9 +69,11 @@ impl Connections {
         let connected = self.0.clone();
         Hooks::new().on(move |mut step: hook::Step, cx| {
             let connected = connected.lock().unwrap();
-            // Subagent IDs append ".<agent>-<id>" to the parent ID. Their inherited tools are
-            // a ceiling: refreshing a connection must not add tools removed by read-only access.
-            let child = cx.session_id().as_str().contains('.');
+            // A subagent's tools are a ceiling: refreshing a connection must not add tools its own tool list or
+            // read-only access left out.
+            let child = cx
+                .state::<usize>(manifatura::subagents::DEPTH_KEY)
+                .is_some();
             let mut tools = BTreeMap::new();
             let mut guidance = String::new();
             for (name, server) in connected.iter() {
@@ -465,10 +467,12 @@ mod tests {
             .hooks(connections.hooks());
         let provider = ScriptedProvider::new().text("done");
         let runtime = Runtime::builder().provider(provider.clone()).build();
-        let child = runtime.session(
-            &agent,
-            SessionId::from(format!("{}.reviewer-test", SessionId::new())),
-        );
+        // A subagent's session is known by its depth, not by its id.
+        let child = runtime.session(&agent, SessionId::from("child"));
+        child
+            .set_state(manifatura::subagents::DEPTH_KEY, 1)
+            .await
+            .unwrap();
         child.prompt("Review").await.unwrap().wait().await.unwrap();
         let requests = provider.requests();
         assert!(requests[0].tools.is_empty());
