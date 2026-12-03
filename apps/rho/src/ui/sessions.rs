@@ -12,9 +12,8 @@ use crate::provider::qualified;
 /// The `/sessions` picker: the row selected among those its search finds, and whether it asks to delete that one.
 #[derive(Default)]
 pub(super) struct SessionPicker {
-    pub(super) selected: usize,
+    pub(super) search: palette::Search,
     pub(super) delete: bool,
-    pub(super) query: String,
 }
 
 impl App {
@@ -25,7 +24,9 @@ impl App {
             .iter()
             .map(|s| format!("{}\t{}", s.label.as_deref().unwrap_or(s.id.as_str()), s.id))
             .collect();
-        let query = self.session_pick().map_or("", |pick| pick.query.as_str());
+        let query = self
+            .session_pick()
+            .map_or("", |pick| pick.search.query.as_str());
         palette::search(query, &texts)
     }
 
@@ -93,7 +94,7 @@ impl App {
                 self.modal = None;
             }
         } else if let Some(pick) = self.session_pick_mut() {
-            pick.selected = pick.selected.min(left.saturating_sub(1));
+            pick.search.selected = pick.search.selected.min(left.saturating_sub(1));
         }
     }
 

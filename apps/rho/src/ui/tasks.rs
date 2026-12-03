@@ -62,6 +62,27 @@ pub(crate) enum Task {
     Earlier(usize),
 }
 
+impl Task {
+    /// What stays the same of a task while the list around it changes.
+    fn key(&self) -> (u8, u64) {
+        match self {
+            Task::Command(p) => (0, u64::from(p.id)),
+            Task::Subagent(i) => (1, *i as u64),
+            Task::Earlier(_) => (2, 0),
+        }
+    }
+}
+
+impl Tasks {
+    /// The row selected in `list`: the pinned task's, wherever it is now, else the row the search has.
+    fn selected_in(&self, list: &[Task]) -> usize {
+        self.pinned
+            .and_then(|key| list.iter().position(|t| t.key() == key))
+            .unwrap_or(self.search.selected)
+            .min(list.len().saturating_sub(1))
+    }
+}
+
 /// How many finished tasks the panel shows before its "earlier" row.
 const FINISHED_SHOWN: usize = 5;
 
@@ -69,11 +90,12 @@ const FINISHED_SHOWN: usize = 5;
 /// shows.
 #[derive(Debug, Default)]
 pub(crate) struct Tasks {
-    pub(crate) selected: usize,
+    /// The search, and the row selected among what it finds.
+    pub(crate) search: super::palette::Search,
+    /// The task selected, so the highlight stays on it when finishing tasks reorder the list.
+    pub(crate) pinned: Option<(u8, u64)>,
     pub(crate) open: Option<u32>,
     pub(crate) earlier: bool,
-    /// What is typed into the list's search.
-    pub(crate) query: String,
 }
 
 /// What a key or a click in the panel does.
@@ -254,7 +276,7 @@ impl App {
         let Some(super::Modal::Tasks(tasks)) = &self.modal else {
             return Vec::new();
         };
-        if tasks.query.is_empty() {
+        if tasks.search.query.is_empty() {
             return self
                 .panel_list(tasks.earlier)
                 .into_iter()
@@ -263,7 +285,7 @@ impl App {
         }
         let all = self.task_list();
         let texts: Vec<String> = all.iter().map(|t| self.task_text(t)).collect();
-        let mut found: Vec<(Task, Vec<u32>)> = super::palette::search(&tasks.query, &texts)
+        let mut found: Vec<(Task, Vec<u32>)> = super::palette::search(&tasks.search.query, &texts)
             .into_iter()
             .map(|(i, hits)| (all[i].clone(), hits))
             .collect();
@@ -322,38 +344,28 @@ impl App {
                 _ => Action::Nothing,
             };
         }
-        tasks.selected = tasks.selected.min(list.len().saturating_sub(1));
-        match key.code {
-            _ if ctrl_c => Action::Close,
-            _ if stop => match list.get(tasks.selected) {
+        tasks.search.selected = tasks.selected_in(&list);
+        let query = tasks.search.query.clone();
+        let action = match key.code {
+            _ if stop => match list.get(tasks.search.selected) {
                 Some(Task::Command(p)) if p.exit.is_none() => Action::Kill(p.id),
                 _ => Action::Nothing,
             },
-            KeyCode::Esc if !tasks.query.is_empty() => {
-                tasks.query.clear();
-                tasks.selected = 0;
-                Action::Nothing
-            }
-            KeyCode::Esc => Action::Close,
-            KeyCode::Up => {
-                tasks.selected = tasks.selected.saturating_sub(1);
-                Action::Nothing
-            }
-            KeyCode::Down => {
-                tasks.selected = (tasks.selected + 1).min(list.len().saturating_sub(1));
-                Action::Nothing
-            }
-            KeyCode::Enter | KeyCode::Right => match list.get(tasks.selected) {
+            KeyCode::Enter | KeyCode::Right => match list.get(tasks.search.selected) {
                 Some(task) => Self::choose(tasks, task),
                 None => Action::Nothing,
             },
-            _ => {
-                if super::palette::typed(&mut tasks.query, &key) {
-                    tasks.selected = 0;
-                }
-                Action::Nothing
-            }
-        }
+            _ => match tasks.search.key(&key, list.len()) {
+                super::palette::Nav::Close => Action::Close,
+                _ => Action::Nothing,
+            },
+        };
+        // The highlight stays on the task now selected; a new search starts from its top.
+        tasks.pinned = match tasks.search.query == query {
+            true => list.get(tasks.search.selected).map(Task::key),
+            false => None,
+        };
+        action
     }
 
     fn choose(tasks: &mut Tasks, task: &Task) -> Action {
@@ -378,7 +390,8 @@ impl App {
         };
         match list.get(row) {
             Some(task) => {
-                tasks.selected = row;
+                tasks.search.selected = row;
+                tasks.pinned = Some(task.key());
                 Self::choose(tasks, task)
             }
             None => Action::Nothing,
@@ -458,8 +471,9 @@ impl App {
     fn tasks_list(&self, width: usize, height: usize) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
         let theme = super::theme::theme();
         let found = self.tasks_found();
-        let selected = self.tasks_open().map_or(0, |t| t.selected);
-        let query = self.tasks_open().map_or("", |t| t.query.as_str());
+        let list: Vec<Task> = found.iter().map(|(t, _)| t.clone()).collect();
+        let selected = self.tasks_open().map_or(0, |t| t.selected_in(&list));
+        let query = self.tasks_open().map_or("", |t| t.search.query.as_str());
         let running = super::theme::ok();
         let rows: Vec<super::palette::Row> = found
             .iter()
@@ -743,6 +757,17 @@ pub(super) const STRIP_ROWS: usize = 4;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_highlight_stays_on_its_task_when_the_list_reorders() {
+        let mut tasks = Tasks::default();
+        let before = [Task::Subagent(0), Task::Subagent(1), Task::Subagent(2)];
+        tasks.search.selected = 1;
+        tasks.pinned = Some(before[1].key());
+        let after = [Task::Subagent(1), Task::Subagent(0), Task::Subagent(2)];
+        assert_eq!(tasks.selected_in(&after), 0);
+        assert_eq!(tasks.selected_in(&after[1..]), 1, "gone: the row it was on");
+    }
 
     #[test]
     fn durations_are_short() {

@@ -2,7 +2,7 @@
 //! servers, commands, keys), `/help`, `/status`, `/rules`. Typing searches them; Tab narrows to one kind and
 //! Backspace on an empty search widens again; Enter does the row's thing; Esc clears the search, then closes.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -71,8 +71,7 @@ pub(crate) struct Listing {
     /// What the search line says on its right.
     reach: String,
     entries: Vec<Entry>,
-    selected: usize,
-    query: String,
+    search: palette::Search,
     /// The kinds Tab narrows to, and the one it has, if any.
     scopes: Vec<&'static str>,
     narrowed: Option<usize>,
@@ -134,8 +133,7 @@ impl Listing {
             scope: scope.into(),
             reach: reach.into(),
             entries,
-            selected: 0,
-            query: String::new(),
+            search: palette::Search::default(),
             scopes: Vec::new(),
             narrowed: None,
         }
@@ -164,7 +162,7 @@ impl Listing {
             .map(|e| format!("{}\t{} {}", e.name, e.about, e.group))
             .collect();
         let scope = self.narrowed.map(|n| self.scopes[n]);
-        let mut found: Vec<(usize, Vec<u32>)> = palette::search(&self.query, &texts)
+        let mut found: Vec<(usize, Vec<u32>)> = palette::search(&self.search.query, &texts)
             .into_iter()
             .filter(|(i, _)| scope.is_none_or(|s| self.entries[*i].group == s))
             .collect();
@@ -178,38 +176,32 @@ impl Listing {
         if key.kind == KeyEventKind::Release {
             return None;
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let found = self.found();
+        match self.search.key(&key, found.len()) {
+            palette::Nav::Close => return Some(Outcome::Close),
+            palette::Nav::Done => return None,
+            palette::Nav::Other => {}
+        }
         match key.code {
-            KeyCode::Char('c') if ctrl => return Some(Outcome::Close),
-            KeyCode::Esc if !self.query.is_empty() => {
-                self.query.clear();
-                self.selected = 0;
-            }
-            KeyCode::Esc => return Some(Outcome::Close),
             KeyCode::Tab if !self.scopes.is_empty() => {
                 self.narrowed = match self.narrowed {
                     None => Some(0),
                     Some(n) if n + 1 < self.scopes.len() => Some(n + 1),
                     Some(_) => None,
                 };
-                self.selected = 0;
+                self.search.selected = 0;
             }
-            KeyCode::Backspace if self.query.is_empty() && self.narrowed.is_some() => {
+            KeyCode::Backspace if self.narrowed.is_some() => {
                 self.narrowed = None;
-                self.selected = 0;
+                self.search.selected = 0;
             }
-            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down => self.selected = (self.selected + 1).min(found.len().saturating_sub(1)),
             KeyCode::Enter => {
-                let entry = found.get(self.selected).map(|(i, _)| &self.entries[*i]);
+                let entry = found
+                    .get(self.search.selected)
+                    .map(|(i, _)| &self.entries[*i]);
                 return entry.and_then(|e| e.run.clone()).map(Outcome::Run);
             }
-            _ => {
-                if palette::typed(&mut self.query, &key) {
-                    self.selected = 0;
-                }
-            }
+            _ => {}
         }
         None
     }
@@ -246,7 +238,7 @@ impl Listing {
                 }
             })
             .collect();
-        let selected = self.selected.min(rows.len().saturating_sub(1));
+        let selected = self.search.selected.min(rows.len().saturating_sub(1));
         let runs = found
             .get(selected)
             .is_some_and(|(i, _)| self.entries[*i].run.is_some());
@@ -268,7 +260,7 @@ impl Listing {
         };
         palette::List {
             scope,
-            query: &self.query,
+            query: &self.search.query,
             searches: true,
             reach,
             header: None,
@@ -277,7 +269,7 @@ impl Listing {
             name_width,
             detail: vec![],
             keys: &keys,
-            empty: format!("Nothing matches \"{}\"", self.query),
+            empty: format!("Nothing matches \"{}\"", self.search.query),
         }
         .lines(width, height)
     }

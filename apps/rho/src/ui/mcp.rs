@@ -54,9 +54,8 @@ pub(crate) enum Outcome {
 
 #[derive(Default)]
 pub(crate) struct McpPicker {
-    /// The selected row, among the servers the search matches.
-    selected: usize,
-    query: String,
+    /// The search, and the selected row among the servers it matches.
+    search: palette::Search,
     scope: Scope,
 }
 
@@ -127,7 +126,7 @@ impl McpPicker {
             .iter()
             .map(|s| format!("{}\t{}", s.name, s.target()))
             .collect();
-        palette::search(&self.query, &texts)
+        palette::search(&self.search.query, &texts)
     }
 
     pub(crate) fn key(&mut self, key: KeyEvent, servers: &[Server]) -> Option<Outcome> {
@@ -136,25 +135,20 @@ impl McpPicker {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let found = self.found(servers);
+        match self.search.key(&key, found.len()) {
+            palette::Nav::Close => return Some(Outcome::Close),
+            palette::Nav::Done => return None,
+            palette::Nav::Other => {}
+        }
         let selected = found
-            .get(self.selected.min(found.len().saturating_sub(1)))
+            .get(self.search.selected.min(found.len().saturating_sub(1)))
             .map(|(i, _)| &servers[*i]);
         match key.code {
-            KeyCode::Esc if !self.query.is_empty() => {
-                self.query.clear();
-                self.selected = 0;
-            }
-            KeyCode::Esc => return Some(Outcome::Close),
-            KeyCode::Char('c') if ctrl => return Some(Outcome::Close),
             KeyCode::Char('r') if ctrl => {
                 let server = selected?;
                 if !matches!(server.status, Status::Disabled | Status::Starting) {
                     return Some(Outcome::Reconnect(server.name.clone()));
                 }
-            }
-            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down => {
-                self.selected = (self.selected + 1).min(found.len().saturating_sub(1));
             }
             KeyCode::Tab if key.kind == KeyEventKind::Press => {
                 self.scope = match self.scope {
@@ -169,11 +163,7 @@ impl McpPicker {
                 self.scope.change(server.availability, off)?;
                 return Some(Outcome::Disable(server.name.clone(), self.scope, off));
             }
-            _ => {
-                if palette::typed(&mut self.query, &key) {
-                    self.selected = 0;
-                }
-            }
+            _ => {}
         }
         None
     }
@@ -185,7 +175,7 @@ impl McpPicker {
             .filter(|s| matches!(s.status, Status::Connected(_)))
             .count();
         let found = self.found(servers);
-        let selected = self.selected.min(found.len().saturating_sub(1));
+        let selected = self.search.selected.min(found.len().saturating_sub(1));
         let name_width = servers
             .iter()
             .map(|s| s.name.width())
@@ -321,7 +311,7 @@ impl McpPicker {
         let title = format!("servers · {scope}");
         palette::List {
             scope: &title,
-            query: &self.query,
+            query: &self.search.query,
             searches: true,
             reach: format!("{connected} of {} connected", servers.len()),
             header: Some(header),
@@ -334,7 +324,7 @@ impl McpPicker {
                 "none yet: rho mcp add <name> --url <url>, or rho mcp add <name> -- <command>"
                     .into()
             } else {
-                format!("No server matches \"{}\"", self.query)
+                format!("No server matches \"{}\"", self.search.query)
             },
         }
         .lines(width, height)
@@ -414,12 +404,12 @@ mod tests {
             ] {
                 assert_eq!(column(&wide[1], label), column(&wide[row], value));
             }
-            picker.query = "外".into();
+            picker.search.query = "外".into();
             let filtered = rows(&picker, width);
             assert_eq!(filtered[1], wide[1]);
             assert_eq!(column(&filtered[2], "On"), column(&wide[3], "On"));
             assert_eq!(column(&filtered[2], "remote"), column(&wide[3], "remote"));
-            picker.query.clear();
+            picker.search.query.clear();
         }
         let narrow = rows(&picker, 74);
         assert!(!narrow[1].contains("TARGET"));
@@ -523,7 +513,7 @@ mod tests {
             Some(Outcome::Disable("linear".into(), Scope::Workspace, false))
         );
         assert_eq!(picker.key(key(KeyCode::Tab), &servers), None);
-        assert_eq!(picker.query, "li");
+        assert_eq!(picker.search.query, "li");
         assert_eq!(
             picker.key(key(KeyCode::Left), &servers),
             Some(Outcome::Disable("linear".into(), Scope::Global, true))

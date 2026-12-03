@@ -240,7 +240,7 @@ impl App {
         let inner = super::block::inner(width);
         if let Some(pick) = self.session_pick().filter(|pick| pick.delete) {
             let found = self.resume_found();
-            let (index, _) = found.get(pick.selected)?;
+            let (index, _) = found.get(pick.search.selected)?;
             let session = &self.sessions[*index];
             let current = self
                 .ready
@@ -526,8 +526,10 @@ impl App {
 
     /// The `/sessions` list: this directory's sessions, by title.
     pub(super) fn sessions_lines(&self, width: usize, height: usize) -> Vec<Line<'static>> {
-        let selected = self.session_pick().map_or(0, |pick| pick.selected);
-        let query = self.session_pick().map_or("", |pick| pick.query.as_str());
+        let selected = self.session_pick().map_or(0, |pick| pick.search.selected);
+        let query = self
+            .session_pick()
+            .map_or("", |pick| pick.search.query.as_str());
         let current = self.ready.as_ref().map(|ready| &ready.id);
         let found = self.resume_found();
         let rows: Vec<palette::Row> = found

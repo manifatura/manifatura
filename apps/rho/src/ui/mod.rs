@@ -982,7 +982,7 @@ impl App {
                 self.act(action).await;
             }
             Some(Modal::Sessions(pick)) => {
-                let selected = pick.selected;
+                let selected = pick.search.selected;
                 let found = self.resume_found();
                 let Some(Modal::Sessions(pick)) = &mut self.modal else {
                     return;
@@ -997,17 +997,8 @@ impl App {
                     }
                     return;
                 }
-                let last = found.len().saturating_sub(1);
                 match (key.code, ctrl) {
                     (KeyCode::Char('d'), true) => pick.delete = at.is_some(),
-                    (KeyCode::Up, _) => pick.selected = selected.saturating_sub(1),
-                    (KeyCode::Down, _) => pick.selected = (selected + 1).min(last),
-                    // Esc clears the search first, then closes.
-                    (KeyCode::Esc, _) if !pick.query.is_empty() => {
-                        pick.query.clear();
-                        pick.selected = 0;
-                    }
-                    (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => self.modal = None,
                     (KeyCode::Enter, _) => {
                         self.modal = None;
                         if let Some(session) = at.and_then(|at| self.sessions.get(at)) {
@@ -1015,8 +1006,8 @@ impl App {
                         }
                     }
                     _ => {
-                        if palette::typed(&mut pick.query, &key) {
-                            pick.selected = 0;
+                        if pick.search.key(&key, found.len()) == palette::Nav::Close {
+                            self.modal = None;
                         }
                     }
                 }
@@ -2733,7 +2724,7 @@ mod tests {
         app.input.insert_str("/sessions");
         app.key(enter).await;
         assert!(app.session_pick().is_some());
-        app.session_pick_mut().unwrap().query = from_menu.to_string();
+        app.session_pick_mut().unwrap().search.query = from_menu.to_string();
         app.key(enter).await;
         assert_eq!(app.ready.as_ref().unwrap().id, from_menu);
 
@@ -3581,7 +3572,10 @@ mod tests {
 
         // Enter on the row shows the rest.
         app.modal = Some(Modal::Tasks(Tasks {
-            selected: 9,
+            search: palette::Search {
+                selected: 9,
+                ..Default::default()
+            },
             ..Tasks::default()
         }));
         assert_eq!(
@@ -3670,7 +3664,7 @@ mod tests {
         );
         app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
             .await;
-        assert_eq!(app.session_pick().map(|p| p.selected), Some(10));
+        assert_eq!(app.session_pick().map(|p| p.search.selected), Some(10));
         // Ctrl-D asks first, and any key but Enter or y keeps the session.
         app.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
             .await;
@@ -3690,7 +3684,7 @@ mod tests {
         app.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
             .await;
         assert!(!app.session_pick().unwrap().delete && app.sessions.len() == 12);
-        assert_eq!(app.session_pick().map(|p| p.selected), Some(10));
+        assert_eq!(app.session_pick().map(|p| p.search.selected), Some(10));
         app.input(Input::Paste("ignored in picker".into())).await;
         app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .await;
@@ -3735,16 +3729,16 @@ mod tests {
         let confirm = KeyEvent::from(KeyCode::Enter);
         app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
             .await;
-        app.session_pick_mut().unwrap().query = other.to_string();
+        app.session_pick_mut().unwrap().search.query = other.to_string();
         app.key(delete).await;
         assert!(app.session_pick().unwrap().delete);
         app.key(confirm).await;
         assert_eq!(&app.ready.as_ref().unwrap().id, current.id());
-        assert_eq!(app.session_pick().map(|p| p.selected), Some(0));
+        assert_eq!(app.session_pick().map(|p| p.search.selected), Some(0));
         assert!(store.load(&other).await.unwrap().is_empty());
 
         app.command("/sessions").await;
-        app.session_pick_mut().unwrap().query = current.id().to_string();
+        app.session_pick_mut().unwrap().search.query = current.id().to_string();
         app.key(delete).await;
         assert!(app.session_pick().unwrap().delete);
         assert!(

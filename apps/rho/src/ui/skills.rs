@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use manifatura::skills::{SkillSet, Source, Visibility};
 
 use ratatui::text::{Line, Span};
@@ -70,8 +70,7 @@ pub(crate) enum Outcome {
 
 pub(crate) struct SkillsPicker {
     rows: Vec<Row>,
-    filter: String,
-    selected: usize,
+    search: palette::Search,
     tab: Tab,
 }
 
@@ -109,8 +108,7 @@ impl SkillsPicker {
             .collect();
         Self {
             rows,
-            filter: String::new(),
-            selected: 0,
+            search: palette::Search::default(),
             tab: Tab::Availability,
         }
     }
@@ -122,7 +120,7 @@ impl SkillsPicker {
             .iter()
             .map(|row| format!("{}\t{} {}", row.name, row.description, row.source))
             .collect();
-        palette::search(&self.filter, &texts)
+        palette::search(&self.search.query, &texts)
     }
 
     pub(crate) fn refresh(
@@ -140,24 +138,20 @@ impl SkillsPicker {
         if key.kind == KeyEventKind::Release {
             return None;
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shown = self.shown();
-        let at = shown.get(self.selected).map(|(i, _)| *i);
+        let at = shown.get(self.search.selected).map(|(i, _)| *i);
+        match self.search.key(&key, shown.len()) {
+            palette::Nav::Close => return Some(Outcome::Close),
+            palette::Nav::Done => return None,
+            palette::Nav::Other => {}
+        }
         match key.code {
-            KeyCode::Char('c') if ctrl => return Some(Outcome::Close),
             KeyCode::Tab if key.kind == KeyEventKind::Press => {
                 self.tab = match self.tab {
                     Tab::Availability => Tab::Discovery,
                     Tab::Discovery => Tab::Availability,
                 };
             }
-            KeyCode::Esc if !self.filter.is_empty() => {
-                self.filter.clear();
-                self.selected = 0;
-            }
-            KeyCode::Esc => return Some(Outcome::Close),
-            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down => self.selected = (self.selected + 1).min(shown.len().saturating_sub(1)),
             KeyCode::Left | KeyCode::Right => {
                 let row = &self.rows[at?];
                 let left = key.code == KeyCode::Left;
@@ -180,11 +174,7 @@ impl SkillsPicker {
                 let row = &self.rows[at?];
                 return row.enabled().then(|| Outcome::Insert(row.name.clone()));
             }
-            _ => {
-                if palette::typed(&mut self.filter, &key) {
-                    self.selected = 0;
-                }
-            }
+            _ => {}
         }
         None
     }
@@ -192,7 +182,7 @@ impl SkillsPicker {
     pub(super) fn lines(&self, width: u16, height: u16) -> Vec<Line<'static>> {
         let (width, height) = (usize::from(width), usize::from(height));
         let shown = self.shown();
-        let selected = self.selected.min(shown.len().saturating_sub(1));
+        let selected = self.search.selected.min(shown.len().saturating_sub(1));
         let name_width = self
             .rows
             .iter()
@@ -266,7 +256,7 @@ impl SkillsPicker {
         keys.push(("Esc", "Close"));
         palette::List {
             scope: &title,
-            query: &self.filter,
+            query: &self.search.query,
             searches: true,
             reach: format!("{} of {} · {on} on", rows.len(), self.rows.len()),
             header: Some(palette::header("SKILL", name_width, &columns, "", width)),
@@ -275,7 +265,7 @@ impl SkillsPicker {
             name_width,
             detail,
             keys: &keys,
-            empty: format!("No skill matches \"{}\"", self.filter),
+            empty: format!("No skill matches \"{}\"", self.search.query),
         }
         .lines(width, height)
     }
@@ -336,7 +326,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rows.contains("Discoverable · name only"), "{rows}");
-        assert_eq!(picker.filter, "dep");
+        assert_eq!(picker.search.query, "dep");
         assert_eq!(
             picker.key(key(KeyCode::Enter)),
             Some(Outcome::Insert("deploy".into()))

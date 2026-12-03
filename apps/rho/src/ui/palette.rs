@@ -305,6 +305,55 @@ pub(crate) fn keys(keys: &[(&str, &str)], width: usize) -> Line<'static> {
 
 /// What typing does to a palette's search: a character goes in, Backspace takes the last out. Whether the key
 /// was for the search.
+/// A picker's search, and the row it has selected among the rows the search finds.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Search {
+    pub(crate) query: String,
+    pub(crate) selected: usize,
+}
+
+/// What [`Search::key`] made of a key.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Nav {
+    /// Handled: the selection moved or the search changed.
+    Done,
+    /// The picker closes.
+    Close,
+    /// One of the picker's own keys.
+    Other,
+}
+
+impl Search {
+    /// The keys every picker shares: Ctrl-C closes, Esc clears the search and then closes, ↑↓ move among `rows`,
+    /// and typing searches, from the top.
+    pub(crate) fn key(&mut self, key: &crossterm::event::KeyEvent, rows: usize) -> Nav {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c') if ctrl => Nav::Close,
+            KeyCode::Esc if !self.query.is_empty() => {
+                self.query.clear();
+                self.selected = 0;
+                Nav::Done
+            }
+            KeyCode::Esc => Nav::Close,
+            KeyCode::Up => {
+                self.selected = self.selected.saturating_sub(1);
+                Nav::Done
+            }
+            KeyCode::Down => {
+                self.selected = (self.selected + 1).min(rows.saturating_sub(1));
+                Nav::Done
+            }
+            _ if typed(&mut self.query, key) => {
+                self.selected = 0;
+                Nav::Done
+            }
+            _ => Nav::Other,
+        }
+    }
+}
+
 pub(crate) fn typed(query: &mut String, key: &crossterm::event::KeyEvent) -> bool {
     use crossterm::event::{KeyCode, KeyModifiers};
     let plain = !key
@@ -326,6 +375,27 @@ pub(crate) fn typed(query: &mut String, key: &crossterm::event::KeyEvent) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_shares_the_keys_every_picker_has() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = KeyEvent::from;
+        let mut search = Search::default();
+        assert_eq!(search.key(&key(KeyCode::Down), 3), Nav::Done);
+        assert_eq!(search.key(&key(KeyCode::Down), 3), Nav::Done);
+        assert_eq!(search.key(&key(KeyCode::Down), 3), Nav::Done);
+        assert_eq!(search.selected, 2, "stops at the last row");
+        assert_eq!(search.key(&key(KeyCode::Char('g')), 3), Nav::Done);
+        assert_eq!((search.query.as_str(), search.selected), ("g", 0));
+        assert_eq!(search.key(&key(KeyCode::Enter), 3), Nav::Other);
+        assert_eq!(search.key(&key(KeyCode::Esc), 3), Nav::Done, "clears first");
+        assert!(search.query.is_empty());
+        assert_eq!(search.key(&key(KeyCode::Esc), 3), Nav::Close);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(search.key(&ctrl_c, 3), Nav::Close);
+        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(search.key(&ctrl_d, 3), Nav::Other, "the picker's own");
+    }
 
     #[test]
     fn search_puts_the_best_match_first_and_says_where_the_name_matched() {
