@@ -238,9 +238,9 @@ impl App {
     pub(super) fn action_lines(&self, width: usize) -> Option<Vec<Line<'static>>> {
         let theme = theme();
         let inner = super::block::inner(width);
-        if self.resume_delete {
+        if let Some(pick) = self.session_pick().filter(|pick| pick.delete) {
             let found = self.resume_found();
-            let (index, _) = found.get(self.resume_pick?)?;
+            let (index, _) = found.get(pick.selected)?;
             let session = &self.sessions[*index];
             let current = self
                 .ready
@@ -282,47 +282,48 @@ impl App {
             lines.extend(block.lines(width));
             return Some(lines);
         }
-        let (block, keys) = if let Some(crate::connect::Dialog::Key(key)) = &self.connect {
-            key_block(key, inner)
-        } else if let Some(sign) = &self.mcp_sign {
-            let mut body = vec![
-                Line::default(),
-                Line::raw(
-                    "Opened the sign-in in your browser. On another machine, open this there:",
-                ),
-                Line::styled(clip(&sign.url, inner), Style::new().fg(theme.info)),
-                Line::default(),
-                Line::raw("then paste the address the browser ends on:"),
-                Line::from(vec![
-                    Span::styled(
-                        clip(&sign.address, inner.saturating_sub(2)),
-                        Style::new().fg(theme.bright),
+        let (block, keys) =
+            if let Some(super::Modal::Connect(crate::connect::Dialog::Key(key))) = &self.modal {
+                key_block(key, inner)
+            } else if let Some(sign) = &self.mcp_sign {
+                let mut body = vec![
+                    Line::default(),
+                    Line::raw(
+                        "Opened the sign-in in your browser. On another machine, open this there:",
                     ),
-                    Span::styled(" ", Style::new().bg(theme.text)),
-                ]),
-            ];
-            if let Some(problem) = &sign.problem {
-                body.push(Line::styled(
-                    clip(problem, inner),
-                    Style::new().fg(theme.error),
-                ));
-            }
-            let block = super::block::Block::new(
-                "sign in",
-                theme.accent,
-                vec![
-                    Span::styled(sign.name.clone(), Style::new().fg(theme.bright)),
-                    Span::styled("  ›  waiting for your browser", dim()),
-                ],
-            )
-            .fill(theme.waiting)
-            .facts(super::tasks::duration(sign.started.elapsed().as_secs()))
-            .status(super::block::Status::Running)
-            .body(body);
-            (block, "Enter use the pasted address · Esc cancel")
-        } else {
-            return None;
-        };
+                    Line::styled(clip(&sign.url, inner), Style::new().fg(theme.info)),
+                    Line::default(),
+                    Line::raw("then paste the address the browser ends on:"),
+                    Line::from(vec![
+                        Span::styled(
+                            clip(&sign.address, inner.saturating_sub(2)),
+                            Style::new().fg(theme.bright),
+                        ),
+                        Span::styled(" ", Style::new().bg(theme.text)),
+                    ]),
+                ];
+                if let Some(problem) = &sign.problem {
+                    body.push(Line::styled(
+                        clip(problem, inner),
+                        Style::new().fg(theme.error),
+                    ));
+                }
+                let block = super::block::Block::new(
+                    "sign in",
+                    theme.accent,
+                    vec![
+                        Span::styled(sign.name.clone(), Style::new().fg(theme.bright)),
+                        Span::styled("  ›  waiting for your browser", dim()),
+                    ],
+                )
+                .fill(theme.waiting)
+                .facts(super::tasks::duration(sign.started.elapsed().as_secs()))
+                .status(super::block::Status::Running)
+                .body(body);
+                (block, "Enter use the pasted address · Esc cancel")
+            } else {
+                return None;
+            };
         let mut lines = vec![Line::default()];
         lines.extend(block.lines(width));
         let mut hint = vec![Span::raw("   ")];
@@ -335,31 +336,26 @@ impl App {
     /// type one after `/`. At most `height` lines, `width` wide.
     pub(super) fn bar_lines(&mut self, width: usize, height: usize) -> Option<Vec<Line<'static>>> {
         let (w, h) = (width as u16, height as u16);
-        if let (Some(dialog), Some(ready)) = (&self.connect, &self.ready)
-            && !matches!(dialog, crate::connect::Dialog::Key(_))
-        {
-            return Some(connect_list(dialog, &ready.connection, width, height));
-        }
-        if self.resume_pick.is_some() {
-            return (!self.resume_delete).then(|| self.sessions_lines(width, height));
-        }
-        if let Some(rewind) = &self.rewind {
-            return Some(rewind.lines(w, h));
-        }
-        if self.tasks.is_some() {
-            return Some(self.tasks_lines(width, height));
-        }
-        if let Some(pick) = &self.skills_pick {
-            return Some(pick.lines(w, h));
-        }
-        if let Some(listing) = &self.listing {
-            return Some(listing.lines(w, h));
-        }
-        if let (Some(pick), Some(ready)) = (&self.mcp_pick, &self.ready) {
-            return Some(pick.lines(&ready.servers, w, h));
-        }
-        if let Some(pick) = &self.model_pick {
-            return Some(pick.lines(w, h));
+        use super::Modal;
+        match &self.modal {
+            Some(Modal::Connect(crate::connect::Dialog::Key(_))) => {}
+            Some(Modal::Connect(dialog)) => {
+                let ready = self.ready.as_ref()?;
+                return Some(connect_list(dialog, &ready.connection, width, height));
+            }
+            Some(Modal::Sessions(pick)) => {
+                return (!pick.delete).then(|| self.sessions_lines(width, height));
+            }
+            Some(Modal::Rewind(rewind)) => return Some(rewind.lines(w, h)),
+            Some(Modal::Tasks(_)) => return Some(self.tasks_lines(width, height)),
+            Some(Modal::Skills(pick)) => return Some(pick.lines(w, h)),
+            Some(Modal::Listing(listing)) => return Some(listing.lines(w, h)),
+            Some(Modal::Mcp(pick)) => {
+                let ready = self.ready.as_ref()?;
+                return Some(pick.lines(&ready.servers, w, h));
+            }
+            Some(Modal::Models(pick)) => return Some(pick.lines(w, h)),
+            None => {}
         }
         if self.commanding() {
             return Some(self.commands_lines(width, height));
@@ -530,7 +526,8 @@ impl App {
 
     /// The `/sessions` list: this directory's sessions, by title.
     pub(super) fn sessions_lines(&self, width: usize, height: usize) -> Vec<Line<'static>> {
-        let selected = self.resume_pick.unwrap_or(0);
+        let selected = self.session_pick().map_or(0, |pick| pick.selected);
+        let query = self.session_pick().map_or("", |pick| pick.query.as_str());
         let current = self.ready.as_ref().map(|ready| &ready.id);
         let found = self.resume_found();
         let rows: Vec<palette::Row> = found
@@ -557,7 +554,7 @@ impl App {
         let detail = chosen.map(|session| Line::styled(session.id.to_string(), dim()));
         palette::List {
             scope: "sessions",
-            query: &self.resume_query,
+            query,
             searches: true,
             reach: format!("{} of {} · this directory", rows.len(), self.sessions.len()),
             header: None,
@@ -571,7 +568,7 @@ impl App {
                 ("Ctrl-D", "delete"),
                 ("Esc", "clear, then close"),
             ],
-            empty: format!("No session matches \"{}\"", self.resume_query),
+            empty: format!("No session matches \"{query}\""),
         }
         .lines(width, height)
     }
@@ -769,9 +766,9 @@ impl App {
             .filter(|_| viewing.is_none())
             .map(|i| at(&parts, i));
         let tasks = self.tasks_button.is_some() || !self.children.is_empty();
-        let hint = if self.resume_delete {
+        let hint = if self.session_pick().is_some_and(|pick| pick.delete) {
             ""
-        } else if self.connect.is_some() || self.mcp_sign.is_some() {
+        } else if matches!(self.modal, Some(super::Modal::Connect(_))) || self.mcp_sign.is_some() {
             "Esc cancel"
         } else if self.transcript.selected.is_some() {
             "Enter open · c copy · @ attach · Alt-↑↓ next · Esc back"

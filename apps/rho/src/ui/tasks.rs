@@ -175,7 +175,7 @@ impl App {
     fn wakes(&self) -> bool {
         self.ready.is_some()
             && self.login.is_none()
-            && self.connect.is_none()
+            && !matches!(self.modal, Some(super::Modal::Connect(_)))
             && !self.main_view_ref().is_busy()
             && self.asks.is_empty()
             && self.abort.is_none()
@@ -251,7 +251,7 @@ impl App {
 
     /// The rows the list shows: the panel's, or with a search, every task it matches, best first.
     pub(super) fn tasks_found(&self) -> Vec<(Task, Vec<u32>)> {
-        let Some(tasks) = &self.tasks else {
+        let Some(super::Modal::Tasks(tasks)) = &self.modal else {
             return Vec::new();
         };
         if tasks.query.is_empty() {
@@ -300,12 +300,12 @@ impl App {
 
     /// Opens the list; empty, it says so.
     pub(super) fn open_tasks(&mut self) {
-        self.tasks = Some(Tasks::default());
+        self.modal = Some(super::Modal::Tasks(Tasks::default()));
     }
 
     pub(super) fn tasks_key(&mut self, key: KeyEvent) -> Action {
         let list: Vec<Task> = self.tasks_found().into_iter().map(|(t, _)| t).collect();
-        let Some(tasks) = &mut self.tasks else {
+        let Some(super::Modal::Tasks(tasks)) = &mut self.modal else {
             return Action::Nothing;
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -373,7 +373,7 @@ impl App {
     /// A click on row `row` of the panel: it opens, as Enter would.
     pub(super) fn tasks_click(&mut self, row: usize) -> Action {
         let list: Vec<Task> = self.tasks_found().into_iter().map(|(t, _)| t).collect();
-        let Some(tasks) = &mut self.tasks else {
+        let Some(super::Modal::Tasks(tasks)) = &mut self.modal else {
             return Action::Nothing;
         };
         match list.get(row) {
@@ -390,7 +390,7 @@ impl App {
     /// goes to `task_rows` as an offset into these lines.
     pub(super) fn tasks_lines(&mut self, width: usize, height: usize) -> Vec<Line<'static>> {
         self.task_rows.clear();
-        let Some(tasks) = &self.tasks else {
+        let Some(super::Modal::Tasks(tasks)) = &self.modal else {
             return Vec::new();
         };
         let list = self.task_list();
@@ -458,8 +458,8 @@ impl App {
     fn tasks_list(&self, width: usize, height: usize) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
         let theme = super::theme::theme();
         let found = self.tasks_found();
-        let selected = self.tasks.as_ref().map_or(0, |t| t.selected);
-        let query = self.tasks.as_ref().map_or("", |t| t.query.as_str());
+        let selected = self.tasks_open().map_or(0, |t| t.selected);
+        let query = self.tasks_open().map_or("", |t| t.query.as_str());
         let running = super::theme::ok();
         let rows: Vec<super::palette::Row> = found
             .iter()

@@ -107,9 +107,22 @@ enum PendingMessage {
     ForSession { id: SessionId, text: String },
 }
 
+/// What covers the composer and takes the keys: one at a time, so what is drawn is what is typed into.
+enum Modal {
+    Connect(Dialog),
+    Sessions(sessions::SessionPicker),
+    Rewind(Rewind),
+    Models(ModelPicker),
+    Mcp(McpPicker),
+    Skills(SkillsPicker),
+    Listing(listing::Listing),
+    Tasks(Tasks),
+}
+
 struct App {
     transcript: Transcript,
-    connect: Option<Dialog>,
+    /// The picker or dialog open, if any.
+    modal: Option<Modal>,
     login: Option<tokio::task::JoinHandle<Result<()>>>,
     view: View,
     input: TextArea<'static>,
@@ -135,14 +148,6 @@ struct App {
         mpsc::UnboundedSender<TitleSuggestion>,
         mpsc::UnboundedReceiver<TitleSuggestion>,
     ),
-    /// Selected row while the session picker is open.
-    resume_pick: Option<usize>,
-    /// Whether the picker asks to make sure the selected session is to be deleted.
-    resume_delete: bool,
-    /// What is typed into the session picker's search.
-    resume_query: String,
-    /// The rewind picker, while it is open.
-    rewind: Option<Rewind>,
     /// The approvals waiting, oldest first.
     asks: VecDeque<Ask>,
     /// Set by a first Ctrl-C with nothing to stop; a second one quits.
@@ -163,12 +168,6 @@ struct App {
     commands: Option<broadcast::Receiver<ExecEvent>>,
     /// A subagent started with `/name task`: its name, the task, and what it reports.
     exploring: Option<(String, String, mpsc::UnboundedReceiver<Explored>)>,
-    /// The `/skills` list, while it is open.
-    skills_pick: Option<SkillsPicker>,
-    /// `/help`, `/status` or `/rules`, while one is open.
-    listing: Option<listing::Listing>,
-    /// The `/mcp` list, while it is open.
-    mcp_pick: Option<McpPicker>,
     /// What servers started from `/mcp` report back.
     mcp_events: (
         mpsc::UnboundedSender<McpEvent>,
@@ -176,8 +175,6 @@ struct App {
     ),
     /// A sign-in to an MCP server under way, waiting as a block by the composer.
     mcp_sign: Option<McpSignIn>,
-    /// The `/models` grid, or `/effort`'s row of it, while it is open.
-    model_pick: Option<ModelPicker>,
     /// The model and effort `/new` starts on: the last chosen, else the config's.
     start_with: (Option<String>, Option<Effort>),
     /// The session IDs of commands left running in the background.
@@ -194,8 +191,7 @@ struct App {
     beside: Transcript,
     /// The agents strip's selected row, while ↓ has it.
     strip: Option<usize>,
-    /// The task panel, while it is open; its rows' screen lines, and the footer's tasks label, for clicks.
-    tasks: Option<Tasks>,
+    /// The task panel's rows' screen lines, and the footer's tasks label, for clicks.
     task_rows: Vec<(Rect, usize)>,
     tasks_button: Option<Rect>,
     /// The context the last model call started with, and the window.
@@ -462,7 +458,7 @@ impl App {
         let mut view = View::new();
         view.verbosity = options.verbosity;
         Self {
-            connect: None,
+            modal: None,
             transcript: Transcript::default(),
             login: None,
             view,
@@ -479,11 +475,6 @@ impl App {
             sessions: Vec::new(),
             named: BTreeSet::new(),
             titles: mpsc::unbounded_channel(),
-            resume_pick: None,
-            resume_delete: false,
-            resume_query: String::new(),
-            rewind: None,
-            listing: None,
             asks: VecDeque::new(),
             armed: false,
             tick: 0,
@@ -494,15 +485,12 @@ impl App {
             approvals: None,
             commands: None,
             exploring: None,
-            skills_pick: None,
-            mcp_pick: None,
             mcp_events: mpsc::unbounded_channel(),
             opening_mcp: JoinSet::new(),
             opening_servers: HashMap::new(),
             reconnecting_servers: HashMap::new(),
             pending_message: None,
             mcp_sign: None,
-            model_pick: None,
             start_with: (
                 options
                     .model
@@ -518,7 +506,6 @@ impl App {
             stashed: None,
             beside: Transcript::default(),
             strip: None,
-            tasks: None,
             task_rows: Vec::new(),
             tasks_button: None,
             context: None,
@@ -631,7 +618,7 @@ impl App {
                 }
                 // A first turn is what puts a new session in the store.
                 // Don't move rows under an open picker or its confirmation.
-                if self.resume_pick.is_none()
+                if !matches!(self.modal, Some(Modal::Sessions(_)))
                     && let Some(ready) = &self.ready
                 {
                     match recent_sessions(ready.store.as_ref()).await {
@@ -651,7 +638,7 @@ impl App {
         !self.startup_complete()
             || self.view.is_busy()
             || self.main_view_ref().is_busy()
-            || self.tasks.is_some()
+            || matches!(self.modal, Some(Modal::Tasks(_)))
     }
 
     fn startup_readiness(&self) -> StartupReadiness {
@@ -733,7 +720,9 @@ impl App {
         self.asked.clear();
         self.viewing = None;
         self.strip = None;
-        self.tasks = None;
+        if matches!(self.modal, Some(Modal::Tasks(_))) {
+            self.modal = None;
+        }
     }
 
     /// After a turn failed: one that no longer fit the window, even after a summary, goes back to before its
@@ -819,9 +808,9 @@ impl App {
         if self.sidebar_input(&input) {
             return;
         }
-        if let Some(dialog) = &mut self.connect {
+        if let Some(Modal::Connect(dialog)) = &mut self.modal {
             if let Some(action) = dialog.input(input) {
-                self.connect = None;
+                self.modal = None;
                 if let ConnectAction::Choose(method, key) = action {
                     self.connect_method(method, key).await;
                 }
@@ -850,9 +839,9 @@ impl App {
                 if self.log_button.is_some_and(|button| button.contains(at)) {
                     self.logs_open = !self.logs_open;
                 } else if self.tasks_button.is_some_and(|button| button.contains(at)) {
-                    match self.tasks {
-                        Some(_) => self.tasks = None,
-                        None => self.open_tasks(),
+                    match self.modal {
+                        Some(Modal::Tasks(_)) => self.modal = None,
+                        _ => self.open_tasks(),
                     }
                 } else if let Some(&(_, i)) =
                     self.task_rows.iter().find(|(rect, _)| rect.contains(at))
@@ -894,15 +883,7 @@ impl App {
                 }
             }
             Input::Paste(text)
-                if self.asks.is_empty()
-                    && self.resume_pick.is_none()
-                    && self.rewind.is_none()
-                    && self.tasks.is_none()
-                    && self.skills_pick.is_none()
-                    && self.listing.is_none()
-                    && self.mcp_pick.is_none()
-                    && self.model_pick.is_none()
-                    && self.strip.is_none() =>
+                if self.asks.is_empty() && self.modal.is_none() && self.strip.is_none() =>
             {
                 self.picked = 0;
                 self.completions_hidden = false;
@@ -912,6 +893,135 @@ impl App {
             _ => {}
         }
         self.files.sync(&self.input, self.completions_hidden);
+    }
+
+    /// The session picker, while it is open.
+    fn session_pick(&self) -> Option<&sessions::SessionPicker> {
+        match &self.modal {
+            Some(Modal::Sessions(pick)) => Some(pick),
+            _ => None,
+        }
+    }
+
+    fn session_pick_mut(&mut self) -> Option<&mut sessions::SessionPicker> {
+        match &mut self.modal {
+            Some(Modal::Sessions(pick)) => Some(pick),
+            _ => None,
+        }
+    }
+
+    /// The task panel, while it is open.
+    fn tasks_open(&self) -> Option<&Tasks> {
+        match &self.modal {
+            Some(Modal::Tasks(tasks)) => Some(tasks),
+            _ => None,
+        }
+    }
+
+    /// A key for the picker or dialog open: each says when it closes, and what to do then.
+    async fn modal_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match &mut self.modal {
+            None | Some(Modal::Connect(_)) => {}
+            Some(Modal::Rewind(rewind)) => match rewind.key(key) {
+                Some(Outcome::Cancel) => self.modal = None,
+                Some(Outcome::Go(point, restore)) => {
+                    self.modal = None;
+                    self.rewind_to(point, restore).await;
+                }
+                None => {}
+            },
+            Some(Modal::Models(pick)) => match pick.key(key) {
+                Some(models::Outcome::Cancel) => self.modal = None,
+                Some(models::Outcome::Choose(model, effort)) => {
+                    self.modal = None;
+                    self.use_model(model, effort).await;
+                }
+                None => {}
+            },
+            Some(Modal::Mcp(pick)) => {
+                if let Some(ready) = &self.ready
+                    && let Some(outcome) = pick.key(key, &ready.servers)
+                {
+                    self.mcp_outcome(outcome).await;
+                }
+            }
+            Some(Modal::Skills(pick)) => match pick.key(key) {
+                Some(skills::Outcome::Close) => self.modal = None,
+                Some(skills::Outcome::Insert(name)) => {
+                    self.modal = None;
+                    self.input = composer();
+                    self.input.insert_str(format!("/skill:{name} "));
+                }
+                Some(skills::Outcome::Availability(name, off)) => {
+                    self.change_skill_availability(name, off);
+                }
+                Some(skills::Outcome::Discovery(name, visibility)) => {
+                    self.change_skill_discovery(name, visibility);
+                }
+                None => {}
+            },
+            Some(Modal::Listing(list)) => match list.key(key) {
+                Some(listing::Outcome::Close) => self.modal = None,
+                Some(listing::Outcome::Run(act)) => {
+                    self.modal = None;
+                    match act {
+                        listing::Act::Command(command) => Box::pin(self.command(&command)).await,
+                        listing::Act::Resume(id) => self.resume(SessionId::from(id.as_str())).await,
+                        listing::Act::Model(model) => self.use_model(model, None).await,
+                        listing::Act::Insert(text) => {
+                            self.input = composer();
+                            self.input.insert_str(text);
+                        }
+                    }
+                }
+                None => {}
+            },
+            Some(Modal::Tasks(_)) => {
+                let action = self.tasks_key(key);
+                self.act(action).await;
+            }
+            Some(Modal::Sessions(pick)) => {
+                let selected = pick.selected;
+                let found = self.resume_found();
+                let Some(Modal::Sessions(pick)) = &mut self.modal else {
+                    return;
+                };
+                let at = found.get(selected).map(|(i, _)| *i);
+                // Ctrl-D asked to delete it: Enter or y does, any other key keeps it.
+                if std::mem::take(&mut pick.delete) {
+                    if let Some(at) = at
+                        && matches!(key.code, KeyCode::Enter | KeyCode::Char('y' | 'Y'))
+                    {
+                        self.delete_session(at).await;
+                    }
+                    return;
+                }
+                let last = found.len().saturating_sub(1);
+                match (key.code, ctrl) {
+                    (KeyCode::Char('d'), true) => pick.delete = at.is_some(),
+                    (KeyCode::Up, _) => pick.selected = selected.saturating_sub(1),
+                    (KeyCode::Down, _) => pick.selected = (selected + 1).min(last),
+                    // Esc clears the search first, then closes.
+                    (KeyCode::Esc, _) if !pick.query.is_empty() => {
+                        pick.query.clear();
+                        pick.selected = 0;
+                    }
+                    (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => self.modal = None,
+                    (KeyCode::Enter, _) => {
+                        self.modal = None;
+                        if let Some(session) = at.and_then(|at| self.sessions.get(at)) {
+                            self.resume(session.id.clone()).await;
+                        }
+                    }
+                    _ => {
+                        if palette::typed(&mut pick.query, &key) {
+                            pick.selected = 0;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn key(&mut self, key: KeyEvent) {
@@ -937,75 +1047,8 @@ impl App {
             }
             return;
         }
-        if let Some(rewind) = &mut self.rewind {
-            match rewind.key(key) {
-                Some(Outcome::Cancel) => self.rewind = None,
-                Some(Outcome::Go(point, restore)) => {
-                    self.rewind = None;
-                    self.rewind_to(point, restore).await;
-                }
-                None => {}
-            }
-            return;
-        }
-        if let Some(pick) = &mut self.model_pick {
-            match pick.key(key) {
-                Some(models::Outcome::Cancel) => self.model_pick = None,
-                Some(models::Outcome::Choose(model, effort)) => {
-                    self.model_pick = None;
-                    self.use_model(model, effort).await;
-                }
-                None => {}
-            }
-            return;
-        }
-        if let (Some(pick), Some(ready)) = (&mut self.mcp_pick, &self.ready) {
-            if let Some(outcome) = pick.key(key, &ready.servers) {
-                self.mcp_outcome(outcome).await;
-            }
-            return;
-        }
-        if let Some(pick) = &mut self.skills_pick {
-            match pick.key(key) {
-                Some(skills::Outcome::Close) => self.skills_pick = None,
-                Some(skills::Outcome::Insert(name)) => {
-                    self.skills_pick = None;
-                    self.input = composer();
-                    self.input.insert_str(format!("/skill:{name} "));
-                }
-                Some(skills::Outcome::Availability(name, off)) => {
-                    self.change_skill_availability(name, off);
-                }
-                Some(skills::Outcome::Discovery(name, visibility)) => {
-                    self.change_skill_discovery(name, visibility);
-                }
-                None => {}
-            }
-            return;
-        }
-        if let Some(list) = &mut self.listing {
-            match list.key(key) {
-                Some(listing::Outcome::Close) => self.listing = None,
-                Some(listing::Outcome::Run(act)) => {
-                    self.listing = None;
-                    match act {
-                        listing::Act::Command(command) => Box::pin(self.command(&command)).await,
-                        listing::Act::Resume(id) => self.resume(SessionId::from(id.as_str())).await,
-                        listing::Act::Model(model) => self.use_model(model, None).await,
-                        listing::Act::Insert(text) => {
-                            self.input = composer();
-                            self.input.insert_str(text);
-                        }
-                    }
-                }
-                None => {}
-            }
-            return;
-        }
-        if self.tasks.is_some() {
-            let action = self.tasks_key(key);
-            self.act(action).await;
-            return;
+        if self.modal.is_some() {
+            return self.modal_key(key).await;
         }
         // A subagent's work is only to read: the keys scroll it and move between subagents.
         // The agents strip, while ↓ has it: ↑↓ select, Enter shows the one selected, Esc or ↑ past the top
@@ -1037,43 +1080,6 @@ impl App {
                 }
                 _ => {}
             }
-        }
-        if let Some(selected) = self.resume_pick {
-            let found = self.resume_found();
-            let at = found.get(selected).map(|(i, _)| *i);
-            // Ctrl-D asked to delete it: Enter or y does, any other key keeps it.
-            if std::mem::take(&mut self.resume_delete) {
-                if let Some(at) = at
-                    && matches!(key.code, KeyCode::Enter | KeyCode::Char('y' | 'Y'))
-                {
-                    self.delete_session(at).await;
-                }
-                return;
-            }
-            let last = found.len().saturating_sub(1);
-            match (key.code, ctrl) {
-                (KeyCode::Char('d'), true) => self.resume_delete = at.is_some(),
-                (KeyCode::Up, _) => self.resume_pick = Some(selected.saturating_sub(1)),
-                (KeyCode::Down, _) => self.resume_pick = Some((selected + 1).min(last)),
-                // Esc clears the search first, then closes.
-                (KeyCode::Esc, _) if !self.resume_query.is_empty() => {
-                    self.resume_query.clear();
-                    self.resume_pick = Some(0);
-                }
-                (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => self.resume_pick = None,
-                (KeyCode::Enter, _) => {
-                    self.resume_pick = None;
-                    if let Some(session) = at.and_then(|at| self.sessions.get(at)) {
-                        self.resume(session.id.clone()).await;
-                    }
-                }
-                _ => {
-                    if palette::typed(&mut self.resume_query, &key) {
-                        self.resume_pick = Some(0);
-                    }
-                }
-            }
-            return;
         }
         if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
             self.transcript.page(key.code == KeyCode::PageUp);
@@ -1239,7 +1245,7 @@ impl App {
     fn refresh_skills(&mut self) {
         let Some(ready) = &mut self.ready else { return };
         ready.refresh_skills();
-        if let Some(picker) = &mut self.skills_pick {
+        if let Some(Modal::Skills(picker)) = &mut self.modal {
             picker.refresh(&ready.project_skills, &ready.disabled_skills);
         }
     }
@@ -1248,7 +1254,7 @@ impl App {
     async fn act(&mut self, action: Action) {
         match action {
             Action::Nothing => {}
-            Action::Close => self.tasks = None,
+            Action::Close => self.modal = None,
             Action::Kill(id) => {
                 let stopped = self
                     .ready
@@ -1261,7 +1267,7 @@ impl App {
                 }
             }
             Action::Focus(i) => {
-                self.tasks = None;
+                self.modal = None;
                 self.focus(Some(i)).await;
             }
         }
@@ -1535,7 +1541,7 @@ impl App {
         if matches!(ready.connection, Connection::Disconnected) {
             self.view
                 .notice(Level::Info, "No provider connected · /connect");
-            self.connect = Some(Dialog::Providers);
+            self.modal = Some(Modal::Connect(Dialog::Providers));
             return false;
         }
         let api_key = matches!(ready.connection, Connection::ApiKey { .. });
@@ -1607,7 +1613,7 @@ impl App {
             if matches!(ready.connection, Connection::ChatGpt(_)) {
                 self.model = ready.models[0].slug.clone();
             } else {
-                self.model_pick = Some(ModelPicker::new(&ready.models, "", None));
+                self.modal = Some(Modal::Models(ModelPicker::new(&ready.models, "", None)));
                 return false;
             }
         }
@@ -1620,7 +1626,11 @@ impl App {
                     ready.connection.label()
                 ),
             );
-            self.model_pick = Some(ModelPicker::new(&ready.models, &self.model, self.effort));
+            self.modal = Some(Modal::Models(ModelPicker::new(
+                &ready.models,
+                &self.model,
+                self.effort,
+            )));
             return false;
         }
         self.effort = fit_effort(&ready.models, &self.model, &[self.effort]);
@@ -1719,7 +1729,9 @@ impl App {
                 entries.push(entry);
             }
             let reach = format!("{} keys · {} commands", listing::KEYS.len(), COMMANDS.len());
-            self.listing = Some(listing::Listing::new("keys", reach, entries));
+            self.modal = Some(Modal::Listing(listing::Listing::new(
+                "keys", reach, entries,
+            )));
             return;
         }
         if command == "/sidebar" {
@@ -1740,7 +1752,11 @@ impl App {
                 .into_iter()
                 .map(|(name, value)| listing::Entry::new("status", name, value))
                 .collect();
-            self.listing = Some(listing::Listing::new("status", self.model.clone(), entries));
+            self.modal = Some(Modal::Listing(listing::Listing::new(
+                "status",
+                self.model.clone(),
+                entries,
+            )));
             return;
         }
         if command == "/connect" && self.ready.is_some() && !self.view.is_busy() {
@@ -1754,7 +1770,7 @@ impl App {
             if let Some(login) = self.login.take() {
                 login.abort();
             }
-            self.connect = Some(Dialog::Providers);
+            self.modal = Some(Modal::Connect(Dialog::Providers));
             return;
         }
         if matches!(command, "/models" | "/effort") && !self.view.is_busy() {
@@ -1873,7 +1889,9 @@ impl App {
                 1 => "1 rule".to_owned(),
                 n => format!("{n} rules"),
             };
-            self.listing = Some(listing::Listing::new("rules", reach, entries));
+            self.modal = Some(Modal::Listing(listing::Listing::new(
+                "rules", reach, entries,
+            )));
             return;
         }
         if self.view.is_busy() {
@@ -1928,15 +1946,17 @@ impl App {
                         self.view
                             .notice(Level::Info, "No sessions in this directory yet");
                     } else {
-                        self.resume_pick = Some(0);
-                        self.resume_query.clear();
+                        self.modal = Some(Modal::Sessions(Default::default()));
                     }
                 }
             },
             "/models" => {
                 if argument.is_empty() {
-                    self.model_pick =
-                        Some(ModelPicker::new(&ready.models, &self.model, self.effort));
+                    self.modal = Some(Modal::Models(ModelPicker::new(
+                        &ready.models,
+                        &self.model,
+                        self.effort,
+                    )));
                 } else {
                     let model = qualified(argument);
                     if ready.connection.offers(&ready.models, &model) {
@@ -1951,8 +1971,11 @@ impl App {
                 }
             }
             "/effort" if argument.is_empty() => {
-                self.model_pick =
-                    Some(ModelPicker::effort(&ready.models, &self.model, self.effort));
+                self.modal = Some(Modal::Models(ModelPicker::effort(
+                    &ready.models,
+                    &self.model,
+                    self.effort,
+                )));
             }
             "/effort" if argument == "default" => {
                 match default_effort(&ready.models, &self.model) {
@@ -1991,7 +2014,7 @@ impl App {
                 Ok(points) if points.is_empty() => {
                     self.view.notice(Level::Info, "nothing to go back to yet")
                 }
-                Ok(points) => self.rewind = Some(Rewind::new(points)),
+                Ok(points) => self.modal = Some(Modal::Rewind(Rewind::new(points))),
             },
             "/mcp" if !argument.is_empty() => self.view.notice(
                 Level::Info,
@@ -2008,7 +2031,7 @@ impl App {
                         ),
                     );
                 } else {
-                    self.mcp_pick = Some(McpPicker::default());
+                    self.modal = Some(Modal::Mcp(McpPicker::default()));
                 }
             }
             "/skills" => {
@@ -2018,11 +2041,11 @@ impl App {
                         "no skills; add .agents/skills/<name>/SKILL.md in this workspace or ~/.agents/skills/<name>/SKILL.md to share it across workspaces",
                     );
                 } else {
-                    self.skills_pick = Some(SkillsPicker::new(
+                    self.modal = Some(Modal::Skills(SkillsPicker::new(
                         &ready.skills,
                         &ready.project_skills,
                         &ready.disabled_skills,
-                    ));
+                    )));
                 }
             }
             _ => self.view.notice(
@@ -2381,7 +2404,9 @@ impl App {
         for (key, what) in listing::KEYS {
             entries.push(listing::Entry::new("keys", key, what));
         }
-        self.listing = Some(listing::Listing::everything(entries, narrowed));
+        self.modal = Some(Modal::Listing(listing::Listing::everything(
+            entries, narrowed,
+        )));
     }
 
     /// The session's state, a row each: what, and its value.
@@ -2707,14 +2732,14 @@ mod tests {
         let enter = KeyEvent::from(KeyCode::Enter);
         app.input.insert_str("/sessions");
         app.key(enter).await;
-        assert!(app.resume_pick.is_some());
-        app.resume_query = from_menu.to_string();
+        assert!(app.session_pick().is_some());
+        app.session_pick_mut().unwrap().query = from_menu.to_string();
         app.key(enter).await;
         assert_eq!(app.ready.as_ref().unwrap().id, from_menu);
 
         app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL))
             .await;
-        assert!(app.listing.is_some());
+        assert!(matches!(app.modal, Some(Modal::Listing(_))));
         for ch in from_palette.as_str().chars() {
             app.key(KeyEvent::from(KeyCode::Char(ch))).await;
         }
@@ -2891,7 +2916,7 @@ mod tests {
         app.input.insert_str("my draft");
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .await;
-        assert!(app.connect.is_some());
+        assert!(matches!(app.modal, Some(Modal::Connect(_))));
         app.input(Input::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
             .await;
         assert_eq!(app.text(), "my draft");
@@ -3184,9 +3209,9 @@ mod tests {
             })
         };
         app.input(click(button.x, button.y)).await;
-        assert!(app.tasks.is_some());
+        assert!(app.tasks_open().is_some());
         app.input(click(button.x, button.y)).await;
-        assert!(app.tasks.is_none());
+        assert!(app.tasks_open().is_none());
 
         // ↓ on the empty composer selects in the strip: ↓ again moves to the subagent, t opens the task list.
         app.input(Input::Key(KeyEvent::from(KeyCode::Down))).await;
@@ -3216,7 +3241,7 @@ mod tests {
         term.draw(|f| app.draw_screen(f)).unwrap();
         assert!(term.backend().to_string().contains("done in 40s"));
         app.input(Input::Key(KeyEvent::from(KeyCode::Esc))).await;
-        assert!(app.tasks.is_none());
+        assert!(app.tasks_open().is_none());
         // Finished, it leaves the strip and ← →; the task list keeps it, and ↓ opens that.
         term.draw(|f| app.draw(f)).unwrap();
         let screen = term.backend().to_string();
@@ -3226,7 +3251,7 @@ mod tests {
         );
         assert!(!app.has_agents() && app.strip_rows() == 0);
         app.input(Input::Key(KeyEvent::from(KeyCode::Down))).await;
-        assert!(app.tasks.is_some() && app.strip.is_none());
+        assert!(app.tasks_open().is_some() && app.strip.is_none());
     }
 
     #[tokio::test]
@@ -3490,7 +3515,7 @@ mod tests {
             });
         }
         // The newest first: review, then explore.
-        app.tasks = Some(Tasks::default());
+        app.modal = Some(Modal::Tasks(Tasks::default()));
         assert_eq!(
             app.tasks_key(KeyEvent::from(KeyCode::Down)),
             Action::Nothing
@@ -3555,15 +3580,15 @@ mod tests {
         assert_eq!(app.panel_list(true).len(), 11);
 
         // Enter on the row shows the rest.
-        app.tasks = Some(Tasks {
+        app.modal = Some(Modal::Tasks(Tasks {
             selected: 9,
             ..Tasks::default()
-        });
+        }));
         assert_eq!(
             app.tasks_key(KeyEvent::from(KeyCode::Enter)),
             Action::Nothing
         );
-        assert!(app.tasks.as_ref().unwrap().earlier);
+        assert!(app.tasks_open().unwrap().earlier);
     }
 
     #[tokio::test]
@@ -3629,7 +3654,7 @@ mod tests {
                 session
             })
             .collect();
-        app.resume_pick = Some(0);
+        app.modal = Some(Modal::Sessions(Default::default()));
         for _ in 0..20 {
             app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
                 .await;
@@ -3645,7 +3670,7 @@ mod tests {
         );
         app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
             .await;
-        assert_eq!(app.resume_pick, Some(10));
+        assert_eq!(app.session_pick().map(|p| p.selected), Some(10));
         // Ctrl-D asks first, and any key but Enter or y keeps the session.
         app.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
             .await;
@@ -3664,12 +3689,12 @@ mod tests {
         assert_eq!(delete_key[0].bg, theme::theme().select);
         app.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
             .await;
-        assert!(!app.resume_delete && app.sessions.len() == 12);
-        assert_eq!(app.resume_pick, Some(10));
+        assert!(!app.session_pick().unwrap().delete && app.sessions.len() == 12);
+        assert_eq!(app.session_pick().map(|p| p.selected), Some(10));
         app.input(Input::Paste("ignored in picker".into())).await;
         app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .await;
-        assert_eq!(app.resume_pick, None);
+        assert!(app.session_pick().is_none());
         assert!(app.text().is_empty());
     }
 
@@ -3710,18 +3735,18 @@ mod tests {
         let confirm = KeyEvent::from(KeyCode::Enter);
         app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
             .await;
-        app.resume_query = other.to_string();
+        app.session_pick_mut().unwrap().query = other.to_string();
         app.key(delete).await;
-        assert!(app.resume_delete);
+        assert!(app.session_pick().unwrap().delete);
         app.key(confirm).await;
         assert_eq!(&app.ready.as_ref().unwrap().id, current.id());
-        assert_eq!(app.resume_pick, Some(0));
+        assert_eq!(app.session_pick().map(|p| p.selected), Some(0));
         assert!(store.load(&other).await.unwrap().is_empty());
 
         app.command("/sessions").await;
-        app.resume_query = current.id().to_string();
+        app.session_pick_mut().unwrap().query = current.id().to_string();
         app.key(delete).await;
-        assert!(app.resume_delete);
+        assert!(app.session_pick().unwrap().delete);
         assert!(
             app.action_lines(80)
                 .unwrap()
@@ -3743,7 +3768,7 @@ mod tests {
         app.key(delete).await;
         app.key(confirm).await;
         assert_ne!(&app.ready.as_ref().unwrap().id, current.id());
-        assert_eq!(app.resume_pick, None);
+        assert!(app.session_pick().is_none());
         assert!(
             !app.view
                 .take_committed()

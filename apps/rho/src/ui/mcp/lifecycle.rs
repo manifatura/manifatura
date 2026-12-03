@@ -29,9 +29,9 @@ impl App {
     /// Does what the `/mcp` list asked.
     pub(in crate::ui) async fn mcp_outcome(&mut self, outcome: Outcome) {
         match outcome {
-            Outcome::Close => self.mcp_pick = None,
+            Outcome::Close => self.modal = None,
             Outcome::Tools(name) => {
-                self.mcp_pick = None;
+                self.modal = None;
                 let Some(server) = self.server(&name) else {
                     return;
                 };
@@ -51,11 +51,11 @@ impl App {
                     1 => "1 tool".to_owned(),
                     n => format!("{n} tools"),
                 };
-                self.listing = Some(listing::Listing::new(
+                self.modal = Some(crate::ui::Modal::Listing(listing::Listing::new(
                     format!("servers › {name} › tools"),
                     reach,
                     entries,
-                ));
+                )));
             }
             Outcome::Reconnect(name) => self.reconnect(&name),
             Outcome::SignIn(name) => self.mcp_sign_in(&name).await,
@@ -229,7 +229,9 @@ impl App {
                 return;
             }
         };
-        self.mcp_pick = None;
+        if matches!(self.modal, Some(crate::ui::Modal::Mcp(_))) {
+            self.modal = None;
+        }
         crate::cli::open_browser(login.url());
         let (url, paste) = (login.url().to_owned(), login.paste());
         let (send, owner) = (self.mcp_events.0.clone(), name.to_owned());

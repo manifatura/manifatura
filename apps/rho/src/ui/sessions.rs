@@ -9,6 +9,14 @@ use super::{
 use crate::agent::{fit_effort, recent_sessions, recorded_choice};
 use crate::provider::qualified;
 
+/// The `/sessions` picker: the row selected among those its search finds, and whether it asks to delete that one.
+#[derive(Default)]
+pub(super) struct SessionPicker {
+    pub(super) selected: usize,
+    pub(super) delete: bool,
+    pub(super) query: String,
+}
+
 impl App {
     /// The sessions the picker's search matches, best first: each one's index and where its title matched.
     pub(super) fn resume_found(&self) -> Vec<(usize, Vec<u32>)> {
@@ -17,7 +25,8 @@ impl App {
             .iter()
             .map(|s| format!("{}\t{}", s.label.as_deref().unwrap_or(s.id.as_str()), s.id))
             .collect();
-        palette::search(&self.resume_query, &texts)
+        let query = self.session_pick().map_or("", |pick| pick.query.as_str());
+        palette::search(query, &texts)
     }
 
     /// Deletes the picker's session `at` and its subagents. If it was current, starts a new session.
@@ -70,8 +79,7 @@ impl App {
         }
         self.sessions.remove(at);
         if current {
-            self.resume_pick = None;
-            self.resume_query.clear();
+            self.modal = None;
             self.new_session();
         }
         self.view.push(Item::Record {
@@ -80,10 +88,13 @@ impl App {
             note: "with its subagents' sessions".into(),
         });
         let left = self.resume_found().len();
-        self.resume_pick = self
-            .resume_pick
-            .filter(|_| !self.sessions.is_empty())
-            .map(|at| at.min(left.saturating_sub(1)));
+        if self.sessions.is_empty() {
+            if self.session_pick().is_some() {
+                self.modal = None;
+            }
+        } else if let Some(pick) = self.session_pick_mut() {
+            pick.selected = pick.selected.min(left.saturating_sub(1));
+        }
     }
 
     /// Names a session that has no name yet after `request`, in the background: the plan's small model writes a
@@ -121,7 +132,7 @@ impl App {
         }
         if let Err(problem) = session.set_label(title.clone()).await {
             tracing::debug!("could not name session {}: {problem}", session.id());
-        } else if self.resume_pick.is_none()
+        } else if self.session_pick().is_none()
             && let Some(saved) = self.sessions.iter_mut().find(|s| &s.id == session.id())
         {
             saved.label = Some(title);
