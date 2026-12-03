@@ -561,21 +561,25 @@ impl App {
         .layout(width, height)
     }
 
-    /// Shows session `target` (`None` for this one, else one of its subagents) in place of the one shown: the
-    /// screen is wiped and its conversation drawn again, then followed live. This session's view keeps its events
-    /// meanwhile.
+    /// Shows session `target` (`None` for this one, else one of its subagents) in place of the one shown. A
+    /// subagent's conversation is drawn afresh from its session, then followed live. This session's view and its
+    /// transcript are set aside as they are, beside the subagent on a wide screen, and keep its events meanwhile:
+    /// they are never rebuilt from the session's records, which hold a tool batch's results only once every call
+    /// in it is done, so a subagent that finished while others still run would drop out of the transcript.
     pub(super) async fn focus(&mut self, target: Option<usize>) {
         self.strip = None;
         if target == self.viewing {
             return;
         }
-        let Some(ready) = &self.ready else { return };
-        let session = match target {
-            None => ready.session(),
-            Some(i) => ready
-                .runtime
-                .session(&ready.agent, self.children[i].id.clone()),
+        let Some(i) = target else {
+            self.unstash_session();
+            self.viewing = None;
+            return;
         };
+        let Some(ready) = &self.ready else { return };
+        let session = ready
+            .runtime
+            .session(&ready.agent, self.children[i].id.clone());
         // Not `history`, which would wait for the turn that is running.
         let history = match session.history_so_far().await {
             Ok(history) => history,
@@ -588,44 +592,38 @@ impl App {
             }
         };
         let entries = session.entries().await.unwrap_or_default();
-        match target {
-            None => {
-                let mut main = self.stashed.take().unwrap_or_else(View::new);
-                main.clear();
-                main.recall_edits(&entries);
-                main.replay(&history);
-                self.view = main;
-            }
-            Some(i) => {
-                let child = &self.children[i];
-                let mut view = View::new();
-                view.verbosity = self.main_view_ref().verbosity;
-                view.clear();
-                view.notice(
-                    Level::Info,
-                    format!("{} subagent · {}", child.agent, child.label),
-                );
-                view.recall_edits(&entries);
-                view.replay(&history);
-                if child.finished.is_none() {
-                    view.follow(&history);
-                }
-                let main = std::mem::replace(&mut self.view, view);
-                if self.stashed.is_none() {
-                    self.stashed = Some(main);
-                }
-                // On a wide screen the session stays beside the subagent: its conversation again, for the left.
-                if let Ok(history) = ready.session().history_so_far().await
-                    && let Some(main) = self.stashed.as_mut()
-                {
-                    main.clear();
-                    main.recall_edits(&ready.session().entries().await.unwrap_or_default());
-                    main.replay(&history);
-                }
-                self.beside = super::screen::Transcript::default();
-            }
+        let child = &self.children[i];
+        let mut view = View::new();
+        view.verbosity = self.main_view_ref().verbosity;
+        view.clear();
+        view.notice(
+            Level::Info,
+            format!("{} subagent · {}", child.agent, child.label),
+        );
+        view.recall_edits(&entries);
+        view.replay(&history);
+        if child.finished.is_none() {
+            view.follow(&history);
+        }
+        let shown = std::mem::replace(&mut self.view, view);
+        if self.stashed.is_none() {
+            // The session, as it is: its view, and its transcript to show beside the subagent.
+            self.stashed = Some(shown);
+            self.beside = std::mem::take(&mut self.transcript);
+        } else {
+            // Another subagent was shown: its view goes, and its transcript with it.
+            self.transcript = super::screen::Transcript::default();
         }
         self.viewing = target;
+    }
+
+    /// This session in place of a subagent shown: its view and transcript as they were set aside, with what
+    /// happened meanwhile.
+    pub(super) fn unstash_session(&mut self) {
+        if let Some(main) = self.stashed.take() {
+            self.view = main;
+            self.transcript = std::mem::take(&mut self.beside);
+        }
     }
 
     /// The sessions ← → step through and the agents strip lists: this one, then its subagents as

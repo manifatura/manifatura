@@ -729,9 +729,7 @@ impl App {
     /// Forgets the subagents of a session no longer shown.
     fn forget_children(&mut self) {
         // Back to this session's view first, if a subagent's was shown.
-        if let Some(main) = self.stashed.take() {
-            self.view = main;
-        }
+        self.unstash_session();
         self.children.clear();
         self.asked.clear();
         self.viewing = None;
@@ -3209,6 +3207,80 @@ mod tests {
         assert!(!app.has_agents() && app.strip_rows() == 0);
         app.input(Input::Key(KeyEvent::from(KeyCode::Down))).await;
         assert!(app.tasks.is_some() && app.strip.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_finished_subagent_stays_in_the_transcript_while_another_still_runs_and_is_shown() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut app, dir) = app_with_background_command().await;
+        app.background.clear();
+        let turn = "t1".to_string();
+        let parent = app.ready.as_ref().unwrap().id.clone();
+        app.view.apply(&Event::TurnStarted { turn: turn.clone() });
+        for (call, agent, question) in [
+            ("c1", "investigator", "blast radius of the writer"),
+            ("c2", "researcher", "prior incidents"),
+        ] {
+            app.view.apply(&Event::ActionStarted {
+                turn: turn.clone(),
+                call_id: call.into(),
+                name: "task".into(),
+                input: serde_json::json!({"agent": agent, "prompt": question, "description": question}),
+            });
+            app.children.push(Child {
+                doing: String::new(),
+                id: SessionId::from(format!("{parent}.{agent}-1")),
+                status: Default::default(),
+                agent: agent.into(),
+                label: question.into(),
+                started: std::time::Instant::now(),
+                finished: None,
+            });
+        }
+        // The investigator finishes; the researcher still runs, so the batch's results are not recorded yet.
+        app.view.apply(&Event::ActionResult {
+            turn: turn.clone(),
+            call_id: "c1".into(),
+            name: "task".into(),
+            output: "Fourteen services failed against the writer.".into(),
+            is_error: false,
+        });
+        app.children[0].finished =
+            Some((std::time::Instant::now(), manifatura::Outcome::Completed));
+        let shown = |app: &mut App, width| {
+            let mut term = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            term.draw(|f| app.draw_screen(f)).unwrap();
+            term.backend().to_string()
+        };
+        // The finished one is out of the agents strip, so only the transcript can show it.
+        let finished = "blast radius of the writer";
+        assert!(shown(&mut app, 200).contains(finished));
+
+        // The researcher's own conversation, with the session beside it on a wide screen.
+        app.focus(Some(1)).await;
+        let beside = shown(&mut app, 200);
+        assert!(
+            beside.contains(finished),
+            "the session beside the researcher keeps it: {beside}"
+        );
+
+        // Back to the session, it is still there, and so is what came meanwhile.
+        app.main_view()
+            .notice(Level::Info, "the researcher's report arrived");
+        app.focus(None).await;
+        let back = shown(&mut app, 200);
+        assert!(back.contains(finished), "back in the session: {back}");
+        assert!(back.contains("the researcher's report arrived"), "{back}");
+
+        // On a narrow screen too, where the subagent takes the screen.
+        app.focus(Some(1)).await;
+        assert!(
+            !shown(&mut app, 120).contains(finished),
+            "the researcher alone"
+        );
+        app.focus(None).await;
+        assert!(shown(&mut app, 120).contains(finished));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
