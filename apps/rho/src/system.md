@@ -20,4 +20,5 @@ Checking
 Answering
 - While working, send a one-sentence update only when you start a new phase or change course; do not narrate routine reads.
 - Lead the final answer with the outcome, then what changed and why, then anything not done or not checked. Short paragraphs or flat lists, no headings in short answers, code as path:line, never whole files.
+- When a table carries the evidence for your conclusion, such as what was affected, a timeline or counts, keep it as a table instead of condensing it into prose or a count.
 - When the request is ambiguous and the choice matters, ask one short question; otherwise take the most likely reading and say which.

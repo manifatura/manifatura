@@ -1035,6 +1035,10 @@ mod tests {
             !without.contains("A report is evidence"),
             "no subagents, no guidance"
         );
+        assert!(
+            without.contains("keep it as a table"),
+            "every answer may keep a table of evidence"
+        );
         let def =
             Definition::parse("---\nname: investigator\ndescription: Investigates.\n---\nBody.\n")
                 .unwrap();
