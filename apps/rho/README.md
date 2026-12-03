@@ -136,7 +136,7 @@ A tool a `deny` rule refuses as a whole, with no command prefix, is never offere
 
 A workspace can bring rules too: the project's `.rho/config.toml`, which you may share in the repository, and your own `.rho/config.local.toml`, which "always allow … in this workspace" writes. Each takes the same `[rules]` as `config.toml`. Rules from all three files are checked together, deny first: a `deny` in any of them beats an `allow` in another, and `/rules` shows every rule and where it came from.
 
-Their `ask` and `deny` rules always apply. Their `allow` and `read_only` rules grant something, so the project's apply only once you trust the workspace: rho lists them at start, and `/trust` applies them. Trusting records exactly those rules; when they change, they wait for `/trust` again. `/trust off` stops. Your `.rho/config.local.toml` needs no trust unless git tracks it, since then it is the repository's too; keep it out of version control. Neither file can let a command out of the sandbox: only your `config.toml` can allow that.
+Their `ask` and `deny` rules always apply. Their `allow` and `read_only` rules grant something, so the project's apply only once you trust the workspace: rho lists them at start, and `/trust` applies them. Trusting records exactly those rules; when they change, they wait for `/trust` again. `/trust off` stops. Your `.rho/config.local.toml` needs no trust unless git tracks it, since then it is the repository's too; keep it out of version control. Neither file can let a command out of the sandbox: only your `config.toml` can allow that, so a prompt to run a command outside the sandbox offers to remember it only **everywhere**.
 
 ### MCP approvals
 

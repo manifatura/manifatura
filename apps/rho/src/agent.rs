@@ -854,6 +854,9 @@ fn policy(
     Ok(policy
         .default(Decision::Ask)
         .remember_places([REMEMBER_HERE, REMEMBER_EVERYWHERE])
+        // A workspace file cannot let a command out of the sandbox, so such a call offers only your config.toml.
+        .place_source(REMEMBER_HERE, paths::LOCAL_CONFIG)
+        .place_source(REMEMBER_EVERYWHERE, user_source.clone())
         // An MCP tool's approval may be kept as a rule for the tool, whatever its arguments.
         .remember_tools(|_, cx| cx.alias.is_some_and(|a| a.starts_with("mcp__")))
         .on_remember(move |rule, effect, place| {
@@ -1330,6 +1333,68 @@ mod tests {
             Decision::Ask,
             "trusted, the project still cannot let a command out of the sandbox"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn leaving_the_sandbox_can_be_remembered_only_in_your_config() {
+        use manifatura::kit::{Answer, ApprovalEvent};
+        use manifatura::testing::ScriptedProvider;
+        let dir = std::env::temp_dir().join(manifatura::new_id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = crate::trust::WorkspaceRules::load(&dir, &dir, Rules::default()).unwrap();
+        let mut problems = Vec::new();
+        let config = dir.join("config.toml");
+        let policy = policy(
+            &Rules::default(),
+            &workspace,
+            &[],
+            &config,
+            &dir,
+            &Exec::new(),
+            &mut problems,
+        )
+        .unwrap();
+        let approvals = Approvals::new();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (a, seen, mut events) = (approvals.clone(), asked.clone(), approvals.subscribe());
+        tokio::spawn(async move {
+            while let Ok(ApprovalEvent::Requested(r)) = events.recv().await {
+                seen.lock().unwrap().push(r.places.clone());
+                a.answer(&r.id, Answer::AllowAndRemember);
+            }
+        });
+        let tool = Tool::new("exec_command", "Runs a command.")
+            .run_json(json!({"type": "object"}), |_, _| async { Ok("ran") });
+        let provider = ScriptedProvider::new()
+            .call(
+                "exec_command",
+                json!({"cmd": "az account show", "sandbox_permissions": "require_escalated", "justification": "x"}),
+            )
+            .call("exec_command", json!({"cmd": "npm install left-pad"}))
+            .text("done");
+        let agent = Agent::new("test")
+            .name(AGENT_NAME)
+            .tool(&tool)
+            .hooks(policy.hooks_with(&approvals, mcp_alias));
+        let rt = Runtime::builder().provider(provider).build();
+        rt.session(&agent, SessionId::new())
+            .prompt("Go")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let asked = asked.lock().unwrap();
+        assert_eq!(
+            asked[0],
+            [REMEMBER_EVERYWHERE],
+            "only your config.toml can allow it"
+        );
+        let mine = std::fs::read_to_string(&config).unwrap();
+        assert!(mine.contains("exec_command(az)"), "{mine}");
+        let local = std::fs::read_to_string(dir.join(paths::LOCAL_CONFIG)).unwrap_or_default();
+        assert!(!local.contains("exec_command(az)"), "{local}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
