@@ -295,10 +295,7 @@ impl McpPicker {
                     ),
                     dim(),
                 ),
-                _ => Line::styled(
-                    "/mcp grants lists workspace approvals and read-only tools",
-                    dim(),
-                ),
+                _ => Line::styled("/rules lists what its tools may do", dim()),
             };
             detail.push(hint);
         }

@@ -124,7 +124,7 @@ Rho ships without subagents. To add one, copy the [read-only explorer example](d
 
 The Markdown body supplies the instructions. Frontmatter sets `name`, `description`, and optionally `model`, `effort`, `max_steps`, and `tools`. Omit `model` and `effort` to inherit the session's choices. Omit `tools` or use `tools: ["*"]` for all available tools; `tools: [read, "mcp__github__*"]` allows only `read` and tools from the connected `github` server. `mcp__*__*` matches every MCP tool. Normal sandbox and approval rules still apply.
 
-Set `access: read_only` to restrict a subagent and its descendants. This does not add tools. Include `exec_command` in `tools` if the subagent needs shell commands such as `git diff`. On macOS, those commands cannot write to the workspace, reach network or local services, or escalate. On platforms without this isolation, the subagent refuses to start. Omit `access` to keep the existing behavior.
+Set `access: read_only` to restrict a subagent and its descendants. This does not add tools, and it keeps an MCP tool only when a `read_only` rule names it, for every agent or under `[rules.agents.<name>]`. Include `exec_command` in `tools` if the subagent needs shell commands such as `git diff`. On macOS, those commands cannot write to the workspace, reach network or local services, or escalate. On platforms without this isolation, the subagent refuses to start. Omit `access` to keep the existing behavior.
 
 ### Workspace rules
 
@@ -132,11 +132,13 @@ A workspace can bring rules too: the project's `.rho/config.toml`, which you may
 
 Their `ask` and `deny` rules always apply. Their `allow` and `read_only` rules grant something, so the project's apply only once you trust the workspace: rho lists them at start, and `/trust` applies them. Trusting records exactly those rules; when they change, they wait for `/trust` again. `/trust off` stops. Your `.rho/config.local.toml` needs no trust unless git tracks it, since then it is the repository's too; keep it out of version control. Neither file can let a command out of the sandbox: only your `config.toml` can allow that.
 
-### Workspace MCP approvals
+### MCP approvals
 
-Choose **Always allow this tool in this workspace** at an MCP prompt to allow later calls with any arguments to that exact tool on the same configured connection. A workspace is the folder you opened; it need not be a Git repository. Opening a nested folder separately does not inherit the grant.
+Rules name an MCP tool `mcp__<server>__<tool>`, as `/mcp` lists them, and `mcp__<server>__*` names every tool of a server. An MCP tool asks until a rule allows it. Choose **Always allow … in this workspace** or **everywhere** at its prompt to add an `allow` rule for that tool, covering its calls with any arguments. A workspace is the folder you opened; it need not be a Git repository. Opening a nested folder separately does not use its `.rho/config.local.toml`.
 
-Use `/mcp grants` to see this workspace's grants and `/mcp revoke <grant-id>` to remove one. To make a remote tool available to read-only subagents, separately use `/mcp trust-read <tool-name>` with the name shown by `/mcp`. This is your assertion that the tool only reads for **all** arguments. Prefer a connection with read-only credentials. Remembering an approval does not mark a tool read-only, and trusting a tool as read-only does not approve its calls.
+A server with `approve = true` asks before every call, whatever the rules allow, and offers nothing to remember.
+
+To let read-only subagents use an MCP tool, add a `read_only` rule for it. This is your assertion that the tool only reads for **all** arguments; prefer a connection with read-only credentials. Allowing a tool does not mark it read-only, and marking it read-only does not allow its calls.
 
 ## Files
 

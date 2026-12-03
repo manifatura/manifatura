@@ -44,7 +44,7 @@ pub(super) const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/mcp",
         "",
-        "manage MCP servers (Tab switches workspace/global); /mcp grants lists approvals",
+        "manage MCP servers (Tab switches workspace/global)",
     ),
     (
         "/skills",

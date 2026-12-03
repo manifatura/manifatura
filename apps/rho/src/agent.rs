@@ -15,7 +15,7 @@ use crate::provider::{Connection, Model, Router, qualified};
 use anyhow::{Context, Result, bail};
 use manifatura::kit::context::{ContextFile, ContextFiles, SystemPrompt};
 use manifatura::kit::{self, Approvals, Summarizer};
-use manifatura::policy::{Decision, Policy, Rules};
+use manifatura::policy::{Decision, Effect, Entry, Policy, Rule, Rules};
 use manifatura::sandbox::Sandbox;
 use manifatura::skills::{AGENTS_DIR, SKILL_TOOL, SkillSet, Skills, SystemPromptExt, Visibility};
 use manifatura::snapshots::Snapshots;
@@ -97,7 +97,6 @@ pub(crate) struct ChatOptions {
 
 /// The agent and its session, set up once rho is connected.
 pub(crate) struct Prepared {
-    pub(crate) grants: crate::mcp::Grants,
     pub(crate) runtime: Runtime,
     pub(crate) agent: Agent,
     pub(crate) id: SessionId,
@@ -186,7 +185,12 @@ pub(crate) async fn prepare(
         problems.push(format!("could not read the provider connection: {error}"));
         Connection::Disconnected
     });
-    let grants = crate::mcp::Grants::new(&paths::config_dir(), &cwd, &mcp)?;
+    // Servers whose every call asks, whatever the rules allow.
+    let always_ask: Vec<String> = mcp
+        .iter()
+        .filter(|(_, entry)| entry.config.approve)
+        .map(|(name, _)| name.clone())
+        .collect();
     let servers: Vec<_> = mcp
         .into_iter()
         .map(|(name, entry)| crate::mcp::Server::new(name, entry))
@@ -245,15 +249,27 @@ pub(crate) async fn prepare(
     tools.push(crate::tools::update_plan());
     let (progress, watched) = tokio::sync::mpsc::unbounded_channel();
     let project = paths::project_config(&cwd)?;
+    let config_path = paths::config_path();
+    let workspace_rules =
+        crate::trust::WorkspaceRules::load(&paths::config_dir(), &cwd, project.rules.clone())?;
+    let policy = policy(
+        &options.rules,
+        &workspace_rules,
+        &always_ask,
+        &config_path,
+        &cwd,
+        &exec,
+        &mut problems,
+    )?;
     let workspace = cwd.clone();
-    let read_grants = grants.clone();
+    let read_policy = policy.clone();
     let subagents = subagents(
         &paths::config_dir().join("agents"),
         &cwd.join(PROJECT_AGENTS),
         &mut problems,
     )
     .with_read_only(move |agent| {
-        read_only_agent(agent, &workspace, &read_grants).map_err(|e| e.to_string())
+        read_only_agent(agent, &workspace, &read_policy).map_err(|e| e.to_string())
     })
     .on_event(move |p: &Progress| {
         let _ = progress.send(p.clone());
@@ -296,17 +312,6 @@ pub(crate) async fn prepare(
 
     // rho's own repository, outside the workspace: git writes there unsandboxed, which only rho asks for.
     let snapshots = Snapshots::new(paths::snapshots_dir(&cwd)).unsandboxed(true);
-    let config_path = paths::config_path();
-    let workspace_rules =
-        crate::trust::WorkspaceRules::load(&paths::config_dir(), &cwd, project.rules.clone())?;
-    let policy = policy(
-        &options.rules,
-        &workspace_rules,
-        &config_path,
-        &cwd,
-        &exec,
-        &mut problems,
-    )?;
     let approvals = Approvals::new();
     let mcp_connections = crate::mcp::Connections::default();
     let summarizer = Arc::new(Summarizer::default());
@@ -334,10 +339,7 @@ pub(crate) async fn prepare(
     }
     let agent = agent
         .hooks(live_skills.hooks())
-        .hooks(grants.hooks(policy.clone(), approvals.clone()))
-        .hooks(policy.hooks_when(&approvals, |tool| {
-            tool.and_then(Tool::remote_origin).is_none()
-        }))
+        .hooks(policy.hooks_with(&approvals, mcp_alias))
         .hooks(exec.hooks())
         .hooks(snapshots.hooks())
         // Older turns' tool results stay in the session but out of the requests; a summary is asked for only past
@@ -354,7 +356,6 @@ pub(crate) async fn prepare(
         .build();
     let history = manifatura::Entry::history(&entries);
     Ok(Prepared {
-        grants,
         runtime,
         agent,
         id,
@@ -392,18 +393,35 @@ pub(crate) async fn prepare(
     })
 }
 
+/// The name rules use for a tool from an MCP server: `mcp__server__tool`.
+pub(crate) fn mcp_alias(tool: &Tool) -> Option<String> {
+    tool.remote_origin()
+        .map(|(server, name)| format!("mcp__{server}__{name}"))
+}
+
 /// Drop tools that cannot run read-only before catalog discovery. Check again at
-/// dispatch so a revocation applies to an already running child as well.
-fn read_only_agent(agent: Agent, workspace: &Path, grants: &crate::mcp::Grants) -> Result<Agent> {
-    fn permitted(tool: &Tool, grants: &crate::mcp::Grants) -> bool {
-        if tool.remote_origin().is_some() {
-            return grants.trusted_read(tool);
+/// dispatch so a rule removed since applies to an already running child as well.
+fn read_only_agent(agent: Agent, workspace: &Path, policy: &Policy) -> Result<Agent> {
+    // An MCP tool stays when a `read_only` rule for the agent names it.
+    fn permitted(tool: &Tool, policy: &Policy, agent: &str) -> bool {
+        if let Some(alias) = mcp_alias(tool) {
+            let call = manifatura::ToolCall {
+                id: String::new(),
+                name: tool.name().to_owned(),
+                input: serde_json::Value::Null,
+            };
+            let session = SessionId::from("");
+            let cx = manifatura::policy::Context::new(&session)
+                .agent(agent)
+                .alias(&alias);
+            return policy.is_read_only(&call, cx);
         }
         matches!(
             tool.name(),
             "read" | "grep" | "glob" | "exec_command" | "write_stdin" | "task" | kit::SEARCH_TOOL
         )
     }
+    let name = agent.agent_name().to_owned();
     if std::env::temp_dir()
         .canonicalize()?
         .starts_with(workspace.canonicalize()?)
@@ -414,13 +432,13 @@ fn read_only_agent(agent: Agent, workspace: &Path, grants: &crate::mcp::Grants) 
     let remove: Vec<_> = agent
         .tool_list()
         .iter()
-        .filter(|t| !permitted(t, grants))
+        .filter(|t| !permitted(t, policy, &name))
         .map(|t| t.name().to_owned())
         .collect();
     let agent = remove
         .into_iter()
         .fold(agent, |a, name| a.without_tool(&name));
-    let grants = grants.clone();
+    let policy = policy.clone();
     Ok(agent.env(sandbox).hooks_first(manifatura::Hooks::new().on(
         move |e: manifatura::hook::ToolCall, cx| {
             let target = if e.call.name == kit::CALL_TOOL {
@@ -429,7 +447,9 @@ fn read_only_agent(agent: Agent, workspace: &Path, grants: &crate::mcp::Grants) 
                 Some(e.call.clone())
             };
             let ok = target.as_ref().is_some_and(|call| {
-                cx.tool(&call.name).is_some_and(|t| permitted(t, &grants)) && !is_escalation(call)
+                cx.tool(&call.name)
+                    .is_some_and(|t| permitted(t, &policy, cx.agent_name()))
+                    && !is_escalation(call)
             });
             async move {
                 if ok {
@@ -656,6 +676,7 @@ pub(crate) const REMEMBER_EVERYWHERE: &str = "everywhere";
 fn policy(
     user: &Rules,
     workspace: &crate::trust::WorkspaceRules,
+    always_ask: &[String],
     config_path: &Path,
     cwd: &Path,
     exec: &Exec,
@@ -665,7 +686,12 @@ fn policy(
     let policy = Policy::new()
         .rules(&user_source, user)
         .map_err(|e| anyhow::anyhow!("[rules] in {user_source}: {e}"))?;
-    let policy = workspace.apply(policy)?;
+    let mut policy = workspace.apply(policy)?;
+    for server in always_ask {
+        let rule = Rule::tool(format!("mcp__{server}__*"));
+        let source = format!("{user_source} ([mcp.{server}] approve = true)");
+        policy = policy.entry(Entry::new(rule, Effect::Ask).source(source));
+    }
     let waiting = workspace.needing_trust();
     if !waiting.is_empty() && !workspace.trusted() {
         problems.push(format!(
@@ -675,8 +701,13 @@ fn policy(
     }
     let typing = exec.clone();
     let mut policy = policy
-        .when(|call, _| is_escalation(call), Decision::Ask)
-        .when(
+        .when_named(
+            "leaving the sandbox",
+            |call, _| is_escalation(call),
+            Decision::Ask,
+        )
+        .when_named(
+            "typing into a command outside the sandbox",
             move |call, session| typing.types_into_escalated(call, session),
             Decision::Ask,
         );
@@ -687,6 +718,8 @@ fn policy(
     Ok(policy
         .default(Decision::Ask)
         .remember_places([REMEMBER_HERE, REMEMBER_EVERYWHERE])
+        // An MCP tool's approval may be kept as a rule for the tool, whatever its arguments.
+        .remember_tools(|_, cx| cx.alias.is_some_and(|a| a.starts_with("mcp__")))
         .on_remember(move |rule, place| {
             let path = match place {
                 Some(REMEMBER_EVERYWHERE) => &everywhere,
@@ -823,6 +856,40 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[test]
+    fn a_read_only_agent_keeps_only_the_mcp_tools_read_only_rules_name_for_it() {
+        let workspace = std::env::temp_dir().join(manifatura::new_id());
+        std::fs::create_dir_all(&workspace).unwrap();
+        let remote = |server: &str, name: &str| {
+            Tool::new(format!("{server}__{name}"), "A remote tool.")
+                .run_json(json!({"type": "object"}), |_, _| async { Ok("ok") })
+                .with_remote_origin(server, name)
+        };
+        let agent = Agent::new("…")
+            .name("researcher")
+            .tool(remote("exa", "search"))
+            .tool(remote("exa", "crawl"))
+            .tool(remote("slack", "read_thread"));
+        let rules: Rules = serde_json::from_value(json!({
+            "read_only": ["mcp__exa__search"],
+            "agents": {
+                "researcher": { "read_only": ["mcp__slack__*"] },
+                "other": { "read_only": ["mcp__exa__crawl"] }
+            }
+        }))
+        .unwrap();
+        let policy = Policy::new().rules("config.toml", &rules).unwrap();
+        let kept: Vec<String> = read_only_agent(agent, &workspace, &policy)
+            .unwrap()
+            .tool_list()
+            .iter()
+            .map(|t| t.name().to_owned())
+            .collect();
+        assert_eq!(kept, ["exa__search", "slack__read_thread"]);
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn nested_read_only_agents_can_inspect_but_not_change_a_plain_workspace() {
         use manifatura::{Content, testing::ScriptedProvider};
@@ -830,7 +897,7 @@ mod tests {
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(workspace.join("notes"), "original").unwrap();
-        let grants = crate::mcp::Grants::new(&root.join("config"), &workspace, &[]).unwrap();
+        let policy = Policy::new();
         let reviewer = Definition::parse(
             "---\nname: reviewer\ndescription: Inspect\naccess: read_only\n---\n",
         )
@@ -841,7 +908,7 @@ mod tests {
         ])
         .max_depth(2)
         .with_read_only(move |agent| {
-            read_only_agent(agent, &workspace, &grants).map_err(|e| e.to_string())
+            read_only_agent(agent, &workspace, &policy).map_err(|e| e.to_string())
         });
         let provider = ScriptedProvider::new()
             .call("task",json!({"agent":"reviewer","prompt":"inspect"}))
@@ -899,9 +966,14 @@ mod tests {
         };
         let mut problems = Vec::new();
         let workspace = crate::trust::WorkspaceRules::load(&dir, &dir, project).unwrap();
+        let user = Rules {
+            allow: vec!["mcp__bank__*".into()],
+            ..Rules::default()
+        };
         let policy = policy(
-            &Rules::default(),
+            &user,
             &workspace,
+            &["bank".to_string()],
             &dir.join("config.toml"),
             &dir,
             &Exec::new(),
@@ -909,6 +981,22 @@ mod tests {
         )
         .unwrap();
         let s = SessionId::from("s");
+        let mcp = |name: &str, alias: &str| {
+            policy.decide(
+                &call(name, json!({})),
+                manifatura::policy::Context::new(&s).alias(alias),
+            )
+        };
+        let pay = mcp("bank__pay", "mcp__bank__pay");
+        assert_eq!(
+            pay.decision,
+            Decision::Ask,
+            "approve = true asks over an allow"
+        );
+        assert!(pay.remember.is_empty(), "and offers nothing to remember");
+        let issue = mcp("github__create_issue", "mcp__github__create_issue");
+        assert_eq!(issue.decision, Decision::Ask);
+        assert_eq!(issue.remember, [Rule::tool("mcp__github__create_issue")]);
         let decide = |c: &ToolCall| {
             policy
                 .decide(c, manifatura::policy::Context::new(&s))

@@ -1823,6 +1823,7 @@ impl App {
         if command == "/rules" {
             let rules = ready.policy.list();
             let count = rules.len();
+            let yours = ready.config_path.display().to_string();
             let mut entries: Vec<listing::Entry> = rules
                 .into_iter()
                 .map(|entry| {
@@ -1830,9 +1831,20 @@ impl App {
                     if let Some(agent) = &entry.agent {
                         text.push_str(&format!(" · {agent}"));
                     }
+                    if let Some(source) = &entry.source {
+                        text.push_str(&format!(" · {}", source.replace(&yours, "config.toml")));
+                    }
                     listing::Entry::new("rules", entry.effect.to_string(), text)
                 })
                 .collect();
+            // What decides the calls no rule does: rho's own defaults, in the order checked.
+            for (name, decision) in ready.policy.defaults() {
+                entries.push(listing::Entry::new(
+                    "defaults",
+                    format!("{decision:?}").to_lowercase(),
+                    name.unwrap_or_else(|| "anything else".to_owned()),
+                ));
+            }
             entries.push(listing::Entry::new(
                 "where",
                 "yours",
@@ -1981,25 +1993,10 @@ impl App {
                 }
                 Ok(points) => self.rewind = Some(Rewind::new(points)),
             },
-            "/mcp" if !argument.is_empty() => {
-                let tools = ready.agent.tool_list();
-                if let ["trust-read", name] =
-                    argument.split_whitespace().collect::<Vec<_>>().as_slice()
-                    && ready
-                        .servers
-                        .iter()
-                        .any(|server| matches!(server.status, crate::mcp::Status::Starting))
-                    && !tools.iter().any(|tool| tool.name() == *name)
-                {
-                    self.view
-                        .notice(Level::Info, "MCP servers are still connecting · /mcp");
-                    return;
-                }
-                match ready.grants.manage(argument, tools) {
-                    Ok(message) => self.view.notice(Level::Info, message),
-                    Err(error) => self.view.notice(Level::Warn, error.to_string()),
-                }
-            }
+            "/mcp" if !argument.is_empty() => self.view.notice(
+                Level::Info,
+                "/mcp takes no arguments; MCP approvals are rules now: /rules lists them",
+            ),
             "/mcp" => {
                 if ready.servers.is_empty() {
                     self.view.notice(

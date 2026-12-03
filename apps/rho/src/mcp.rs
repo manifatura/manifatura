@@ -30,9 +30,6 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
-mod grants;
-pub(crate) use grants::Grants;
-
 use anyhow::Result;
 use manifatura::mcp::oauth::{self, Tokens};
 use manifatura::mcp::{McpServer, ServerConfig, StartError};
