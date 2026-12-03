@@ -1036,8 +1036,8 @@ mod tests {
             "no subagents, no guidance"
         );
         assert!(
-            without.contains("keep it as a table"),
-            "every answer may keep a table of evidence"
+            without.contains("a row for each item") && without.contains("does not replace it"),
+            "every answer keeps a table of affected items"
         );
         let def =
             Definition::parse("---\nname: investigator\ndescription: Investigates.\n---\nBody.\n")
