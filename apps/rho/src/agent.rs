@@ -1027,6 +1027,28 @@ mod tests {
     }
 
     #[test]
+    fn with_subagents_the_prompt_says_to_keep_what_their_reports_found() {
+        let cwd = PathBuf::from("/w");
+        let tools = vec![manifatura::tools::read()];
+        let without = instructions(&tools, &[], &SkillSet::default(), &cwd);
+        assert!(
+            !without.contains("A report is evidence"),
+            "no subagents, no guidance"
+        );
+        let def =
+            Definition::parse("---\nname: investigator\ndescription: Investigates.\n---\nBody.\n")
+                .unwrap();
+        let mut with = tools.clone();
+        with.push(Subagents::new([Subagent::from_definition(def)]).tool());
+        let prompt = instructions(&with, &[], &SkillSet::default(), &cwd);
+        assert!(
+            prompt.contains("a table of what was affected")
+                && prompt.contains("\"several services\""),
+            "{prompt}"
+        );
+    }
+
+    #[test]
     fn a_defined_subagent_gets_a_prompt_of_its_own_for_the_tools_it_has() {
         let parent = Agent::new("You are rho, a coding agent.")
             .tool(manifatura::tools::read())
