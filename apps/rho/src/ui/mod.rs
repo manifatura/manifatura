@@ -1795,9 +1795,8 @@ impl App {
         if command == "/trust" {
             const NOTHING: &str = "this workspace grants nothing; nothing to trust";
             const STOPPED: &str =
-                "stopped trusting this workspace: its allow and read_only rules no longer apply";
-            const USAGE: &str =
-                "/trust applies this workspace's allow and read_only rules; /trust off stops";
+                "stopped trusting this workspace: its allow rules no longer apply";
+            const USAGE: &str = "/trust applies this workspace's allow rules; /trust off stops";
             let workspace = &ready.workspace_rules;
             let waiting = workspace.needing_trust();
             let result = match argument {
@@ -1832,14 +1831,14 @@ impl App {
                     if let Some(source) = &entry.source {
                         text.push_str(&format!(" · {}", source.replace(&yours, "config.toml")));
                     }
-                    listing::Entry::new("rules", entry.effect.to_string(), text)
+                    listing::Entry::new("rules", entry.decision.to_string(), text)
                 })
                 .collect();
             // What decides the calls no rule does: rho's own defaults, in the order checked.
             for (name, decision) in ready.policy.defaults() {
                 entries.push(listing::Entry::new(
                     "defaults",
-                    format!("{decision:?}").to_lowercase(),
+                    decision.to_string(),
                     name.unwrap_or_else(|| "anything else".to_owned()),
                 ));
             }
@@ -1851,7 +1850,7 @@ impl App {
             let trust = match ready.workspace_rules.needing_trust().is_empty() {
                 true => "nothing to trust",
                 false if ready.workspace_rules.trusted() => "trusted (/trust off to stop)",
-                false => "not trusted: allow and read_only wait for /trust",
+                false => "not trusted: allow rules wait for /trust",
             };
             entries.push(listing::Entry::new(
                 "where",

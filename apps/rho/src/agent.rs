@@ -15,7 +15,7 @@ use crate::provider::{Connection, Model, Router, qualified};
 use anyhow::{Context, Result, bail};
 use manifatura::kit::context::{ContextFile, ContextFiles, SystemPrompt};
 use manifatura::kit::{self, Approvals, Summarizer};
-use manifatura::policy::{Decision, Effect, Entry, Policy, Rule, Rules};
+use manifatura::policy::{Decision, Entry, Policy, Rule, Rules};
 use manifatura::sandbox::Sandbox;
 use manifatura::skills::{AGENTS_DIR, SKILL_TOOL, SkillSet, Skills, SystemPromptExt, Visibility};
 use manifatura::snapshots::Snapshots;
@@ -303,7 +303,6 @@ pub(crate) async fn prepare(
         ]
         .map(str::to_owned),
     );
-    let workspace = cwd.clone();
     let subagents = subagents(
         &paths::config_dir().join("agents"),
         &cwd.join(PROJECT_AGENTS),
@@ -312,7 +311,6 @@ pub(crate) async fn prepare(
         &known,
         &mut problems,
     )
-    .with_read_only(move |agent| read_only_agent(agent, &workspace).map_err(|e| e.to_string()))
     .on_event(move |p: &Progress| {
         let _ = progress.send(p.clone());
     });
@@ -351,13 +349,13 @@ pub(crate) async fn prepare(
     agent = agent
         .hooks(kit::system_delta())
         .hooks(mcp_connections.hooks())
-        .hooks(policy.hide_denied(mcp_alias));
+        .hooks(policy.hide_denied());
     if deferred {
         agent = agent.hooks(kit::catalog());
     }
     let agent = agent
         .hooks(live_skills.hooks())
-        .hooks(policy.hooks_with(&approvals, mcp_alias))
+        .hooks(policy.hooks(&approvals))
         .hooks(exec.hooks())
         .hooks(snapshots.hooks())
         // Older turns' tool results stay in the session but out of the requests; a summary is asked for only past
@@ -409,71 +407,6 @@ pub(crate) async fn prepare(
         connection,
         router,
     })
-}
-
-/// The name rules use for a tool from an MCP server: `mcp__server__tool`.
-pub(crate) fn mcp_alias(tool: &Tool) -> Option<String> {
-    tool.remote_origin()
-        .map(|(server, name)| format!("mcp__{server}__{name}"))
-}
-
-/// The built-in tools a read-only agent keeps: they read, or act only in its read-only sandbox.
-const READ_ONLY_TOOLS: &[&str] = &[
-    "read",
-    "grep",
-    "glob",
-    "exec_command",
-    "write_stdin",
-    "update_plan",
-    "skill",
-    "task",
-    kit::SEARCH_TOOL,
-];
-
-/// Whether a read-only agent keeps `tool`: a built-in that reads or acts only in its sandbox, or any MCP tool,
-/// which the policy asks about until a `read_only` rule names it.
-fn permitted(tool: &Tool) -> bool {
-    tool.remote_origin().is_some() || READ_ONLY_TOOLS.contains(&tool.name())
-}
-
-/// Drop the built-ins that change things before catalog discovery, and check again at dispatch. Tools a rule
-/// denies as a whole are hidden for every agent by the policy's own hook.
-fn read_only_agent(agent: Agent, workspace: &Path) -> Result<Agent> {
-    if std::env::temp_dir()
-        .canonicalize()?
-        .starts_with(workspace.canonicalize()?)
-    {
-        bail!("read-only access needs a scratch directory outside the workspace");
-    }
-    let sandbox = Sandbox::new(Local::new(workspace)?)?.read_only()?;
-    let remove: Vec<_> = agent
-        .tool_list()
-        .iter()
-        .filter(|t| !permitted(t))
-        .map(|t| t.name().to_owned())
-        .collect();
-    let agent = remove
-        .into_iter()
-        .fold(agent, |a, name| a.without_tool(&name));
-    Ok(agent.env(sandbox).hooks_first(manifatura::Hooks::new().on(
-        move |e: manifatura::hook::ToolCall, cx| {
-            let target = if e.call.name == kit::CALL_TOOL {
-                kit::unwrap_call(&e.call).ok()
-            } else {
-                Some(e.call.clone())
-            };
-            let ok = target.as_ref().is_some_and(|call| {
-                cx.tool(&call.name).is_some_and(permitted) && !is_escalation(call)
-            });
-            async move {
-                if ok {
-                    manifatura::hook::Decision::Run(e)
-                } else {
-                    manifatura::hook::Decision::Deny("not available with read-only access".into())
-                }
-            }
-        },
-    )))
 }
 
 /// The session whose turn last failed because its context no longer fit the window.
@@ -649,21 +582,12 @@ pub(crate) struct PromptParts {
     pub(crate) cwd: PathBuf,
 }
 
-/// A defined subagent's own agent, built from its parent's when its task starts: only the tools its `tools` name
-/// (and, read-only, none that change things), and a prompt of its own: rho's subagent preamble and its body, the
+/// A defined subagent's own agent, built from its parent's when its task starts: only the tools its `tools` name,
+/// and a prompt of its own: rho's subagent preamble and its body, the
 /// guidelines of the tools it has, `AGENTS.md` unless it says not to, the skills when it can load them, and where
 /// and when it runs. The hooks are its parent's.
 fn subagent_agent(parent: Agent, definition: &Definition, parts: &PromptParts) -> Agent {
-    let mut agent = manifatura::subagents::keep_tools(parent, definition.tools.as_deref());
-    if definition.access == Some(manifatura::subagents::Access::ReadOnly) {
-        let writing: Vec<String> = agent
-            .tool_list()
-            .iter()
-            .filter(|t| !permitted(t))
-            .map(|t| t.name().to_owned())
-            .collect();
-        agent = writing.iter().fold(agent, |a, name| a.without_tool(name));
-    }
+    let agent = manifatura::subagents::keep_tools(parent, definition.tools.as_deref());
     let tools = agent.tool_list().to_vec();
     let body = format!("{AGENT_PREAMBLE}\n\n{}", definition.body.trim());
     let mut prompt = SystemPrompt::new(body).tools(&tools);
@@ -746,7 +670,7 @@ fn agent_rules(
     let grants = rules.grants();
     if !grants.is_empty() {
         problems.push(format!(
-            "{} grants {}: an agent's own rules may only ask and deny, so these were left out; add them under \
+            "{} allows {}: an agent's own rules may only ask and deny, so these were left out; add them under \
              [rules.agents.{name}] in your config.toml to grant them",
             path.display(),
             grants.join(", ")
@@ -810,12 +734,12 @@ fn policy(
     for server in always_ask {
         let rule = Rule::tool(format!("mcp__{server}__*"));
         let source = format!("{user_source} ([mcp.{server}] approve = true)");
-        policy = policy.entry(Entry::new(rule, Effect::Ask).source(source));
+        policy = policy.entry(Entry::new(rule, Decision::Ask).source(source));
     }
     let waiting = workspace.needing_trust();
     if !waiting.is_empty() && !workspace.trusted() {
         problems.push(format!(
-            "this workspace grants {}; type /trust to apply these rules",
+            "this workspace allows {}; type /trust to apply these rules",
             waiting.join(", "),
         ));
     }
@@ -828,43 +752,28 @@ fn policy(
         )
         .when_named(
             "typing into a command outside the sandbox",
-            move |call, session| typing.types_into_escalated(call, session),
+            move |call, cx| typing.types_into_escalated(call, cx.session),
             Decision::Ask,
         );
     for tool in ALLOWED {
         policy = policy.tool_default(*tool, Decision::Allow);
     }
-    // Commands are classified by what they run; the other built-ins a read-only agent keeps are known to read.
-    for tool in READ_ONLY_TOOLS
-        .iter()
-        .filter(|t| !matches!(**t, "exec_command"))
-    {
-        policy = policy.entry(Entry::new(Rule::tool(*tool), Effect::ReadOnly).source("rho"));
-    }
-    let policy = policy
-        .read_only_sessions(|cx| {
-            cx.state::<bool>(manifatura::subagents::READ_ONLY_KEY) == Some(true)
-        })
-        // A session and its subagents share their "always" answers.
-        .session_tree(|cx| {
-            cx.state::<String>(manifatura::subagents::ROOT_KEY)
-                .unwrap_or_else(|| cx.session_id().as_str().to_owned())
-        });
+    // A session and its subagents share their "always" answers.
+    let policy = policy.session_tree(manifatura::subagents::root);
     let (everywhere, here) = (config_path.to_path_buf(), cwd.join(paths::LOCAL_CONFIG));
     Ok(policy
         .default(Decision::Ask)
-        .remember_places([REMEMBER_HERE, REMEMBER_EVERYWHERE])
         // A workspace file cannot let a command out of the sandbox, so such a call offers only your config.toml.
-        .place_source(REMEMBER_HERE, paths::LOCAL_CONFIG)
-        .place_source(REMEMBER_EVERYWHERE, user_source.clone())
+        .remember_in(REMEMBER_HERE, paths::LOCAL_CONFIG)
+        .remember_in(REMEMBER_EVERYWHERE, user_source.clone())
         // An MCP tool's approval may be kept as a rule for the tool, whatever its arguments.
         .remember_tools(|_, cx| cx.alias.is_some_and(|a| a.starts_with("mcp__")))
-        .on_remember(move |rule, effect, place| {
+        .on_remember(move |rule, place| {
             let path = match place {
                 Some(REMEMBER_EVERYWHERE) => &everywhere,
                 _ => &here,
             };
-            if let Err(error) = paths::remember(path, rule, effect) {
+            if let Err(error) = paths::remember(path, rule) {
                 tracing::warn!("could not save the rule {rule}: {error:#}");
             }
         }))
@@ -994,31 +903,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_read_only_agent_keeps_its_mcp_tools_and_drops_the_built_ins_that_change_things() {
-        let workspace = std::env::temp_dir().join(manifatura::new_id());
-        std::fs::create_dir_all(&workspace).unwrap();
-        let agent = Agent::new("…")
-            .name("researcher")
-            .tool(manifatura::tools::read())
-            .tool(crate::tools::apply_patch())
-            .tool(crate::tools::update_plan())
-            .tool(remote("exa", "search"))
-            .tool(remote("slack", "read_thread"));
-        let kept: Vec<String> = read_only_agent(agent, &workspace)
-            .unwrap()
-            .tool_list()
-            .iter()
-            .map(|t| t.name().to_owned())
-            .collect();
-        assert_eq!(
-            kept,
-            ["read", "update_plan", "exa__search", "slack__read_thread"]
-        );
-        let _ = std::fs::remove_dir_all(workspace);
-    }
-
     /// A tool from the MCP server `server`.
     fn remote(server: &str, name: &str) -> Tool {
         Tool::new(format!("{server}__{name}"), "A remote tool.")
@@ -1104,88 +988,16 @@ mod tests {
         let without = subagent_agent(parent.clone(), &definition("agents_md: false\n"), &parts);
         assert!(!without.instructions().contains("Prefer small commits."));
         assert_eq!(names(&without).len(), 5, "without `tools`, all of them");
-
-        let read_only = subagent_agent(parent, &definition("access: read_only\n"), &parts);
-        assert_eq!(
-            names(&read_only),
-            ["read", "update_plan", "exa__search", "exa__crawl"]
-        );
-        assert!(!read_only.instructions().contains("apply_patch"));
     }
 
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn nested_read_only_agents_can_inspect_but_not_change_a_plain_workspace() {
-        use manifatura::{Content, testing::ScriptedProvider};
-        let root = std::env::temp_dir().join(manifatura::new_id());
-        let workspace = root.join("workspace");
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(workspace.join("notes"), "original").unwrap();
-        let reviewer = Definition::parse(
-            "---\nname: reviewer\ndescription: Inspect\naccess: read_only\n---\n",
-        )
-        .unwrap();
-        let subs = Subagents::new([
-            Subagent::from_definition(reviewer),
-            Subagent::like_parent("helper", "Inspect"),
-        ])
-        .max_depth(2)
-        .with_read_only(move |agent| read_only_agent(agent, &workspace).map_err(|e| e.to_string()));
-        let provider = ScriptedProvider::new()
-            .call("task",json!({"agent":"reviewer","prompt":"inspect"}))
-            .call("task",json!({"agent":"helper","prompt":"inspect"}))
-            .calls(&[
-                ("exec_command",json!({"cmd":"cat notes"})),
-                ("exec_command",json!({"cmd":"echo changed > notes"})),
-                ("exec_command",json!({"cmd":"echo escalated > notes","sandbox_permissions":"require_escalated"})),
-                ("apply_patch",json!({"input":"*** Begin Patch\n*** Delete File: notes\n*** End Patch"})),
-            ])
-            .text("inspected").text("reviewed").text("done");
-        let agent = Agent::new("test")
-            .tools(Exec::new().escalation(true).tools())
-            .tool(manifatura::tools::apply_patch())
-            .tool(subs.tool());
-        let rt = Runtime::builder().provider(provider.clone()).build();
-        rt.session(&agent, SessionId::new())
-            .prompt("Go")
-            .await
-            .unwrap()
-            .wait()
-            .await
-            .unwrap();
-        let responses = &provider.requests()[3].messages;
-        let output: Vec<_> = responses
-            .iter()
-            .flat_map(|m| &m.content)
-            .filter_map(|c| match c {
-                Content::ToolResult { output, .. } => Some(output.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(output.iter().any(|s| s.contains("original")), "{output:?}");
-        assert!(
-            output
-                .iter()
-                .any(|s| s.contains("not available with read-only access")),
-            "{output:?}"
-        );
-        assert_eq!(
-            std::fs::read(root.join("workspace/notes")).unwrap(),
-            b"original"
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(target_os = "macos")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_read_only_subagent_asks_to_trust_an_mcp_tool_and_remembers_it_read_only() {
+    async fn an_mcp_tool_remembered_in_a_session_runs_in_its_subagents_without_asking() {
         use manifatura::kit::{Answer, ApprovalEvent};
         use manifatura::{Content, testing::ScriptedProvider};
         let dir = std::env::temp_dir().join(manifatura::new_id());
         std::fs::create_dir_all(&dir).unwrap();
         let workspace = crate::trust::WorkspaceRules::load(&dir, &dir, Rules::default()).unwrap();
         let user = Rules {
-            allow: vec!["mcp__exa__*".into()],
             deny: vec!["mcp__exa__delete".into()],
             ..Rules::default()
         };
@@ -1200,13 +1012,9 @@ mod tests {
             &mut problems,
         )
         .unwrap();
-        let reviewer = Definition::parse(
-            "---\nname: reviewer\ndescription: Inspect\naccess: read_only\n---\n",
-        )
-        .unwrap();
-        let ws = dir.clone();
-        let subs = Subagents::new([Subagent::from_definition(reviewer)])
-            .with_read_only(move |agent| read_only_agent(agent, &ws).map_err(|e| e.to_string()));
+        let reviewer =
+            Definition::parse("---\nname: reviewer\ndescription: Inspect\n---\n").unwrap();
+        let subs = Subagents::new([Subagent::from_definition(reviewer)]);
         let crawl = Tool::new("exa__crawl", "Crawls.")
             .run_json(json!({"type": "object"}), |_, _| async { Ok("crawled") })
             .with_remote_origin("exa", "crawl");
@@ -1234,8 +1042,8 @@ mod tests {
             .tool(&crawl)
             .tool(&delete)
             .tool(subs.tool())
-            .hooks(policy.hide_denied(mcp_alias))
-            .hooks(policy.hooks_with(&approvals, mcp_alias));
+            .hooks(policy.hide_denied())
+            .hooks(policy.hooks(&approvals));
         let rt = Runtime::builder().provider(provider.clone()).build();
         rt.session(&agent, SessionId::new())
             .prompt("Go")
@@ -1265,15 +1073,12 @@ mod tests {
         assert_eq!(
             asked.len(),
             1,
-            "the main agent is allowed; the child asks once"
+            "the main agent asks once; the child is allowed"
         );
-        assert_eq!(asked[0].agent.as_deref(), Some("reviewer"));
-        assert_eq!(asked[0].remember_as.as_deref(), Some("read_only"));
+        assert_eq!(asked[0].agent.as_deref(), Some(AGENT_NAME));
+        assert_eq!(asked[0].remember.as_deref(), Some("mcp__exa__crawl"));
         let local = std::fs::read_to_string(dir.join(paths::LOCAL_CONFIG)).unwrap();
-        assert!(
-            local.contains("read_only = [\"mcp__exa__crawl\"]"),
-            "{local}"
-        );
+        assert!(local.contains("allow = [\"mcp__exa__crawl\"]"), "{local}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1402,7 +1207,7 @@ mod tests {
         let agent = Agent::new("test")
             .name(AGENT_NAME)
             .tool(&tool)
-            .hooks(policy.hooks_with(&approvals, mcp_alias));
+            .hooks(policy.hooks(&approvals));
         let rt = Runtime::builder().provider(provider).build();
         rt.session(&agent, SessionId::new())
             .prompt("Go")
@@ -1477,7 +1282,7 @@ mod tests {
         assert!(
             problems
                 .iter()
-                .any(|p| p.contains("reviewer.md grants reviewer: allow mcp__exa__*")),
+                .any(|p| p.contains("reviewer.md allows reviewer: mcp__exa__*")),
             "{problems:?}"
         );
         assert!(

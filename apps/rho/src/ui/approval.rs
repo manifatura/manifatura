@@ -50,14 +50,9 @@ impl Ask {
             },
         ];
         if let Some(rules) = &request.remember {
-            // A read-only subagent remembers that a tool only reads; anything else, that it may run.
-            let (verb, suffix) = match request.remember_as.as_deref() {
-                Some("read_only") => ("Trust", " as read-only"),
-                _ => ("Always allow", ""),
-            };
             match request.places.as_slice() {
                 [] => choices.push(Choice {
-                    label: format!("{verb} {rules}{suffix}"),
+                    label: format!("Always allow {rules}"),
                     short: "Always".into(),
                     key: 'r',
                     answer: Answer::AllowAndRemember,
@@ -77,7 +72,7 @@ impl Ask {
                                 .unwrap_or('?'),
                         };
                         choices.push(Choice {
-                            label: format!("{verb} {rules}{suffix} {place}"),
+                            label: format!("Always allow {rules} {place}"),
                             short: format!("Always {place}"),
                             key,
                             answer: Answer::AllowAndRememberIn(place.clone()),
@@ -305,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn a_subagent_asking_to_trust_a_tool_as_read_only_says_so() {
+    fn a_subagent_asking_names_itself_and_offers_the_tool_to_remember() {
         let call = ToolCall {
             id: "1".into(),
             name: "datadog__execute_code".into(),
@@ -314,7 +309,6 @@ mod tests {
         let r = Request::new(SessionId::from("s.researcher-1"), call)
             .agent("researcher")
             .remember("mcp__datadog__execute_code")
-            .remember_as("read_only")
             .places(["in this workspace", "everywhere"]);
         let ask = Ask::new(r);
         let text: String = ask
@@ -328,7 +322,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("r Trust mcp__datadog__execute_code as read-only in this workspace"),
+            text.contains("r Always allow mcp__datadog__execute_code in this workspace"),
             "{text}"
         );
         let main = Ask::new(request(serde_json::json!({"cmd": "ls"}), None).agent("rho"));

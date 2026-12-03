@@ -93,7 +93,6 @@ skill_dirs = ["~/shared/skills", "/opt/team/skills"]  # additional folders conta
 [rules]                   # "always allow … everywhere" adds here
 allow = ["exec_command(cargo test)", "mcp__exa__*"]
 deny = ["exec_command(git push)"]
-read_only = ["mcp__exa__search"]   # tools that only read; this decides no calls
 
 [rules.agents.researcher] # rules for one subagent only
 deny = ["mcp__github__*"]
@@ -120,15 +119,15 @@ The `rules.toml` and `mcp.toml` of earlier versions are moved into it on first s
 
 ### Optional subagents
 
-Rho ships without subagents. To add one, copy the [read-only explorer example](docs/examples/explore.md) into `.rho/agents/explore.md` for this workspace or `$XDG_CONFIG_HOME/rho/agents/explore.md` for all workspaces (`~/.config/rho/agents` by default). On the next launch, `/explore <question>` starts it directly, and the main agent can delegate to it through `task`. A workspace file replaces the entire personal definition with the same `name`.
+Rho ships without subagents. To add one, copy the [explorer example](docs/examples/explore.md) into `.rho/agents/explore.md` for this workspace or `$XDG_CONFIG_HOME/rho/agents/explore.md` for all workspaces (`~/.config/rho/agents` by default). On the next launch, `/explore <question>` starts it directly, and the main agent can delegate to it through `task`. A workspace file replaces the entire personal definition with the same `name`.
 
-A subagent is an agent of its own. The Markdown body is its system prompt, after a short preamble saying it works for another agent that sees only its final reply. rho adds the guidelines of the tools it has, your `AGENTS.md` files (set `agents_md: false` to leave them out), the skills when it has the `skill` tool, and the working directory and date; the task is its first message. Frontmatter sets `name`, `description`, and optionally `tools`, `model`, `effort`, `max_steps`, `access`, `rules`, `agents_md` and `fork`; any other key is an error. Omit `model` and `effort` to inherit the session's choices.
+A subagent is an agent of its own. The Markdown body is its system prompt, after a short preamble saying it works for another agent that sees only its final reply. rho adds the guidelines of the tools it has, your `AGENTS.md` files (set `agents_md: false` to leave them out), the skills when it has the `skill` tool, and the working directory and date; the task is its first message. Frontmatter sets `name`, `description`, and optionally `tools`, `model`, `effort`, `max_steps`, `rules`, `agents_md` and `fork`; any other key is an error. Omit `model` and `effort` to inherit the session's choices.
 
-`tools` lists the only tools the subagent has, such as `tools: [read, grep, glob, exec_command, "mcp__datadog__*"]`: the others are never offered to it, and it cannot find them with `find_tools`. Name an MCP tool `mcp__<server>__<tool>`, or all of a server's with `mcp__<server>__*`; `find_tools` and `run_tool` come with any MCP tool, and `task` only when listed. Without `tools` it has the session's tools. A name that is no tool rho has is reported at start. `tools` says what the subagent has, not what may run: the rules still decide its calls. `rules` takes `ask` and `deny` lists for that subagent only, such as `deny: ["mcp__github__*"]`; to let a subagent do more, add `allow` or `read_only` under `[rules.agents.<name>]` in your `config.toml`. Normal sandbox and approval rules still apply, and a prompt from a subagent names it.
+`tools` lists the only tools the subagent has, such as `tools: [read, grep, glob, exec_command, "mcp__datadog__*"]`: the others are never offered to it, and it cannot find them with `find_tools`. Name an MCP tool `mcp__<server>__<tool>`, or all of a server's with `mcp__<server>__*`; `find_tools` and `run_tool` come with any MCP tool, and `task` only when listed. Without `tools` it has the session's tools. A name that is no tool rho has is reported at start. `tools` says what the subagent has, not what may run: the rules still decide its calls. `rules` takes `ask` and `deny` lists for that subagent only, such as `deny: ["mcp__github__*"]`; to let a subagent do more, add `allow` under `[rules.agents.<name>]` in your `config.toml`. Normal sandbox and approval rules still apply, and a prompt from a subagent names it.
 
 Set `fork: true` to run the session's own agent instead: its prompt and tools, with the body sent before the task. A fork's requests start like the session's, so the provider can reuse its cached prompt; `tools` and `agents_md` do not apply to a fork.
 
-Set `access: read_only` to restrict a subagent and its descendants. This does not add tools: it removes the built-ins that change files. Before it calls an MCP tool no `read_only` rule names, rho asks; **Trust … as read-only in this workspace** or **everywhere** adds that `read_only` rule, and the rules then decide its calls as for any agent. An "allow for the session" answer from any subagent holds for the whole session and its other subagents. Include `exec_command` in `tools` if the subagent needs shell commands such as `git diff`. On macOS, those commands cannot write to the workspace, reach network or local services, or escalate. On platforms without this isolation, the subagent refuses to start. Omit `access` to keep the existing behavior.
+What a subagent may do is the tools it has and the rules: rho has no read-only mode. To keep one from changing things, give it only tools that read (`tools: [read, grep, glob]`) and `deny` the MCP tools that write in its `rules`. An "allow for the session" answer from any subagent holds for the whole session and its other subagents.
 
 A tool a `deny` rule refuses as a whole, with no command prefix, is never offered, to the main agent or to any subagent the rule applies to, and `find_tools` does not list it; a rule such as `exec_command(git push)` hides nothing.
 
@@ -136,7 +135,7 @@ A tool a `deny` rule refuses as a whole, with no command prefix, is never offere
 
 A workspace can bring rules too: the project's `.rho/config.toml`, which you may share in the repository, and your own `.rho/config.local.toml`, which "always allow … in this workspace" writes. Each takes the same `[rules]` as `config.toml`. Rules from all three files are checked together, deny first: a `deny` in any of them beats an `allow` in another, and `/rules` shows every rule and where it came from.
 
-Their `ask` and `deny` rules always apply. Their `allow` and `read_only` rules grant something, so the project's apply only once you trust the workspace: rho lists them at start, and `/trust` applies them. Trusting records exactly those rules; when they change, they wait for `/trust` again. `/trust off` stops. Your `.rho/config.local.toml` needs no trust unless git tracks it, since then it is the repository's too; keep it out of version control. Neither file can let a command out of the sandbox: only your `config.toml` can allow that, so a prompt to run a command outside the sandbox offers to remember it only **everywhere**.
+Their `ask` and `deny` rules always apply. Their `allow` rules grant something, so the project's apply only once you trust the workspace: rho lists them at start, and `/trust` applies them. Trusting records exactly those rules; when they change, they wait for `/trust` again. `/trust off` stops. Your `.rho/config.local.toml` needs no trust unless git tracks it, since then it is the repository's too; keep it out of version control. Neither file can let a command out of the sandbox: only your `config.toml` can allow that, so a prompt to run a command outside the sandbox offers to remember it only **everywhere**.
 
 ### MCP approvals
 
@@ -144,14 +143,12 @@ Rules name an MCP tool `mcp__<server>__<tool>`, as `/mcp` lists them, and `mcp__
 
 A server with `approve = true` asks before every call, whatever the rules allow, and offers nothing to remember.
 
-To let read-only subagents use an MCP tool, add a `read_only` rule for it. This is your assertion that the tool only reads for **all** arguments; prefer a connection with read-only credentials. Allowing a tool does not mark it read-only, and marking it read-only does not allow its calls.
-
 ## Files
 
 | Path | What |
 | --- | --- |
 | `~/.config/rho/config.toml` | Everything rho is configured with (below) |
-| `.rho/config.toml` | Workspace `[rules]` (`allow` and `read_only` once you `/trust` it) and `[skills]` visibility |
+| `.rho/config.toml` | Workspace `[rules]` (`allow` once you `/trust` it) and `[skills]` visibility |
 | `.rho/config.local.toml` | Your own `[rules]` for this workspace; "always allow … in this workspace" writes here |
 | `~/.config/rho/workspace-trust/` | The workspaces you trust, and the rules you trusted in each |
 | `~/.config/rho/agents/*.md`, `.rho/agents/*.md` | Personal and workspace [subagent definitions](#optional-subagents) |

@@ -38,7 +38,7 @@ pub(super) const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/trust",
         "[off]",
-        "apply this workspace's allow and read_only rules, or stop",
+        "apply this workspace's allow rules, or stop",
     ),
     ("/status", "", "model, session, sandbox and plan"),
     (

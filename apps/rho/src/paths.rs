@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use manifatura::policy::{Effect, Rule, Rules};
+use manifatura::policy::{Rule, Rules};
 use manifatura::skills::Visibility;
 use serde::Deserialize;
 use toml_edit::{Array, DocumentMut, Item, Table};
@@ -247,9 +247,8 @@ fn edit(path: &Path, change: impl FnOnce(&mut DocumentMut) -> Result<bool>) -> R
     Ok(changed)
 }
 
-/// Adds `rule` to the list for `effect` (`allow`, or `read_only`) under `[rules]` in `path`, keeping the rest of
-/// the file as it is.
-pub(crate) fn remember(path: &Path, rule: &Rule, effect: Effect) -> Result<()> {
+/// Adds `rule` to the `allow` list under `[rules]` in `path`, keeping the rest of the file as it is.
+pub(crate) fn remember(path: &Path, rule: &Rule) -> Result<()> {
     let mut doc: DocumentMut = read(path)?
         .unwrap_or_default()
         .parse()
@@ -259,12 +258,11 @@ pub(crate) fn remember(path: &Path, rule: &Rule, effect: Effect) -> Result<()> {
         .or_insert_with(|| Item::Table(Table::new()))
         .as_table_like_mut()
         .context("`rules` is not a table")?;
-    let list = effect.to_string();
     let allow = rules
-        .entry(&list)
+        .entry("allow")
         .or_insert_with(|| Item::Value(Array::new().into()))
         .as_array_mut()
-        .with_context(|| format!("`rules.{list}` is not a list"))?;
+        .context("`rules.allow` is not a list")?;
     let text = rule.to_string();
     if allow.iter().any(|v| v.as_str() == Some(text.as_str())) {
         return Ok(());
@@ -381,9 +379,8 @@ mod tests {
         let text = "# mine\nmodel = \"m\"\n\n[rules]\ndeny = [\"exec_command(git push --force)\"] # never\n";
         std::fs::write(&path, text).unwrap();
         let rule = Rule::command("exec_command", ["git", "commit"]);
-        remember(&path, &rule, Effect::Allow).unwrap();
-        remember(&path, &rule, Effect::Allow).unwrap();
-        remember(&path, &Rule::tool("mcp__exa__search"), Effect::ReadOnly).unwrap();
+        remember(&path, &rule).unwrap();
+        remember(&path, &rule).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(
             written.starts_with("# mine\n") && written.contains("# never"),
@@ -392,9 +389,8 @@ mod tests {
         let config: Config = toml::from_str(&written).unwrap();
         assert_eq!(config.rules.allow, ["exec_command(git commit)"]);
         assert_eq!(config.rules.deny, ["exec_command(git push --force)"]);
-        assert_eq!(config.rules.read_only, ["mcp__exa__search"]);
         // A file that does not exist yet gets the table.
-        remember(&dir.join("new.toml"), &rule, Effect::Allow).unwrap();
+        remember(&dir.join("new.toml"), &rule).unwrap();
         let config: Config = parse(&dir.join("new.toml")).unwrap();
         assert_eq!(config.rules.allow, ["exec_command(git commit)"]);
         let _ = std::fs::remove_dir_all(dir);

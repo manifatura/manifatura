@@ -69,8 +69,8 @@ impl Connections {
         let connected = self.0.clone();
         Hooks::new().on(move |mut step: hook::Step, cx| {
             let connected = connected.lock().unwrap();
-            // A subagent's tools are a ceiling: refreshing a connection must not add tools its own tool list or
-            // read-only access left out.
+            // A subagent's tools are a ceiling: refreshing a connection must not add tools its own tool list left
+            // out.
             let child = cx
                 .state::<usize>(manifatura::subagents::DEPTH_KEY)
                 .is_some();

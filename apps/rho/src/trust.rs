@@ -1,7 +1,7 @@
 //! The rules a workspace brings: the project's `.rho/config.toml` and your own
-//! `.rho/config.local.toml`. Their `ask` and `deny` rules always apply. Their `allow` and
-//! `read_only` rules grant, so the project's apply only once you trust the workspace (`/trust`),
-//! and so do your local file's when git tracks it, since then it is the repository's too.
+//! `.rho/config.local.toml`. Their `ask` and `deny` rules always apply. Their `allow` rules
+//! grant, so the project's apply only once you trust the workspace (`/trust`), and so do your
+//! local file's when git tracks it, since then it is the repository's too.
 //! Trusting records exactly what is granted: when those rules change, they wait for trust again.
 //! Neither file can let a command out of the sandbox; only your own `config.toml` can.
 
@@ -57,7 +57,7 @@ impl WorkspaceRules {
         })
     }
 
-    /// The grants that wait for trust, as `file: effect rule`, whether or not they are trusted.
+    /// The grants that wait for trust, as `file: rule`, whether or not they are trusted.
     pub(crate) fn needing_trust(&self) -> Vec<String> {
         let mut out: Vec<String> = self
             .project
@@ -152,13 +152,9 @@ impl WorkspaceRules {
     /// Replaces the files' rules in a policy in use, as after trusting or untrusting.
     pub(crate) fn reapply(&self, policy: &Policy) -> Result<()> {
         for (source, rules) in self.sources() {
-            let entries = rules
-                .entries(source)
+            policy
+                .replace_source(source, &rules)
                 .map_err(|e| anyhow::anyhow!("[rules] in {source}: {e}"))?;
-            policy.remove_source(source);
-            for entry in entries {
-                policy.add_entry(entry);
-            }
         }
         Ok(())
     }
@@ -224,7 +220,7 @@ mod tests {
             "deny": ["mcp__exa__crawl"]
         }));
         let ws = WorkspaceRules::load(&root, &workspace, project.clone()).unwrap();
-        assert_eq!(ws.needing_trust(), [".rho/config.toml: allow mcp__exa__*"]);
+        assert_eq!(ws.needing_trust(), [".rho/config.toml: mcp__exa__*"]);
         assert!(!ws.trusted());
         let policy = ws.apply(Policy::new()).unwrap();
         let search = call("mcp__exa__search", json!({}));
@@ -264,7 +260,7 @@ mod tests {
         let workspace = root.join("workspace");
         std::fs::write(
             workspace.join(paths::LOCAL_CONFIG),
-            "[rules]\nallow = [\"exec_command(npm)\", \"mcp__exa__*\"]\nread_only = [\"mcp__exa__search\"]\n",
+            "[rules]\nallow = [\"exec_command(npm)\", \"mcp__exa__*\"]\n",
         )
         .unwrap();
         let ws = WorkspaceRules::load(&root, &workspace, Rules::default()).unwrap();
@@ -283,10 +279,6 @@ mod tests {
             decide(&policy, &call("mcp__exa__crawl", json!({}))),
             Decision::Allow
         );
-        assert!(policy.is_read_only(
-            &call("mcp__exa__search", json!({})),
-            Cx::new(&SessionId::from("s"))
-        ));
         let out = call(
             "exec_command",
             json!({"cmd": "npm install", "sandbox_permissions": "require_escalated"}),
@@ -321,10 +313,7 @@ mod tests {
         }
         git(&["add", paths::LOCAL_CONFIG]);
         let ws = WorkspaceRules::load(&root, &workspace, Rules::default()).unwrap();
-        assert_eq!(
-            ws.needing_trust(),
-            [".rho/config.local.toml: allow mcp__exa__*"]
-        );
+        assert_eq!(ws.needing_trust(), [".rho/config.local.toml: mcp__exa__*"]);
         let policy = ws.apply(Policy::new()).unwrap();
         assert_eq!(
             decide(&policy, &call("mcp__exa__crawl", json!({}))),
