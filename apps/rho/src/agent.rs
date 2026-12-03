@@ -649,6 +649,8 @@ fn subagents(
         for (path, definition) in read_agents(dir, problems) {
             let mut definition = definition;
             definition.body = format!("{AGENT_PREAMBLE}\n\n{}", definition.body.trim());
+            // Until rho builds a subagent's own prompt, every subagent runs as a fork of the session's agent.
+            definition.fork = true;
             tracing::debug!("subagent {} from {}", definition.name, path.display());
             agents.insert(definition.name.clone(), (path, definition));
         }
