@@ -64,6 +64,14 @@ struct DockRows {
     logs: usize,
 }
 
+/// A rule down column `x` of `area`'s rows, between two panes or a pane and the sidebar.
+pub(super) fn vrule(f: &mut Frame, x: u16, area: Rect) {
+    let rule = super::theme::fg(theme().rule);
+    for y in area.top()..area.bottom() {
+        f.render_widget(Span::styled("│", rule), Rect::new(x, y, 1, 1));
+    }
+}
+
 impl App {
     pub(super) fn pane_height(&self, width: u16, height: u16) -> u16 {
         // An action waits as a block by the composer, the footer under it.

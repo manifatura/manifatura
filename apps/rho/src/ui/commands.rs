@@ -514,8 +514,7 @@ impl App {
         ));
         let reach = match count {
             0 => "no rules yet".to_owned(),
-            1 => "1 rule".to_owned(),
-            n => format!("{n} rules"),
+            n => view::counted(n, "rule", "rules"),
         };
         self.modal = Some(Modal::Listing(listing::Listing::new(
             "rules", reach, entries,

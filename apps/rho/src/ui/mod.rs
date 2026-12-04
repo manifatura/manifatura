@@ -27,7 +27,7 @@ mod view;
 pub(crate) use view::{Verbosity, clip};
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -282,16 +282,6 @@ async fn screen(
         mcp,
     } = start;
     let mut app = App::new(cwd.clone(), &options);
-    let directory = std::env::var_os("HOME")
-        .and_then(|home| {
-            cwd.strip_prefix(home)
-                .ok()
-                .map(|relative| Path::new("~").join(relative))
-        })
-        .unwrap_or_else(|| cwd.clone());
-    app.view.push(Item::Header {
-        directory: directory.display().to_string(),
-    });
     app.start_mcp(&mcp);
     let mut loading = Some(tokio::spawn(crate::agent::prepare(
         cwd,

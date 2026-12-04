@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 
 use super::App;
 use super::tasks::Task;
-use super::theme::{agent, dim, error, ok, theme, warn};
+use super::theme::{agent, dim, error, ok, warn};
 use super::view::tokens;
 
 const WIDTH: u16 = 36;
@@ -218,18 +218,7 @@ impl App {
             return;
         }
         f.render_widget(ratatui::widgets::Clear, area);
-        let rule = theme().rule;
-        for y in area.top()..area.bottom() {
-            f.render_widget(
-                Span::styled("│", ratatui::style::Style::new().fg(rule)),
-                Rect {
-                    y,
-                    height: 1,
-                    width: 1,
-                    ..area
-                },
-            );
-        }
+        super::layout::vrule(f, area.x, area);
         let width = area.width.saturating_sub(2);
         let mut rows = Vec::new();
         for line in self.sidebar_lines() {

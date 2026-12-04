@@ -86,8 +86,8 @@ pub(crate) fn state(server: &Server) -> (&'static str, Style, String) {
         Status::Connected(started) => {
             let n = started.tools.len();
             format!(
-                "connected · {n} tool{} · {}",
-                if n == 1 { "" } else { "s" },
+                "connected · {} · {}",
+                super::view::counted(n, "tool", "tools"),
                 discovery(server)
             )
         }

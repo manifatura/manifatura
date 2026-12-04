@@ -32,9 +32,6 @@ use super::theme::{bright, theme};
 /// A finished piece of the transcript.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Item {
-    Header {
-        directory: String,
-    },
     User(String),
     /// A paragraph of an update rho gives while it works, a line led by `rho` outside any block. `opens` marks a
     /// message's first.
@@ -401,8 +398,7 @@ impl ToolOutput {
             // A replayed subagent may not know its calls.
             let calls = match self.children.len() {
                 0 => String::new(),
-                1 => "1 call".to_owned(),
-                n => format!("{n} calls"),
+                n => counted(n, "call", "calls"),
             };
             let time = self.seconds.map(duration).unwrap_or_default();
             let facts = match calls.is_empty() {
@@ -465,6 +461,11 @@ fn kind(name: &str, subagent: bool) -> (String, Color) {
     }
 }
 
+/// A thought's block: about `target`, and how long it went on when that is known.
+fn thought(target: Vec<Span<'static>>, seconds: Option<u64>) -> Block {
+    Block::new("thought", grey(), target).facts(seconds.map(duration).unwrap_or_default())
+}
+
 /// A count of a look's results: `871 lines`, `5 matches`, `15 paths`.
 fn count(name: &str, n: usize) -> String {
     let (one, many) = ToolKind::of(name).units();
@@ -472,7 +473,7 @@ fn count(name: &str, n: usize) -> String {
 }
 
 /// `1 file`, `2 searches`: a count and its noun.
-fn counted(n: usize, one: &str, many: &str) -> String {
+pub(crate) fn counted(n: usize, one: &str, many: &str) -> String {
     match n {
         1 => format!("1 {one}"),
         n => format!("{n} {many}"),
@@ -736,11 +737,7 @@ fn mcp_result(lines: &[&str], verbose: bool) -> String {
         1 => parts.push("1 line".to_owned()),
         n => parts.push(format!("{n} lines")),
     }
-    let count = |n: usize, one: &str| match n {
-        0 => None,
-        1 => Some(format!("1 {one}")),
-        n => Some(format!("{n} {one}s")),
-    };
+    let count = |n: usize, one: &str| (n > 0).then(|| counted(n, one, &format!("{one}s")));
     parts.extend(count(images, "image"));
     parts.extend(count(resources, "resource"));
     if parts.is_empty() {
@@ -884,12 +881,7 @@ impl Item {
             Item::Reasoning { text, seconds } => {
                 let body = plain_text(text.trim(), block::inner(width), dim());
                 let mut out = vec![Row::default()];
-                out.extend(
-                    Block::new("thought", grey(), Vec::new())
-                        .facts(seconds.map(duration).unwrap_or_default())
-                        .text(body)
-                        .rows(width),
-                );
+                out.extend(thought(Vec::new(), *seconds).text(body).rows(width));
                 out
             }
             other => other.rows(width),
@@ -948,8 +940,6 @@ impl Item {
         let inner = block::inner(width);
         let mut out = vec![Row::default()];
         match self {
-            // The directory is in the terminal's title and /status.
-            Item::Header { .. } => return Vec::new(),
             Item::User(text) => {
                 let padding = Row::edged(Some(theme.accent), theme.band, Text::default(), width);
                 out.push(padding.clone());
@@ -989,9 +979,7 @@ impl Item {
                 let more = rows.saturating_sub(usize::from(!cut));
                 out.extend(
                     Fold {
-                        shown: Block::new("thought", grey(), vec![Span::styled(first, dim())])
-                            .facts(facts)
-                            .rows(width),
+                        shown: thought(vec![Span::styled(first, dim())], *seconds).rows(width),
                         more,
                     }
                     .rows(),
@@ -2080,8 +2068,7 @@ impl View {
                 .collect();
             let seconds = self.thinking_since.map(|since| since.elapsed().as_secs());
             out.extend(
-                Block::new("thought", grey(), Vec::new())
-                    .facts(seconds.map(duration).unwrap_or_default())
+                thought(Vec::new(), seconds)
                     .status(Status::Running)
                     .body(body)
                     .lines(width),

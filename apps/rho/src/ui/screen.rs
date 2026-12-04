@@ -621,13 +621,7 @@ impl App {
                 let live = Self::transcript_preview(&focused.session, width, activity);
                 focused.transcript.draw(f, left, live);
             }
-            let rule = super::theme::fg(super::theme::theme().rule);
-            for y in area.top()..area.bottom() {
-                f.render_widget(
-                    ratatui::text::Span::styled("│", rule),
-                    Rect::new(left.right(), y, 1, 1),
-                );
-            }
+            super::layout::vrule(f, left.right(), area);
             Rect {
                 x: left.right() + 1,
                 width: area.width - left.width - 1,

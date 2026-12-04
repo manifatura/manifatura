@@ -58,8 +58,7 @@ pub(super) fn exec_facts(report: &str, verbosity: Verbosity) -> (String, bool) {
     }
     let size = match exec_lines(report).len() {
         0 => "no output".to_owned(),
-        1 => "1 line".to_owned(),
-        n => format!("{n} lines"),
+        n => super::counted(n, "line", "lines"),
     };
     for line in exec_header(report).lines() {
         if let Some(code) = line.strip_prefix("Process exited with code ") {
