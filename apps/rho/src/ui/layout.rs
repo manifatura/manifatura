@@ -642,6 +642,11 @@ impl App {
             lines = view.running_lines(width);
         }
         if !activity.spans.is_empty() {
+            // A row apart from the reply or the calls above it, as it stands apart from the conversation while
+            // thinking.
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
             lines.push(activity);
         }
         if !lines.is_empty() {

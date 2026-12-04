@@ -1563,6 +1563,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn writing_stands_a_row_apart_like_thinking() {
+        let mut app = super::super::tests::loading_app();
+        app.view.push(Item::User("first question".into()));
+        app.view.apply(&Event::TurnStarted { turn: "t".into() });
+        let mut term = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        // The status row, the row above it, and the status's column.
+        let mut status = |app: &mut App| {
+            term.draw(|f| app.draw_screen(f)).unwrap();
+            let rows: Vec<String> = term
+                .backend()
+                .to_string()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            let at = rows.iter().position(|row| row.contains(" · 0s")).unwrap();
+            let column = rows[at].find(|c: char| c != ' ' && c != '"').unwrap();
+            (
+                rows[at - 1]
+                    .trim_matches(|c| c == ' ' || c == '"')
+                    .to_owned(),
+                column,
+            )
+        };
+        let thinking = status(&mut app);
+        app.view.apply(&Event::TextDelta {
+            turn: "t".into(),
+            text: "partial reply".into(),
+        });
+        let writing = status(&mut app);
+        assert_eq!(thinking.0, "", "a blank row above while thinking");
+        assert_eq!(writing, thinking, "and while writing, in the same column");
+    }
+
+    #[tokio::test]
     async fn activity_follows_the_latest_transcript_entry_in_a_split_view() {
         let mut app = super::super::tests::loading_app();
         let mut main = View::new();
