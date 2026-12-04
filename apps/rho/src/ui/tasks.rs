@@ -13,9 +13,9 @@ use std::time::{Instant, SystemTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use manifatura::tools::exec::{ExecEvent, ProcessInfo};
 use manifatura::{Outcome, SessionId};
-use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
+use super::theme::agent;
 use super::view::{TAIL_LINES, Verbosity, accent, clip, dim};
 use super::{App, Level, View, WAKE};
 
@@ -469,7 +469,6 @@ impl App {
 
     /// The list, in the palette, and which line each row is on.
     fn tasks_list(&self, width: usize, height: usize) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
-        let theme = super::theme::theme();
         let found = self.tasks_found();
         let list: Vec<Task> = found.iter().map(|(t, _)| t.clone()).collect();
         let selected = self.tasks_open().map_or(0, |t| t.selected_in(&list));
@@ -526,10 +525,7 @@ impl App {
                             name: child.label.clone(),
                             hits: hits.clone(),
                             rest: vec![
-                                Span::styled(
-                                    super::palette::field(&child.agent, 12),
-                                    Style::new().fg(theme.agent),
-                                ),
+                                Span::styled(super::palette::field(&child.agent, 12), agent()),
                                 Span::raw(child.state()),
                             ],
                             facts: if child.finished.is_none() {

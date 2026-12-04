@@ -27,7 +27,7 @@ use super::block::{self, Block, Status};
 use super::row::{Fold, Row, Text};
 use super::text::{markdown, markdown_text, plain, plain_text};
 pub(crate) use super::theme::{accent, dim};
-use super::theme::{bright, theme};
+use super::theme::{bright, info, text, theme};
 
 /// A finished piece of the transcript.
 #[derive(Clone, Debug, PartialEq)]
@@ -211,7 +211,7 @@ impl ToolOutput {
     fn full(&self, inner: usize) -> Vec<Line<'static>> {
         let text = self.output.replace('\t', "    ");
         let lines: Vec<&str> = text.trim_end().lines().collect();
-        let style = Style::new().fg(theme().text);
+        let style = super::theme::text();
         let mut out = Vec::new();
         for line in lines.iter().take(FULL_LINES) {
             out.extend(plain(line, inner, style));
@@ -349,21 +349,14 @@ impl ToolOutput {
                         );
                     }
                     for line in tail {
-                        body.push(Line::styled(
-                            clip(&line, inner),
-                            Style::new().fg(theme().text),
-                        ));
+                        body.push(Line::styled(clip(&line, inner), text()));
                     }
                 }
                 more = self.full(inner).len().saturating_sub(body.len());
             }
             _ if self.is_error => {
                 let first = self.output.lines().find(|l| !l.trim().is_empty());
-                body.extend(plain(
-                    first.unwrap_or("failed"),
-                    inner,
-                    Style::new().fg(theme().text),
-                ));
+                body.extend(plain(first.unwrap_or("failed"), inner, text()));
                 more = self.full(inner).len().saturating_sub(body.len());
             }
             _ if verbose => body = self.full(inner),
@@ -583,7 +576,7 @@ fn explored(
     let verbose = calls
         .first()
         .is_some_and(|c| c.verbosity == Verbosity::Verbose);
-    let label = |name: &str| Span::styled(kind(name, false).0, Style::new().fg(theme.info));
+    let label = |name: &str| Span::styled(kind(name, false).0, info());
     let lines_of = |c: &ToolOutput| c.output.lines().filter(|l| !l.trim().is_empty()).count();
 
     let mut body = Vec::new();
@@ -603,7 +596,7 @@ fn explored(
             lookups += 1;
             if expanded {
                 let label = format!("{server} · {}", mcp_label(&first.name));
-                let mut row = vec![Span::styled(label, Style::new().fg(theme.info))];
+                let mut row = vec![Span::styled(label, info())];
                 if !first.summary.is_empty() {
                     row.push(Span::raw(format!("  {}", first.summary)));
                 }

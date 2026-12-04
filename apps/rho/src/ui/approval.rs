@@ -12,7 +12,7 @@ use ratatui::widgets::Paragraph;
 
 use super::block;
 use super::text::plain;
-use super::theme::theme;
+use super::theme::{bright, text, theme};
 use super::view::{accent, clip, dim};
 
 /// One choice: its label, a shorter one for narrow terminals, its key and its answer.
@@ -178,7 +178,7 @@ impl Ask {
         }
         let inner = block::inner(width);
         let theme = theme();
-        let target = plain(&self.target(), inner, Style::new().fg(theme.bright));
+        let target = plain(&self.target(), inner, bright());
         let reason = self
             .request
             .reason
@@ -231,8 +231,8 @@ impl Ask {
                 Span::styled(
                     clip(&label, inner.saturating_sub(4)),
                     match chosen {
-                        true => Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
-                        false => Style::new().fg(theme.text),
+                        true => bright().add_modifier(Modifier::BOLD),
+                        false => text(),
                     },
                 ),
             ]);

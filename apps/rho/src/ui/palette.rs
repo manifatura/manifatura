@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::block;
-use super::theme::{dim, theme};
+use super::theme::{accent, bright, dim, text, theme};
 use super::view::clip;
 
 /// How well `query` matches `text`, and where in `text` its letters are; `None` when it does not match. An
@@ -198,19 +198,13 @@ impl List<'_> {
             .bg(theme.select)
             .add_modifier(Modifier::BOLD);
         // The command so far, a token for each step (`connect › OpenAI`), then what is typed.
-        let mut spans = vec![Span::styled(
-            " › ",
-            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-        )];
+        let mut spans = vec![Span::styled(" › ", accent())];
         for step in self.scope.split(" › ").filter(|s| !s.is_empty()) {
             spans.push(Span::styled(format!(" {step} "), chip));
             spans.push(Span::raw(" "));
         }
         if self.searches {
-            spans.push(Span::styled(
-                self.query.to_owned(),
-                Style::new().fg(theme.bright),
-            ));
+            spans.push(Span::styled(self.query.to_owned(), bright()));
             spans.push(Span::styled(" ", Style::new().bg(theme.text)));
         }
         if self.searches && self.query.is_empty() {
@@ -243,8 +237,8 @@ pub(crate) fn line(row: &Row, selected: bool, name_width: usize, width: usize) -
         spans.push(row.mark.clone().unwrap_or_else(|| Span::raw(" ")));
         spans.push(Span::raw(" "));
         let name_style = match selected {
-            true => Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
-            false => Style::new().fg(theme.bright),
+            true => bright().add_modifier(Modifier::BOLD),
+            false => bright(),
         };
         let name = clip(&row.name, name_width);
         let hit = Style::new()
@@ -275,11 +269,7 @@ pub(crate) fn line(row: &Row, selected: bool, name_width: usize, width: usize) -
             let used: usize = spans.iter().map(|s| s.content.width()).sum();
             spans.push(Span::raw(" ".repeat(inner - used - facts.width())));
             // On the selected row's fill, grey could be the fill's own colour.
-            let style = if selected {
-                Style::new().fg(theme.text)
-            } else {
-                dim()
-            };
+            let style = if selected { text() } else { dim() };
             spans.push(Span::styled(facts, style));
         }
         block::row(edge, fill, Line::from(spans), width)
@@ -288,16 +278,12 @@ pub(crate) fn line(row: &Row, selected: bool, name_width: usize, width: usize) -
 
 /// The key line: each key bright, what it does grey.
 pub(crate) fn keys(keys: &[(&str, &str)], width: usize) -> Line<'static> {
-    let theme = theme();
     let mut spans = vec![Span::raw("   ")];
     for (i, (key, what)) in keys.iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled(" · ", dim()));
         }
-        spans.push(Span::styled(
-            (*key).to_owned(),
-            Style::new().fg(theme.bright),
-        ));
+        spans.push(Span::styled((*key).to_owned(), bright()));
         spans.push(Span::styled(format!(" {what}"), dim()));
     }
     Line::from(block::clip_spans(spans, width))

@@ -3,12 +3,11 @@
 //! Backspace on an empty search widens again; Enter does the row's thing; Esc clears the search, then closes.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
-use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::palette;
-use super::theme::theme;
+use super::theme::text;
 
 /// What Enter on a row does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,10 +228,7 @@ impl Listing {
                     group: grouped.then(|| entry.group.to_owned()),
                     name: entry.name.clone(),
                     hits: hits.clone(),
-                    rest: vec![Span::styled(
-                        entry.about.clone(),
-                        Style::new().fg(theme().text),
-                    )],
+                    rest: vec![Span::styled(entry.about.clone(), text())],
                     facts: entry.facts.clone(),
                     ..palette::Row::default()
                 }

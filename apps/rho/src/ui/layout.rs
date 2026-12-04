@@ -11,7 +11,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::Completion;
 use super::palette;
 use super::sidebar::meter;
-use super::theme::{error, theme, warn};
+use super::theme::{bright, error, info, ok, theme, warn};
 use super::view::{accent, clip, dim, prompt_text_width, tokens, user_message_style};
 use super::{Activity, App, LOG_BUTTON, LOG_PANEL, SPINNER, StartupReadiness, ago};
 
@@ -276,10 +276,7 @@ impl App {
                 Span::styled(" Enter/y ", selected.fg(theme.accent)),
                 Span::styled("Delete ", selected.fg(theme.bright)),
                 Span::raw("   "),
-                Span::styled(
-                    "n/Esc ",
-                    Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
-                ),
+                Span::styled("n/Esc ", bright().add_modifier(Modifier::BOLD)),
                 Span::raw("Keep it"),
             ]));
             let block = super::block::Block::new(
@@ -292,7 +289,7 @@ impl App {
                             .as_deref()
                             .unwrap_or(session.id.as_str())
                             .to_owned(),
-                        Style::new().fg(theme.bright),
+                        bright(),
                     ),
                     Span::styled("  and its subagents' sessions", dim()),
                 ],
@@ -312,28 +309,22 @@ impl App {
                     Line::raw(
                         "Opened the sign-in in your browser. On another machine, open this there:",
                     ),
-                    Line::styled(clip(&sign.url, inner), Style::new().fg(theme.info)),
+                    Line::styled(clip(&sign.url, inner), info()),
                     Line::default(),
                     Line::raw("then paste the address the browser ends on:"),
                     Line::from(vec![
-                        Span::styled(
-                            clip(&sign.address, inner.saturating_sub(2)),
-                            Style::new().fg(theme.bright),
-                        ),
+                        Span::styled(clip(&sign.address, inner.saturating_sub(2)), bright()),
                         Span::styled(" ", Style::new().bg(theme.text)),
                     ]),
                 ];
                 if let Some(problem) = &sign.problem {
-                    body.push(Line::styled(
-                        clip(problem, inner),
-                        Style::new().fg(theme.error),
-                    ));
+                    body.push(Line::styled(clip(problem, inner), error()));
                 }
                 let block = super::block::Block::new(
                     "sign in",
                     theme.accent,
                     vec![
-                        Span::styled(sign.name.clone(), Style::new().fg(theme.bright)),
+                        Span::styled(sign.name.clone(), bright()),
                         Span::styled("  ›  waiting for your browser", dim()),
                     ],
                 )
@@ -406,11 +397,8 @@ impl App {
         let completions = self.completions();
         let picked = self.picked.min(completions.len().saturating_sub(1));
         let mut out = vec![Line::from(vec![
-            Span::styled(
-                " › ",
-                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(self.text(), Style::new().fg(theme.bright)),
+            Span::styled(" › ", accent()),
+            Span::styled(self.text(), bright()),
             Span::styled(" ", Style::new().bg(theme.text)),
         ])];
         out.push(Line::default());
@@ -830,10 +818,7 @@ impl App {
         let mut spans = Vec::new();
         match left.split_once(" · ") {
             Some((model, rest)) if viewing.is_none() && !replaced => {
-                spans.push(Span::styled(
-                    model.to_owned(),
-                    Style::new().fg(theme().bright),
-                ));
+                spans.push(Span::styled(model.to_owned(), bright()));
                 spans.push(Span::styled(format!(" · {rest}"), dim()));
             }
             _ => spans.push(Span::styled(left.clone(), dim())),
@@ -862,10 +847,7 @@ pub(super) fn hint_spans(hint: &str) -> Vec<Span<'static>> {
         } else {
             part.find(' ').unwrap_or(part.len())
         };
-        spans.push(Span::styled(
-            part[..at].to_owned(),
-            Style::new().fg(theme().bright),
-        ));
+        spans.push(Span::styled(part[..at].to_owned(), bright()));
         spans.push(Span::styled(part[at..].to_owned(), dim()));
     }
     spans
@@ -879,7 +861,6 @@ fn connect_list(
     height: usize,
 ) -> Vec<Line<'static>> {
     use crate::connect::{Dialog, METHODS};
-    let theme = theme();
     let now = current.label();
     let (scope, rows, selected, detail, keys): (_, Vec<palette::Row>, _, _, &[(&str, &str)]) =
         match dialog {
@@ -895,7 +876,7 @@ fn connect_list(
                             _ => now.contains("environment"),
                         };
                         palette::Row {
-                            mark: current.then(|| Span::styled("●", Style::new().fg(theme.ok))),
+                            mark: current.then(|| Span::styled("●", ok())),
                             name: (*name).to_owned(),
                             rest: vec![Span::raw((*about).to_owned())],
                             facts: match (current, i, set) {
@@ -963,7 +944,7 @@ fn key_block(key: &str, inner: usize) -> (super::block::Block, &'static str) {
         Line::from(vec![
             Span::styled(
                 "•".repeat(key.chars().count().min(inner.saturating_sub(2))),
-                Style::new().fg(theme.bright),
+                bright(),
             ),
             Span::styled(" ", Style::new().bg(theme.text)),
         ]),
@@ -973,7 +954,7 @@ fn key_block(key: &str, inner: usize) -> (super::block::Block, &'static str) {
         "connect",
         theme.accent,
         vec![
-            Span::styled("OpenAI", Style::new().fg(theme.bright)),
+            Span::styled("OpenAI", bright()),
             Span::styled("  ›  API key", dim()),
         ],
     )

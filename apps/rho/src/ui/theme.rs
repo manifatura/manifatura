@@ -296,6 +296,12 @@ pub(crate) fn dim() -> Style {
 pub(crate) fn accent() -> Style {
     fg(theme().accent).add_modifier(Modifier::BOLD)
 }
+pub(crate) fn text() -> Style {
+    fg(theme().text)
+}
+pub(crate) fn info() -> Style {
+    fg(theme().info)
+}
 pub(crate) fn bright() -> Style {
     fg(theme().bright)
 }

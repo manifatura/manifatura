@@ -11,9 +11,8 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::palette;
-use super::theme::{dim, theme};
+use super::theme::{accent, bright, dim, ok};
 use crate::agent::{effort_label, efforts, fit_effort};
-use ratatui::style::Modifier;
 
 /// What a key did.
 #[derive(Debug, PartialEq, Eq)]
@@ -165,7 +164,6 @@ impl ModelPicker {
 
     pub(super) fn lines(&self, width: u16, height: u16) -> Vec<Line<'static>> {
         let (width, height) = (usize::from(width), usize::from(height));
-        let theme = theme();
         let columns = self.columns();
         let cell = columns
             .iter()
@@ -204,12 +202,9 @@ impl ModelPicker {
                     let (text, style) = if !offered.iter().any(|(e, _)| e == effort) {
                         (String::new(), Style::new())
                     } else if chosen && self.effort == Some(*effort) {
-                        (
-                            format!("‹{label}›"),
-                            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-                        )
+                        (format!("‹{label}›"), accent())
                     } else if model.default_effort == Some(*effort) {
-                        (label, Style::new().fg(theme.bright))
+                        (label, bright())
                     } else {
                         (label, dim())
                     };
@@ -217,7 +212,7 @@ impl ModelPicker {
                 }
                 let facts = if now { current.clone() } else { String::new() };
                 palette::Row {
-                    mark: now.then(|| Span::styled("●", Style::new().fg(theme.ok))),
+                    mark: now.then(|| Span::styled("●", ok())),
                     name: model.slug.clone(),
                     hits: hits.clone(),
                     rest,
@@ -238,10 +233,7 @@ impl ModelPicker {
             .filter(|(_, about)| !about.is_empty())
             .map(|(e, about)| {
                 Line::from(vec![
-                    Span::styled(
-                        format!("{} ", effort_label(Some(e))),
-                        Style::new().fg(theme.bright),
-                    ),
+                    Span::styled(format!("{} ", effort_label(Some(e))), bright()),
                     Span::styled(about, dim()),
                 ])
             });
