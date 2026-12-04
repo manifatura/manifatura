@@ -141,6 +141,20 @@ impl App {
     }
 
     pub(super) fn new_session(&mut self) {
+        // A new session starts from your `system.md` as it is now.
+        if let Some(ready) = self.ready.as_mut() {
+            let (problem, changed) = ready.refresh_base(&crate::paths::config_dir());
+            let changed = changed.map(|base| match &base.file {
+                Some(path) => format!("instructions from {}", path.display()),
+                None => "rho's own instructions".to_owned(),
+            });
+            if let Some(problem) = problem {
+                self.view.notice(Level::Warn, problem);
+            }
+            if let Some(changed) = changed {
+                self.view.notice(Level::Info, changed);
+            }
+        }
         let Some(ready) = &self.ready else { return };
         let id = SessionId::new();
         // It starts on the last model and effort chosen, which its first turn records.

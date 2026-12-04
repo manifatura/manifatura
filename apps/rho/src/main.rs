@@ -59,6 +59,8 @@ enum Command {
     },
     /// List models for the active connection.
     Models,
+    /// Print rho's own instructions, to start a `system.md` of yours in rho's config directory.
+    Prompt,
     /// `rho auth login`, as it was called before.
     #[command(hide = true)]
     Login,
@@ -78,6 +80,10 @@ fn main() -> Result<()> {
         Some(Command::Mcp { command }) => runtime.block_on(cli::mcp(command)),
         Some(Command::Login) => runtime.block_on(cli::auth(cli::Auth::Login)),
         Some(Command::Logout) => runtime.block_on(cli::auth(cli::Auth::Logout)),
+        Some(Command::Prompt) => {
+            println!("{}", agent::BASE.trim());
+            Ok(())
+        }
         Some(Command::Models) => runtime.block_on(async {
             for m in provider::Connection::load()?.models().await? {
                 println!("{:<24}{}", m.slug, m.display_name);

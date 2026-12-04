@@ -154,6 +154,7 @@ A server with `approve = true` asks before every call, whatever the rules allow,
 | `~/.config/rho/agents/*.md`, `.rho/agents/*.md` | Personal and workspace [subagent definitions](#optional-subagents) |
 | `.agents/skills`, `~/.config/rho/skills`, `skill_dirs`, `~/.agents/skills` | Skills, one folder each with a `SKILL.md`. For duplicate names, workspace skills win, then rho's, then `skill_dirs` (later entries win), then shared user skills. Relative `skill_dirs` entries resolve from the directory containing rho's `config.toml`; `~/` resolves from your home directory. `$XDG_CONFIG_HOME` overrides `~/.config`. `/skill:<name> [request]` starts one; `/skills` lists them and sets their workspace visibility. |
 | `~/.config/rho/AGENTS.md`, `AGENTS.md` | Instructions, with the workspace's from its root down |
+| `~/.config/rho/system.md` | Replaces rho's own instructions when it has text; read for each new session (`/new`), and `/status` shows when it is in use. `rho prompt > ~/.config/rho/system.md` starts one from rho's own. A workspace cannot replace them: its `AGENTS.md` adds to them |
 | `~/.local/share/rho/sessions/<directory>` | Sessions, one JSON-lines file each, with its title beside it in a `.label` file: rho names a session from its first message with the plan's `gpt-5.6-luna`, as Codex does, and `/sessions` lists them by title |
 | `~/.local/share/rho/snapshots/<directory>.git` | The workspace as each turn found it |
 | `~/.local/share/rho/mcp-tokens.json` | The tokens of MCP servers signed in to, owner-only |

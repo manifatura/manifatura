@@ -35,7 +35,56 @@ pub(crate) use self::model_choice::{
 
 /// Who the agent is and how it works. The tools' guidelines, the `AGENTS.md` files, the directory and the date
 /// follow it.
-const BASE: &str = include_str!("system.md");
+pub(crate) const BASE: &str = include_str!("system.md");
+
+/// The file in rho's config directory that replaces [`BASE`].
+pub(crate) const SYSTEM_FILE: &str = "system.md";
+
+/// What the prompt starts with: your `system.md` in rho's config directory, else rho's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Base {
+    pub(crate) text: String,
+    /// Your file, when it replaces rho's own.
+    pub(crate) file: Option<PathBuf>,
+}
+
+impl Base {
+    pub(crate) fn built_in() -> Self {
+        Self {
+            text: BASE.trim().to_owned(),
+            file: None,
+        }
+    }
+
+    /// `system.md` in `dir` when it has text, else rho's own; with why a file there was passed over.
+    pub(crate) fn load(dir: &Path) -> (Self, Option<String>) {
+        let path = dir.join(SYSTEM_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) if !text.trim().is_empty() => (
+                Self {
+                    text: text.trim().to_owned(),
+                    file: Some(path),
+                },
+                None,
+            ),
+            Ok(_) => (
+                Self::built_in(),
+                Some(format!(
+                    "{} is empty; using rho's own instructions",
+                    path.display()
+                )),
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::built_in(), None),
+            Err(e) => (
+                Self::built_in(),
+                Some(format!(
+                    "could not read {}: {e}; using rho's own instructions",
+                    path.display()
+                )),
+            ),
+        }
+    }
+}
 
 /// The name rho signs in as, and keeps its sessions under.
 pub(crate) const AGENT_NAME: &str = "rho";
@@ -147,6 +196,8 @@ pub(crate) struct Prepared {
     pub(crate) effort: Option<Effort>,
     pub(crate) connection: Connection,
     pub(crate) router: Router,
+    /// What the prompt starts with, read again for each new session.
+    pub(crate) base: Base,
 }
 
 impl Prepared {
@@ -322,7 +373,9 @@ pub(crate) async fn prepare(
     let deferred = tools.iter().any(|tool| tool.is_deferred()) || !servers.is_empty();
 
     tools.extend(skills.tool());
-    let instructions = instructions(&tools, &files, &skills, &cwd);
+    let (base, problem) = Base::load(&paths::config_dir());
+    problems.extend(problem);
+    let instructions = instructions(&base.text, &tools, &files, &skills, &cwd);
 
     // rho's own repository, outside the workspace: git writes there unsandboxed, which only rho asks for.
     let snapshots = Snapshots::new(paths::snapshots_dir(&cwd)).unsandboxed(true);
@@ -408,6 +461,7 @@ pub(crate) async fn prepare(
         effort,
         connection,
         router,
+        base,
     })
 }
 
@@ -430,8 +484,14 @@ fn overflow_seen(overflowed: &Overflowed) -> manifatura::Hooks {
 
 /// The system prompt: rho's instructions, the tools' guidelines, the context files, the skills the model may
 /// load, the directory and the date.
-fn instructions(tools: &[Tool], files: &[ContextFile], skills: &SkillSet, cwd: &Path) -> String {
-    SystemPrompt::new(BASE.trim())
+fn instructions(
+    base: &str,
+    tools: &[Tool],
+    files: &[ContextFile],
+    skills: &SkillSet,
+    cwd: &Path,
+) -> String {
+    SystemPrompt::new(base)
         .tools(tools)
         .context_files(files)
         .skills(skills)
@@ -499,17 +559,48 @@ impl Prepared {
             &self.disabled_skills,
         ));
         self.live_skills.update(&self.skills);
-        self.agent = with_skills(self.agent.clone(), &self.context, &self.skills, &self.cwd);
+        self.agent = with_skills(
+            self.agent.clone(),
+            &self.base.text,
+            &self.context,
+            &self.skills,
+            &self.cwd,
+        );
+    }
+
+    /// Reads `system.md` in `dir` again, for a new session, and rebuilds the prompt if it changed. Returns why a
+    /// file there was passed over, and the base now in use when it changed.
+    pub(crate) fn refresh_base(&mut self, dir: &Path) -> (Option<String>, Option<&Base>) {
+        let (base, problem) = Base::load(dir);
+        if base == self.base {
+            return (problem, None);
+        }
+        self.base = base;
+        let text = instructions(
+            &self.base.text,
+            self.agent.tool_list(),
+            &self.context,
+            &self.skills,
+            &self.cwd,
+        );
+        self.agent = self.agent.clone().with_instructions(text);
+        (problem, Some(&self.base))
     }
 }
 
 /// Update the catalog and skill tool used by new sessions.
-fn with_skills(agent: Agent, files: &[ContextFile], skills: &SkillSet, cwd: &Path) -> Agent {
+fn with_skills(
+    agent: Agent,
+    base: &str,
+    files: &[ContextFile],
+    skills: &SkillSet,
+    cwd: &Path,
+) -> Agent {
     let agent = match skills.tool() {
         Some(tool) => agent.with_tool(tool),
         None => agent.without_tool(manifatura::skills::SKILL_TOOL),
     };
-    let text = instructions(agent.tool_list(), files, skills, cwd);
+    let text = instructions(base, agent.tool_list(), files, skills, cwd);
     agent.with_instructions(text)
 }
 
@@ -519,6 +610,7 @@ pub(crate) fn with_server_tools(
     agent: Agent,
     server: &str,
     tools: &[Tool],
+    base: &str,
     files: &[ContextFile],
     skills: &SkillSet,
     cwd: &Path,
@@ -535,7 +627,7 @@ pub(crate) fn with_server_tools(
     let agent = tools
         .iter()
         .fold(agent, |agent, tool| agent.with_tool(tool));
-    let text = instructions(agent.tool_list(), files, skills, cwd);
+    let text = instructions(base, agent.tool_list(), files, skills, cwd);
     agent.with_instructions(text)
 }
 
@@ -829,6 +921,36 @@ fn today() -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn your_system_md_replaces_rhos_own_instructions() {
+        let dir = std::env::temp_dir().join(format!("rho-base-{}", SessionId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(Base::load(&dir), (Base::built_in(), None), "no file");
+
+        let path = dir.join(SYSTEM_FILE);
+        std::fs::write(&path, "\n  You are terse.\n").unwrap();
+        let (base, problem) = Base::load(&dir);
+        assert_eq!(base.text, "You are terse.");
+        assert_eq!(base.file.as_deref(), Some(path.as_path()));
+        assert!(problem.is_none());
+        let prompt = instructions(&base.text, &[], &[], &SkillSet::default(), &dir);
+        assert!(prompt.starts_with("You are terse."), "{prompt}");
+        assert!(!prompt.contains("You are rho"));
+
+        std::fs::write(&path, " \n").unwrap();
+        let (base, problem) = Base::load(&dir);
+        assert_eq!(base, Base::built_in());
+        assert!(problem.unwrap().contains("is empty"));
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let (base, problem) = Base::load(&dir);
+        assert_eq!(base, Base::built_in());
+        assert!(problem.unwrap().contains("could not read"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
     use manifatura::ToolCall;
     use serde_json::json;
@@ -916,7 +1038,7 @@ mod tests {
     fn with_subagents_the_prompt_says_to_keep_what_their_reports_found() {
         let cwd = PathBuf::from("/w");
         let tools = vec![manifatura::tools::read()];
-        let without = instructions(&tools, &[], &SkillSet::default(), &cwd);
+        let without = instructions(BASE, &tools, &[], &SkillSet::default(), &cwd);
         assert!(
             !without.contains("A report is evidence"),
             "no subagents, no guidance"
@@ -930,7 +1052,7 @@ mod tests {
                 .unwrap();
         let mut with = tools.clone();
         with.push(Subagents::new([Subagent::from_definition(def)]).tool());
-        let prompt = instructions(&with, &[], &SkillSet::default(), &cwd);
+        let prompt = instructions(BASE, &with, &[], &SkillSet::default(), &cwd);
         assert!(
             prompt.contains("a table of what was affected")
                 && prompt.contains("\"several services\""),

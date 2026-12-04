@@ -307,6 +307,7 @@ impl App {
             ready.agent.clone(),
             name,
             &tools,
+            &ready.base.text,
             &ready.context,
             &ready.skills,
             &ready.cwd,

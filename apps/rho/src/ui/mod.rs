@@ -2093,6 +2093,12 @@ impl App {
         if let Some(ready) = &self.ready {
             rows.push(("session".into(), ready.id.to_string()));
             rows.push(("sandbox".into(), ready.sandbox.clone()));
+            if let Some(path) = &ready.base.file {
+                rows.push((
+                    "system".into(),
+                    format!("{} (replaces rho's own)", path.display()),
+                ));
+            }
             for path in &ready.files {
                 rows.push(("instructions".into(), path.display().to_string()));
             }
@@ -2180,6 +2186,37 @@ mod tests {
         app.ready(prepared).await.unwrap();
         app.view.take_committed();
         (app, dir)
+    }
+
+    #[tokio::test]
+    async fn a_new_session_starts_from_system_md_as_it_is_now() {
+        let (mut app, dir) = ready_app("system-md").await;
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join(crate::agent::SYSTEM_FILE), "You are terse.").unwrap();
+        let ready = app.ready.as_mut().unwrap();
+        let (problem, changed) = ready.refresh_base(&config);
+        assert!(problem.is_none());
+        assert!(changed.is_some_and(|base| base.file.is_some()));
+        assert!(ready.agent.instructions().starts_with("You are terse."));
+        assert!(
+            app.status()
+                .iter()
+                .any(|(name, value)| name == "system" && value.contains("replaces rho's own"))
+        );
+
+        // Unchanged, nothing to rebuild; removed, rho's own again.
+        let ready = app.ready.as_mut().unwrap();
+        assert!(ready.refresh_base(&config).1.is_none());
+        std::fs::remove_file(config.join(crate::agent::SYSTEM_FILE)).unwrap();
+        assert!(
+            ready
+                .refresh_base(&config)
+                .1
+                .is_some_and(|base| base.file.is_none())
+        );
+        assert!(ready.agent.instructions().starts_with("You are rho"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What `app` shows on a `width` by `height` screen.
