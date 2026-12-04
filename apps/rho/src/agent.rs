@@ -4,7 +4,10 @@
 //! Every command runs in the sandbox without asking; the model asks to leave it (`sandbox_permissions:
 //! require_escalated`), and that, typing into a command outside it, and MCP tools ask through the agent's
 //! `Approvals`, unless a rule allows them. Reads, patches inside the workspace, plans and skills never ask.
+//! In auto mode (`/auto`, for the session) those run without asking too. In either mode the guards
+//! ([`guards`]) ask, whatever the rules allow.
 
+mod guards;
 mod model_choice;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -186,6 +189,8 @@ pub(crate) struct Prepared {
     pub(crate) approvals: Approvals,
     pub(crate) exec: Exec,
     pub(crate) policy: Policy,
+    /// Whether the session on screen runs in auto mode.
+    pub(crate) auto: AutoMode,
     /// The workspace's rule files, and whether you trust what they grant.
     pub(crate) workspace_rules: crate::trust::WorkspaceRules,
     /// Your `config.toml`, where "always allow … everywhere" writes.
@@ -219,7 +224,24 @@ impl Prepared {
         if self.id != id {
             self.session.take();
             self.id = id;
+            // Auto mode is the session's: another one starts asking again.
+            self.auto.set(false);
         }
+    }
+}
+
+/// Auto mode: what would ask runs without asking, but for the guards and your own `ask` rules. It holds for the session on screen and its subagents, and for no other: it is never saved, and
+/// opening or starting a session turns it off. Clones share it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AutoMode(Arc<std::sync::atomic::AtomicBool>);
+
+impl AutoMode {
+    pub(crate) fn on(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn set(&self, on: bool) {
+        self.0.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -303,6 +325,7 @@ pub(crate) async fn prepare(
     let config_path = paths::config_path();
     let workspace_rules =
         crate::trust::WorkspaceRules::load(&paths::config_dir(), &cwd, project.rules.clone())?;
+    let auto = AutoMode::default();
     let policy = policy(
         &options.rules,
         &workspace_rules,
@@ -310,6 +333,7 @@ pub(crate) async fn prepare(
         &config_path,
         &cwd,
         &exec,
+        &auto,
         &mut problems,
     )?;
     let home = std::env::var_os("HOME");
@@ -454,6 +478,7 @@ pub(crate) async fn prepare(
         approvals,
         exec,
         policy,
+        auto,
         workspace_rules,
         config_path,
         models: Vec::new(),
@@ -809,8 +834,9 @@ fn read_agents(dir: &Path, problems: &mut Vec<String>) -> Vec<(PathBuf, Definiti
 pub(crate) const REMEMBER_HERE: &str = "in this workspace";
 pub(crate) const REMEMBER_EVERYWHERE: &str = "everywhere";
 
-/// What asks and what may run: your rules, the workspace's (whose grants wait for trust, and which never let a
-/// command out of the sandbox), then rho's defaults.
+/// What asks and what may run: rho's guards, your rules, the workspace's (whose grants wait for trust, and which
+/// never let a command out of the sandbox), then rho's defaults, which auto mode turns to allow.
+#[allow(clippy::too_many_arguments)]
 fn policy(
     user: &Rules,
     workspace: &crate::trust::WorkspaceRules,
@@ -818,6 +844,7 @@ fn policy(
     config_path: &Path,
     cwd: &Path,
     exec: &Exec,
+    auto: &AutoMode,
     problems: &mut Vec<String>,
 ) -> Result<Policy> {
     let user_source = config_path.display().to_string();
@@ -838,7 +865,9 @@ fn policy(
         ));
     }
     let typing = exec.clone();
-    let mut policy = policy
+    let auto = auto.clone();
+    let mut policy = guards::guards(policy)
+        .when_named("auto mode", move |_, _| auto.on(), Decision::Allow)
         .when_named(
             "leaving the sandbox",
             |call, _| is_escalation(call),
@@ -1133,6 +1162,7 @@ mod tests {
             &dir.join("config.toml"),
             &dir,
             &Exec::new(),
+            &AutoMode::default(),
             &mut problems,
         )
         .unwrap();
@@ -1228,6 +1258,7 @@ mod tests {
             &dir.join("config.toml"),
             &dir,
             &Exec::new(),
+            &AutoMode::default(),
             &mut problems,
         )
         .unwrap();
@@ -1307,6 +1338,7 @@ mod tests {
             &config,
             &dir,
             &Exec::new(),
+            &AutoMode::default(),
             &mut problems,
         )
         .unwrap();
@@ -1350,6 +1382,69 @@ mod tests {
         assert!(mine.contains("exec_command(az)"), "{mine}");
         let local = std::fs::read_to_string(dir.join(paths::LOCAL_CONFIG)).unwrap_or_default();
         assert!(!local.contains("exec_command(az)"), "{local}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn auto_mode_allows_what_would_ask_but_the_guards_still_ask() {
+        let dir = std::env::temp_dir().join(manifatura::new_id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = crate::trust::WorkspaceRules::load(&dir, &dir, Rules::default()).unwrap();
+        let user = Rules {
+            allow: vec!["exec_command(rm)".into()],
+            ..Rules::default()
+        };
+        let auto = AutoMode::default();
+        let policy = policy(
+            &user,
+            &workspace,
+            &[],
+            &dir.join("config.toml"),
+            &dir,
+            &Exec::new(),
+            &auto,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let s = SessionId::from("s");
+        let decide = |c: &ToolCall| {
+            let mut cx = manifatura::policy::Context::new(&s);
+            if let Some(tool) = c.name.strip_prefix("mcp:") {
+                cx = cx.alias(tool);
+            }
+            policy.decide(c, cx)
+        };
+        let out = |line: &str| {
+            call(
+                "exec_command",
+                json!({"cmd": line, "sandbox_permissions": "require_escalated"}),
+            )
+        };
+        let inside = |line: &str| call("exec_command", json!({ "cmd": line }));
+        let search = call("mcp:mcp__exa__search", json!({}));
+        let delete = call("mcp:mcp__github__delete_repo", json!({}));
+
+        for on in [false, true] {
+            auto.set(on);
+            // The same guards in either mode, inside the sandbox too, before your allow rule for `rm`.
+            for c in [
+                inside("rm -rf build"),
+                out("git push --force"),
+                delete.clone(),
+            ] {
+                let v = decide(&c);
+                assert_eq!(v.decision, Decision::Ask, "{c:?}");
+                assert!(v.guard.is_some(), "{c:?}");
+            }
+            assert_eq!(decide(&inside("cargo test")).decision, Decision::Allow);
+        }
+        // What auto mode changes: what would ask, leaving the sandbox or calling a tool.
+        for c in [out("npm install"), out("./deploy.sh"), search.clone()] {
+            auto.set(false);
+            assert_eq!(decide(&c).decision, Decision::Ask, "{c:?}");
+            auto.set(true);
+            assert_eq!(decide(&c).decision, Decision::Allow, "{c:?}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

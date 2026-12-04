@@ -98,6 +98,12 @@ pub(super) const COMMANDS: &[Command] = &[
         Needs::Workspace,
     ),
     Command::new(
+        "/auto",
+        "[off]",
+        "run without asking for this session, but for the guards",
+        Needs::Workspace,
+    ),
+    Command::new(
         "/trust",
         "[off]",
         "apply this workspace's allow rules, or stop",
@@ -281,6 +287,7 @@ impl App {
             "/models" | "/effort" => self.choose_model(command, argument).await,
             "/tasks" => self.open_tasks(),
             "/kill" => self.kill(argument),
+            "/auto" => self.auto(argument),
             "/trust" => self.trust(argument),
             "/rules" => self.show_rules(),
             "/new" => self.new_session(),
@@ -432,6 +439,26 @@ impl App {
         }
     }
 
+    /// `/auto [off]`: for this session, what would ask runs without asking, but for the guards.
+    fn auto(&mut self, argument: &str) {
+        let Some(ready) = &self.ready else {
+            return;
+        };
+        let text = match argument {
+            "" => {
+                ready.auto.set(true);
+                "auto mode: what would ask runs without asking, for this session; the guards still ask \
+                 (/rules lists them) (/auto off to stop)"
+            }
+            "off" => {
+                ready.auto.set(false);
+                "auto mode off: calls ask again"
+            }
+            _ => "/auto runs without asking for this session; /auto off stops",
+        };
+        self.view.notice(Level::Info, text);
+    }
+
     /// `/trust [off]`.
     fn trust(&mut self, argument: &str) {
         let Some(ready) = &self.ready else {
@@ -481,11 +508,19 @@ impl App {
                 listing::Entry::new("rules", entry.decision.to_string(), text)
             })
             .collect();
+        // What asks every time, before any rule but a deny.
+        for name in ready.policy.guards() {
+            entries.push(listing::Entry::new("guards", "ask", name));
+        }
         // What decides the calls no rule does: rho's own defaults, in the order checked.
         for (name, decision) in ready.policy.defaults() {
+            let decision = match name.as_deref() {
+                Some("auto mode") if !ready.auto.on() => "off".to_owned(),
+                _ => decision.to_string(),
+            };
             entries.push(listing::Entry::new(
                 "defaults",
-                decision.to_string(),
+                decision,
                 name.unwrap_or_else(|| "anything else".to_owned()),
             ));
         }

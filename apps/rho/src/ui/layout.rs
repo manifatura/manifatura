@@ -744,6 +744,9 @@ impl App {
             None => {}
         }
         parts.retain(|p| !p.is_empty());
+        if self.ready.as_ref().is_some_and(|ready| ready.auto.on()) {
+            parts.push("auto".into());
+        }
         let running = self.running_tasks();
         let tasks_at = (running > 0).then(|| {
             parts.push(format!("{running} in background"));

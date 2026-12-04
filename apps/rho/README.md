@@ -60,6 +60,13 @@ For servers that support OAuth Client ID Metadata Documents (CIMD), set `client_
 - **Approvals**: nothing asks, except a command the model wants to run outside the sandbox (with its reason),
   typing into one that runs there, and MCP tools. Each question offers once, the session, "always" (a rule
   like `exec_command(git commit)`, saved to your rules), or deny.
+- **Guards**: some calls always ask, inside the sandbox too and in auto mode, whatever your rules allow (only a `deny` comes
+  first): deleting files recursively, throwing away git changes or history, running as another user, writing
+  to a disk, changing permissions recursively, running downloaded code (`curl … | sh`), and MCP tools that
+  delete or send. They offer no rule to remember. `/rules` lists them.
+- **Auto mode**: `/auto` stops the questions for the session, but for the guards and your own `ask` rules.
+  It is never saved; `/new`, `/sessions` or resuming turns it off, and
+  `/auto off` stops it.
 
 - **Context**: the session keeps every tool result, but the model is sent only the current turn's and the previous
   one's; older ones become a one-line stub it can act on by calling the tool again. A long turn drops its own oldest
