@@ -866,7 +866,7 @@ impl Item {
             .collect()
     }
 
-    /// [`open_lines`](Self::open_lines) as the transcript holds them.
+    /// The item opened in place, as the transcript holds its rows: a call with all its output, reasoning whole.
     pub(crate) fn open_rows(&self, width: usize) -> Vec<Row> {
         let verbose = |tool: &Arc<ToolOutput>| {
             let mut tool = (**tool).clone();
@@ -934,7 +934,7 @@ impl Item {
         self.rows(width).into_iter().map(|row| row.line).collect()
     }
 
-    /// [`lines`](Self::lines), each row knowing where its text is.
+    /// The item as rows, after a blank row that separates it from the one before, each knowing where its text is.
     pub(crate) fn rows(&self, width: usize) -> Vec<Row> {
         let theme = theme();
         let inner = block::inner(width);
@@ -1795,7 +1795,7 @@ impl View {
         self.flush_explored();
     }
 
-    /// Keeps the diffs `apply_patch` recorded in a session's entries, for the next [`replay`](Self::replay).
+    /// Keeps the diffs `apply_patch` recorded in a session's entries, for the next [`replay_with`](Self::replay_with).
     pub(crate) fn recall_edits(&mut self, entries: &[manifatura::Entry]) {
         self.edits = entries
             .iter()
@@ -1814,8 +1814,8 @@ impl View {
         self.replay_with(messages, &mut std::collections::HashMap::new());
     }
 
-    /// [`replay`](Self::replay), with each subagent's own calls, by the id of the task call that started it, to
-    /// show under it.
+    /// A stored conversation as items, when a session is shown again, with each subagent's own calls, by the id
+    /// of the task call that started it, to show under it.
     pub(crate) fn replay_with(
         &mut self,
         messages: &[Message],
