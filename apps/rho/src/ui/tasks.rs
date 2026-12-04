@@ -655,6 +655,11 @@ impl App {
             .collect()
     }
 
+    /// Where the session shown is in `order`, as [`agents`](Self::agents) gives it.
+    pub(super) fn shown_in(&self, order: &[Option<usize>]) -> usize {
+        order.iter().position(|&o| o == self.viewing()).unwrap_or(0)
+    }
+
     /// Whether there are subagents to step through: one running, or one shown.
     pub(super) fn has_agents(&self) -> bool {
         self.agents().len() > 1
@@ -666,7 +671,7 @@ impl App {
             return;
         }
         let order = self.agents();
-        let at = order.iter().position(|&o| o == self.viewing()).unwrap_or(0) as isize;
+        let at = self.shown_in(&order) as isize;
         let next = (at + step).rem_euclid(order.len() as isize);
         self.focus(order[next as usize]).await;
     }
@@ -684,7 +689,7 @@ impl App {
     pub(super) fn strip_lines(&self, width: usize) -> Vec<Line<'static>> {
         let order = self.agents();
         let selected = self.strip;
-        let shown = order.iter().position(|&o| o == self.viewing()).unwrap_or(0);
+        let shown = self.shown_in(&order);
         // Keep the selected row, else the one shown, in view.
         let keep = selected.unwrap_or(shown);
         let first = super::palette::first_shown(keep, STRIP_ROWS);

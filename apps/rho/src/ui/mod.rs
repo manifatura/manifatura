@@ -1189,12 +1189,7 @@ impl App {
             (KeyCode::Down, false)
                 if self.text().is_empty() && self.browsing.is_none() && self.has_agents() =>
             {
-                let shown = self
-                    .agents()
-                    .iter()
-                    .position(|&o| o == self.viewing())
-                    .unwrap_or(0);
-                self.strip = Some(shown);
+                self.strip = Some(self.shown_in(&self.agents()));
             }
             (KeyCode::Down, false)
                 if self.text().is_empty()
