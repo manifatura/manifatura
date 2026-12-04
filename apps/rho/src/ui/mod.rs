@@ -107,6 +107,14 @@ enum PendingMessage {
     ForSession { id: SessionId, text: String },
 }
 
+/// A subagent shown in place of the session: which one, and the session's view and transcript set aside as they
+/// are, which keep its events and show beside the subagent on a wide screen.
+struct Focused {
+    child: usize,
+    session: View,
+    transcript: Transcript,
+}
+
 /// What covers the composer and takes the keys: one at a time, so what is drawn is what is typed into.
 enum Modal {
     Connect(Dialog),
@@ -184,11 +192,8 @@ struct App {
     progress: Option<mpsc::UnboundedReceiver<Progress>>,
     /// What each task call asked, by call id, until its subagent shows up.
     asked: HashMap<String, String>,
-    /// The subagent shown in place of this session, and this session's view meanwhile, which keeps its events.
-    viewing: Option<usize>,
-    stashed: Option<View>,
-    /// The session's conversation beside a subagent shown, on a wide screen.
-    beside: Transcript,
+    /// The subagent shown in place of this session, with the session set aside meanwhile.
+    focused: Option<Focused>,
     /// The agents strip's selected row, while ↓ has it.
     strip: Option<usize>,
     /// The task panel's rows' screen lines, and the footer's tasks label, for clicks.
@@ -523,9 +528,7 @@ impl App {
             children: Vec::new(),
             progress: None,
             asked: HashMap::new(),
-            viewing: None,
-            stashed: None,
-            beside: Transcript::default(),
+            focused: None,
             strip: None,
             task_rows: Vec::new(),
             tasks_button: None,
@@ -588,11 +591,25 @@ impl App {
 
     /// This session's view, whether it is shown or a subagent's is.
     pub(super) fn main_view(&mut self) -> &mut View {
-        self.stashed.as_mut().unwrap_or(&mut self.view)
+        match &mut self.focused {
+            Some(focused) => &mut focused.session,
+            None => &mut self.view,
+        }
     }
 
     pub(super) fn main_view_ref(&self) -> &View {
-        self.stashed.as_ref().unwrap_or(&self.view)
+        self.focused.as_ref().map_or(&self.view, |f| &f.session)
+    }
+
+    /// The subagent shown in place of the session, if one is.
+    pub(super) fn viewing(&self) -> Option<usize> {
+        self.focused.as_ref().map(|f| f.child)
+    }
+
+    /// The conversations on the screen: the one shown, and the session's set aside beside it.
+    pub(super) fn panes_mut(&mut self) -> impl Iterator<Item = &mut Transcript> {
+        std::iter::once(&mut self.transcript)
+            .chain(self.focused.as_mut().map(|f| &mut f.transcript))
     }
 
     /// A session event: to the transcript, and the context meter.
@@ -734,7 +751,7 @@ impl App {
             }
             _ => {}
         }
-        if self.viewing == Some(at) {
+        if self.viewing() == Some(at) {
             self.view.apply(&progress.event);
         }
     }
@@ -745,7 +762,6 @@ impl App {
         self.unstash_session();
         self.children.clear();
         self.asked.clear();
-        self.viewing = None;
         self.strip = None;
         if matches!(self.modal, Some(Modal::Tasks(_))) {
             self.modal = None;
@@ -773,7 +789,7 @@ impl App {
             .and_then(|points| points.into_iter().next());
         // Not over a draft, a subagent's screen, or a wake-up nobody typed.
         if let Some(point) = last
-            .filter(|p| self.viewing.is_none() && self.text().is_empty() && p.text != typed(WAKE))
+            .filter(|p| self.viewing().is_none() && self.text().is_empty() && p.text != typed(WAKE))
         {
             self.rewind_to(point, Restore::Conversation).await;
         }
@@ -829,8 +845,7 @@ impl App {
             _ => {}
         }
         if matches!(input, Input::Key(_) | Input::Paste(_) | Input::FocusLost) {
-            self.transcript.cancel_drag();
-            self.beside.cancel_drag();
+            self.panes_mut().for_each(Transcript::cancel_drag);
         }
         if self.sidebar_input(&input) {
             return;
@@ -853,8 +868,8 @@ impl App {
                 ..
             }) => {
                 let up = kind == MouseEventKind::ScrollUp;
-                self.transcript.wheel(column, row, up);
-                self.beside.wheel(column, row, up);
+                self.panes_mut()
+                    .for_each(|pane| pane.wheel(column, row, up));
             }
             Input::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -876,8 +891,7 @@ impl App {
                     let action = self.tasks_click(i);
                     self.act(action).await;
                 } else {
-                    self.transcript.press(column, row);
-                    self.beside.press(column, row);
+                    self.panes_mut().for_each(|pane| pane.press(column, row));
                 }
             }
             Input::Mouse(MouseEvent {
@@ -886,8 +900,7 @@ impl App {
                 row,
                 ..
             }) => {
-                self.transcript.motion(column, row);
-                self.beside.motion(column, row);
+                self.panes_mut().for_each(|pane| pane.motion(column, row));
             }
             Input::Mouse(MouseEvent {
                 kind: MouseEventKind::Up(MouseButton::Left),
@@ -895,11 +908,11 @@ impl App {
                 row,
                 ..
             }) => {
-                if let Some(text) = self
-                    .transcript
-                    .release(column, row)
-                    .or_else(|| self.beside.release(column, row))
-                {
+                let released: Vec<_> = self
+                    .panes_mut()
+                    .filter_map(|pane| pane.release(column, row))
+                    .collect();
+                if let Some(text) = released.into_iter().next() {
                     self.copy_text(&text, "selection").await;
                 }
             }
@@ -1090,7 +1103,7 @@ impl App {
             return;
         }
         // A subagent's conversation shown: Esc, or Ctrl-C on an empty composer, goes back to this session's.
-        if self.viewing.is_some() {
+        if self.viewing().is_some() {
             match (key.code, ctrl) {
                 (KeyCode::Esc, _) => return self.focus(None).await,
                 (KeyCode::Char('c'), true) if self.text().is_empty() => {
@@ -1188,7 +1201,7 @@ impl App {
                 let shown = self
                     .agents()
                     .iter()
-                    .position(|&o| o == self.viewing)
+                    .position(|&o| o == self.viewing())
                     .unwrap_or(0);
                 self.strip = Some(shown);
             }
@@ -1662,7 +1675,7 @@ impl App {
             return;
         };
         // A subagent shown: what is typed steers it while it runs.
-        if let Some(child) = self.viewing.and_then(|i| self.children.get(i)) {
+        if let Some(child) = self.viewing().and_then(|i| self.children.get(i)) {
             let session = ready.runtime.session(&ready.agent, child.id.clone());
             let agent = child.agent.clone();
             match child.finished.is_none() && session.steer(text) {
@@ -1720,7 +1733,7 @@ impl App {
 
     async fn command(&mut self, line: &str) {
         // Commands act on this session: its conversation comes back first.
-        if self.viewing.is_some() {
+        if self.viewing().is_some() {
             self.focus(None).await;
         }
         let (command, argument) = line
@@ -2259,7 +2272,7 @@ impl App {
             .map(|ready| crate::paths::save_verbosity(&ready.config_path, level.name()));
         // A turn under way is left as it is drawn; what comes next shows at the new level.
         let redrawn = self.startup_complete()
-            && self.viewing.is_none()
+            && self.viewing().is_none()
             && !self.view.is_busy()
             && self.redraw().await;
         let when = if redrawn { "" } else { " from here on" };
@@ -3358,8 +3371,11 @@ mod tests {
         let mut child = View::new();
         child.push(Item::answer("what the subagent found"));
         app.view = child;
-        app.stashed = Some(main);
-        app.viewing = Some(0);
+        app.focused = Some(Focused {
+            child: 0,
+            session: main,
+            transcript: Default::default(),
+        });
         let mut term = Terminal::new(TestBackend::new(200, 16)).unwrap();
         term.draw(|f| app.draw_screen(f)).unwrap();
         let screen = term.backend().to_string();
@@ -3395,7 +3411,11 @@ mod tests {
         });
         let mut term = Terminal::new(TestBackend::new(110, 16)).unwrap();
         for (target, model) in [(Some(0), "openai/gpt-6-luna"), (None, "gpt-test")] {
-            app.viewing = target;
+            app.focused = target.map(|child| Focused {
+                child,
+                session: View::new(),
+                transcript: Default::default(),
+            });
             term.draw(|f| app.draw_screen(f)).unwrap();
             let screen = term.backend().to_string();
             assert_eq!(screen.matches(model).count(), 2, "{screen}");

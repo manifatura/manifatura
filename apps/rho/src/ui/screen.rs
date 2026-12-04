@@ -524,7 +524,6 @@ impl App {
     /// shown.
     pub(super) fn into_transcript(mut self) -> Transcript {
         self.unstash_session();
-        self.viewing = None;
         self.transcript.finish(&mut self.view);
         self.transcript
     }
@@ -537,7 +536,7 @@ impl App {
             ..screen
         };
         // A subagent shown on a wide screen: the session on the left, the subagent on the right.
-        let side = self.viewing.is_some() && self.stashed.is_some() && area.width >= SIDE_BY_SIDE;
+        let side = self.focused.is_some() && area.width >= SIDE_BY_SIDE;
         let area = if side {
             let left = Rect {
                 width: (area.width - 1) / 2,
@@ -545,10 +544,10 @@ impl App {
             };
             let width = usize::from(conversation_area(left).width);
             let activity = self.activity_line(self.main_view_ref(), width, false);
-            if let Some(main) = self.stashed.as_mut() {
-                self.beside.update(main, width);
-                let live = Self::transcript_preview(main, width, activity);
-                self.beside.draw(f, left, live);
+            if let Some(focused) = self.focused.as_mut() {
+                focused.transcript.update(&mut focused.session, width);
+                let live = Self::transcript_preview(&focused.session, width, activity);
+                focused.transcript.draw(f, left, live);
             }
             let rule = super::theme::fg(super::theme::theme().rule);
             for y in area.top()..area.bottom() {
@@ -563,7 +562,9 @@ impl App {
                 ..area
             }
         } else {
-            self.beside.hide_mouse_target();
+            if let Some(focused) = self.focused.as_mut() {
+                focused.transcript.hide_mouse_target();
+            }
             area
         };
         let width = usize::from(conversation_area(area).width);
@@ -591,7 +592,9 @@ impl App {
                 }
             };
             self.transcript.draw_hover(f, pointer, uncovered);
-            self.beside.draw_hover(f, pointer, uncovered);
+            if let Some(focused) = &self.focused {
+                focused.transcript.draw_hover(f, pointer, uncovered);
+            }
         }
     }
 }
@@ -1295,8 +1298,11 @@ mod tests {
         let mut app = super::super::tests::loading_app();
         let mut main = View::new();
         main.push(Item::User("first question".into()));
-        app.stashed = Some(main);
-        app.viewing = Some(0);
+        app.focused = Some(super::super::Focused {
+            child: 0,
+            session: main,
+            transcript: Default::default(),
+        });
         app.view.push(Item::User("child work".into()));
         let mut term = Terminal::new(TestBackend::new(180, 32)).unwrap();
         term.draw(|f| app.draw_screen(f)).unwrap();
@@ -1387,8 +1393,11 @@ mod tests {
         let mut main = View::new();
         main.push(Item::User("first question".into()));
         main.apply(&Event::TurnStarted { turn: "t".into() });
-        app.stashed = Some(main);
-        app.viewing = Some(0);
+        app.focused = Some(super::super::Focused {
+            child: 0,
+            session: main,
+            transcript: Default::default(),
+        });
         let mut term = Terminal::new(TestBackend::new(180, 32)).unwrap();
         for (entry, status) in [("first question", "Thinking"), ("partial reply", "Writing")] {
             term.draw(|f| app.draw_screen(f)).unwrap();
@@ -1404,7 +1413,7 @@ mod tests {
                 "{screen}"
             );
             if status == "Thinking" {
-                app.stashed.as_mut().unwrap().apply(&Event::TextDelta {
+                app.main_view().apply(&Event::TextDelta {
                     turn: "t".into(),
                     text: "partial reply".into(),
                 });

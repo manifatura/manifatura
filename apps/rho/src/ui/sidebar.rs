@@ -60,8 +60,8 @@ impl App {
                         self.sidebar_top = self.sidebar_top.saturating_add(3)
                     }
                     MouseEventKind::Up(_) => {
-                        self.transcript.cancel_drag();
-                        self.beside.cancel_drag();
+                        self.panes_mut()
+                            .for_each(super::screen::Transcript::cancel_drag);
                     }
                     _ => {}
                 }
@@ -91,7 +91,7 @@ impl App {
     pub(super) fn sidebar_lines(&self) -> Vec<Line<'static>> {
         let heading = |name: String| Line::styled(name, dim().add_modifier(Modifier::BOLD));
         let mut out = vec![heading("SESSION".into())];
-        let (model, effort, context) = match self.viewing.and_then(|i| self.children.get(i)) {
+        let (model, effort, context) = match self.viewing().and_then(|i| self.children.get(i)) {
             Some(child) => (
                 child.status.model.as_deref().unwrap_or(""),
                 child.status.reasoning,

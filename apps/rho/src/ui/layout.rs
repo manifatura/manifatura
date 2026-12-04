@@ -432,8 +432,8 @@ impl App {
         let Some(lines) = self.bar_lines(inner, usize::from(most.saturating_sub(2))) else {
             return;
         };
-        self.transcript.hide_mouse_target();
-        self.beside.hide_mouse_target();
+        self.panes_mut()
+            .for_each(super::screen::Transcript::hide_mouse_target);
         let area = Rect {
             x: screen.x + (screen.width - width) / 2,
             y: screen.y + 1,
@@ -587,7 +587,7 @@ impl App {
         if width == 0 {
             return;
         }
-        let placeholder = match self.viewing.and_then(|i| self.children.get(i)) {
+        let placeholder = match self.viewing().and_then(|i| self.children.get(i)) {
             Some(child) if child.finished.is_none() => {
                 format!("Message {}… it reads it before its next step", child.agent)
             }
@@ -736,7 +736,7 @@ impl App {
             parts.len() - 1
         });
         // A subagent shown: where you are, and how to get back.
-        let viewing = self.viewing.and_then(|i| self.children.get(i));
+        let viewing = self.viewing().and_then(|i| self.children.get(i));
         if let Some(child) = viewing {
             parts.clear();
             if let Some(model) = &child.status.model {

@@ -582,12 +582,11 @@ impl App {
     /// in it is done, so a subagent that finished while others still run would drop out of the transcript.
     pub(super) async fn focus(&mut self, target: Option<usize>) {
         self.strip = None;
-        if target == self.viewing {
+        if target == self.viewing() {
             return;
         }
         let Some(i) = target else {
             self.unstash_session();
-            self.viewing = None;
             return;
         };
         let Some(ready) = &self.ready else { return };
@@ -619,23 +618,29 @@ impl App {
             view.follow(&history);
         }
         let shown = std::mem::replace(&mut self.view, view);
-        if self.stashed.is_none() {
-            // The session, as it is: its view, and its transcript to show beside the subagent.
-            self.stashed = Some(shown);
-            self.beside = std::mem::take(&mut self.transcript);
-        } else {
+        match &mut self.focused {
             // Another subagent was shown: its view goes, and its transcript with it.
-            self.transcript = super::screen::Transcript::default();
+            Some(focused) => {
+                focused.child = i;
+                self.transcript = super::screen::Transcript::default();
+            }
+            // The session, as it is: its view, and its transcript to show beside the subagent.
+            None => {
+                self.focused = Some(super::Focused {
+                    child: i,
+                    session: shown,
+                    transcript: std::mem::take(&mut self.transcript),
+                })
+            }
         }
-        self.viewing = target;
     }
 
     /// This session in place of a subagent shown: its view and transcript as they were set aside, with what
     /// happened meanwhile.
     pub(super) fn unstash_session(&mut self) {
-        if let Some(main) = self.stashed.take() {
-            self.view = main;
-            self.transcript = std::mem::take(&mut self.beside);
+        if let Some(focused) = self.focused.take() {
+            self.view = focused.session;
+            self.transcript = focused.transcript;
         }
     }
 
@@ -648,7 +653,7 @@ impl App {
             .chain(
                 self.subagent_order()
                     .into_iter()
-                    .filter(|&i| self.children[i].finished.is_none() || self.viewing == Some(i))
+                    .filter(|&i| self.children[i].finished.is_none() || self.viewing() == Some(i))
                     .map(Some),
             )
             .collect()
@@ -665,7 +670,7 @@ impl App {
             return;
         }
         let order = self.agents();
-        let at = order.iter().position(|&o| o == self.viewing).unwrap_or(0) as isize;
+        let at = order.iter().position(|&o| o == self.viewing()).unwrap_or(0) as isize;
         let next = (at + step).rem_euclid(order.len() as isize);
         self.focus(order[next as usize]).await;
     }
@@ -683,7 +688,7 @@ impl App {
     pub(super) fn strip_lines(&self, width: usize) -> Vec<Line<'static>> {
         let order = self.agents();
         let selected = self.strip;
-        let shown = order.iter().position(|&o| o == self.viewing).unwrap_or(0);
+        let shown = order.iter().position(|&o| o == self.viewing()).unwrap_or(0);
         // Keep the selected row, else the one shown, in view.
         let keep = selected.unwrap_or(shown);
         let first = (keep + 1).saturating_sub(STRIP_ROWS);
