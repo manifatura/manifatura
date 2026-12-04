@@ -355,6 +355,8 @@ pub(crate) async fn prepare(
     }
     let agent = agent
         .hooks(live_skills.hooks())
+        // A skill already in the context is not loaded again.
+        .hooks(skills.hooks())
         .hooks(policy.hooks(&approvals))
         .hooks(exec.hooks())
         .hooks(snapshots.hooks())
