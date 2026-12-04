@@ -2140,6 +2140,61 @@ mod tests {
         App::new(PathBuf::from("."), &test_options())
     }
 
+    /// A fresh directory for a workspace, under the system's temporary one and named for the test, and its session
+    /// store.
+    fn temp_workspace(name: &str) -> (PathBuf, Arc<manifatura::store::JsonlStore>) {
+        let dir = std::env::temp_dir().join(format!("rho-{name}-{}", SessionId::new()));
+        let store = Arc::new(manifatura::store::JsonlStore::new(dir.join("sessions")).unwrap());
+        (dir, store)
+    }
+
+    /// The workspace at `dir` prepared as at start, with MCP `servers`, on `connection`.
+    async fn prepare(
+        dir: &std::path::Path,
+        store: Arc<manifatura::store::JsonlStore>,
+        options: ChatOptions,
+        servers: Vec<(String, crate::mcp::Entry)>,
+        connection: Connection,
+    ) -> Prepared {
+        crate::agent::prepare(dir.to_path_buf(), store, options, servers, Ok(connection))
+            .await
+            .unwrap()
+    }
+
+    /// An API key that is never sent.
+    fn unused_key() -> Connection {
+        Connection::ApiKey {
+            key: "unused".into(),
+            environment: false,
+        }
+    }
+
+    /// An app with its workspace open and no provider connected, its screen empty; and the workspace's
+    /// directory, to remove at the end.
+    async fn ready_app(name: &str) -> (App, PathBuf) {
+        let (dir, store) = temp_workspace(name);
+        let mut app = App::new(dir.clone(), &test_options());
+        let prepared = prepare(
+            &dir,
+            store,
+            test_options(),
+            vec![],
+            Connection::Disconnected,
+        )
+        .await;
+        app.ready(prepared).await.unwrap();
+        app.view.take_committed();
+        (app, dir)
+    }
+
+    /// What `app` shows on a `width` by `height` screen.
+    pub(super) fn rendered(app: &mut App, width: u16, height: u16) -> String {
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        term.draw(|f| app.draw_screen(f)).unwrap();
+        term.backend().to_string()
+    }
+
     fn test_options() -> ChatOptions {
         ChatOptions {
             resume_latest: false,
@@ -2178,16 +2233,12 @@ mod tests {
     #[tokio::test]
     async fn queued_startup_turn_uses_connected_tools_in_its_original_session() {
         use crate::mcp::{Entry, Started, Status};
-        use manifatura::{
-            Agent, Runtime, Store, Tool, store::JsonlStore, testing::ScriptedProvider,
-        };
+        use manifatura::{Agent, Runtime, Store, Tool, testing::ScriptedProvider};
         use serde_json::json;
 
         for resumed in [false, true] {
             for deferred in [false, true] {
-                let dir =
-                    std::env::temp_dir().join(format!("rho-startup-tools-{}", SessionId::new()));
-                let store = Arc::new(JsonlStore::new(dir.join("sessions")).unwrap());
+                let (dir, store) = temp_workspace("startup-tools");
                 let mut options = test_options();
                 options.model = Some("openai/custom-model".into());
                 options.rules.allow.push("mcp__lookup__*".into());
@@ -2203,21 +2254,11 @@ mod tests {
                     options.resume = Some(id.to_string());
                 }
                 let mut app = App::new(dir.clone(), &options);
-                let mut ready = crate::agent::prepare(
-                    dir.clone(),
-                    store.clone(),
-                    options,
-                    vec![
-                        ("lookup".into(), Entry::default()),
-                        ("slow".into(), Entry::default()),
-                    ],
-                    Ok(Connection::ApiKey {
-                        key: "unused".into(),
-                        environment: false,
-                    }),
-                )
-                .await
-                .unwrap();
+                let servers = vec![
+                    ("lookup".into(), Entry::default()),
+                    ("slow".into(), Entry::default()),
+                ];
+                let mut ready = prepare(&dir, store.clone(), options, servers, unused_key()).await;
                 let id = ready.id.clone();
                 let provider = if deferred {
                     ScriptedProvider::new()
@@ -2338,11 +2379,9 @@ mod tests {
     #[tokio::test]
     async fn startup_allows_session_switches_but_blocks_agent_turns() {
         use crate::mcp::{Entry, Status};
-        use manifatura::store::JsonlStore;
         use tokio::sync::oneshot;
 
-        let dir = std::env::temp_dir().join(format!("rho-startup-{}", SessionId::new()));
-        let store = Arc::new(JsonlStore::new(dir.join("sessions")).unwrap());
+        let (dir, store) = temp_workspace("startup");
         let agents = dir.join(crate::agent::PROJECT_AGENTS);
         std::fs::create_dir_all(&agents).unwrap();
         std::fs::write(
@@ -2356,18 +2395,8 @@ mod tests {
         let (finish, waiting) = oneshot::channel();
         let task = app.opening_mcp.spawn(async { waiting.await.unwrap() });
         app.opening_servers.insert(task.id(), ("slow".into(), task));
-        let prepared = crate::agent::prepare(
-            dir.clone(),
-            store,
-            options,
-            vec![("slow".into(), Entry::default())],
-            Ok(Connection::ApiKey {
-                key: "not-a-real-key".into(),
-                environment: false,
-            }),
-        )
-        .await
-        .unwrap();
+        let servers = vec![("slow".into(), Entry::default())];
+        let prepared = prepare(&dir, store, options, servers, unused_key()).await;
         let from_menu = SessionId::from("menu-session");
         let from_palette = SessionId::from("palette-session");
         for id in [&from_menu, &from_palette] {
@@ -2478,24 +2507,14 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_mcp_disable_ignores_late_startup_and_reconnect_results() {
-        use manifatura::store::JsonlStore;
-
         use crate::mcp::{Entry, Status};
         use crate::ui::mcp::{Outcome, Scope, lifecycle::McpEvent};
 
-        let dir = std::env::temp_dir().join(format!("rho-mcp-cancel-{}", SessionId::new()));
-        let store = Arc::new(JsonlStore::new(dir.join("sessions")).unwrap());
+        let (dir, store) = temp_workspace("mcp-cancel");
         let options = test_options();
         let mut app = App::new(dir.clone(), &options);
-        let mut prepared = crate::agent::prepare(
-            dir.clone(),
-            store,
-            options,
-            vec![("slow".into(), Entry::default())],
-            Ok(Connection::Disconnected),
-        )
-        .await
-        .unwrap();
+        let servers = vec![("slow".into(), Entry::default())];
+        let mut prepared = prepare(&dir, store, options, servers, Connection::Disconnected).await;
         prepared.config_path = dir.join("config.toml");
         app.ready = Some(prepared);
         let initial = app.opening_mcp.spawn(std::future::pending());
@@ -2521,19 +2540,11 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_api_model_works_without_loading_the_inventory() {
-        use manifatura::store::JsonlStore;
-        let dir = std::env::temp_dir().join(format!("rho-explicit-{}", SessionId::new()));
-        let store = Arc::new(JsonlStore::new(dir.join("sessions")).unwrap());
+        let (dir, store) = temp_workspace("explicit");
         let mut options = test_options();
         options.model = Some("openai/custom-model".into());
-        let connection = Connection::ApiKey {
-            key: "not-a-real-key".into(),
-            environment: false,
-        };
         let mut app = App::new(dir.clone(), &options);
-        let prepared = crate::agent::prepare(dir.clone(), store, options, vec![], Ok(connection))
-            .await
-            .unwrap();
+        let prepared = prepare(&dir, store, options, vec![], unused_key()).await;
         app.ready(prepared).await.unwrap();
         assert!(app.can_send().await);
         assert_eq!(app.model, "openai/custom-model");
@@ -2542,10 +2553,9 @@ mod tests {
 
     #[tokio::test]
     async fn offline_resume_keeps_history_and_an_unsent_draft() {
-        use manifatura::{Agent, Runtime, store::JsonlStore};
+        use manifatura::{Agent, Runtime};
         let id = SessionId::new();
-        let dir = std::env::temp_dir().join(format!("rho-offline-{id}"));
-        let store = Arc::new(JsonlStore::new(dir.join("sessions")).unwrap());
+        let (dir, store) = temp_workspace("offline");
         let rt = Runtime::builder()
             .store(store.clone())
             .provider(crate::provider::Router::default())
@@ -2563,15 +2573,7 @@ mod tests {
         options.model = None;
         options.resume = Some(id.to_string());
         let mut app = App::new(dir.clone(), &options);
-        let prepared = crate::agent::prepare(
-            dir.clone(),
-            store,
-            options,
-            vec![],
-            Ok(Connection::Disconnected),
-        )
-        .await
-        .unwrap();
+        let prepared = prepare(&dir, store, options, vec![], Connection::Disconnected).await;
         assert!(
             prepared
                 .history
@@ -2601,21 +2603,7 @@ mod tests {
     }
 
     async fn app_with_background_command() -> (App, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("rho-command-exit-{}", SessionId::new()));
-        let store = Arc::new(manifatura::store::JsonlStore::new(dir.join("sessions")).unwrap());
-        let options = test_options();
-        let mut app = App::new(dir.clone(), &options);
-        let prepared = crate::agent::prepare(
-            dir.clone(),
-            store,
-            options,
-            vec![],
-            Ok(Connection::Disconnected),
-        )
-        .await
-        .unwrap();
-        app.ready(prepared).await.unwrap();
-        app.view.take_committed();
+        let (mut app, dir) = ready_app("command-exit").await;
         app.background.insert(42);
         (app, dir)
     }
@@ -2923,7 +2911,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_finished_subagent_stays_in_the_transcript_while_another_still_runs_and_is_shown() {
-        use ratatui::{Terminal, backend::TestBackend};
         let (mut app, dir) = app_with_background_command().await;
         app.background.clear();
         let turn = "t1".to_string();
@@ -2959,11 +2946,7 @@ mod tests {
         });
         app.children[0].finished =
             Some((std::time::Instant::now(), manifatura::Outcome::Completed));
-        let shown = |app: &mut App, width| {
-            let mut term = Terminal::new(TestBackend::new(width, 30)).unwrap();
-            term.draw(|f| app.draw_screen(f)).unwrap();
-            term.backend().to_string()
-        };
+        let shown = |app: &mut App, width| rendered(app, width, 30);
         // The finished one is out of the agents strip, so only the transcript can show it.
         let finished = "blast radius of the writer";
         assert!(shown(&mut app, 200).contains(finished));
@@ -2997,7 +2980,6 @@ mod tests {
 
     #[test]
     fn a_subagent_shows_beside_the_session_on_a_wide_screen() {
-        use ratatui::{Terminal, backend::TestBackend};
         let mut app = loading_app();
         let mut main = View::new();
         main.push(Item::answer("the session's own answer"));
@@ -3009,9 +2991,7 @@ mod tests {
             session: main,
             transcript: Default::default(),
         });
-        let mut term = Terminal::new(TestBackend::new(200, 16)).unwrap();
-        term.draw(|f| app.draw_screen(f)).unwrap();
-        let screen = term.backend().to_string();
+        let screen = rendered(&mut app, 200, 16);
         let row = screen
             .lines()
             .find(|l| l.contains("the session's own answer"))
@@ -3019,9 +2999,7 @@ mod tests {
         assert!(row.contains('│') && row.find("session's").unwrap() < row.find('│').unwrap());
         assert!(screen.contains("what the subagent found"), "{screen}");
         // Narrow, the subagent takes the screen.
-        let mut term = Terminal::new(TestBackend::new(120, 16)).unwrap();
-        term.draw(|f| app.draw_screen(f)).unwrap();
-        let screen = term.backend().to_string();
+        let screen = rendered(&mut app, 120, 16);
         assert!(!screen.contains("the session's own answer"), "{screen}");
     }
 
@@ -3345,12 +3323,12 @@ mod tests {
         }
         let mut term = Terminal::new(TestBackend::new(60, 10)).unwrap();
         term.draw(|f| app.draw_screen(f)).unwrap();
-        let rendered = term.backend().to_string();
+        let screen = term.backend().to_string();
         assert!(
-            rendered.contains("Fix the login redirect")
-                && rendered.contains("session-10")
-                && !rendered.contains("session-00"),
-            "{rendered}"
+            screen.contains("Fix the login redirect")
+                && screen.contains("session-10")
+                && !screen.contains("session-00"),
+            "{screen}"
         );
         app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
             .await;
@@ -3384,21 +3362,19 @@ mod tests {
 
     #[tokio::test]
     async fn sessions_picker_starts_fresh_only_when_deleting_the_current_session() {
-        use manifatura::{Store, store::JsonlStore};
+        use manifatura::Store;
 
-        let dir = std::env::temp_dir().join(format!("rho-delete-{}", SessionId::new()));
-        let store = Arc::new(JsonlStore::new(dir.join("sessions")).unwrap());
+        let (dir, store) = temp_workspace("delete");
         let options = test_options();
         let mut app = App::new(dir.clone(), &options);
-        let prepared = crate::agent::prepare(
-            dir.clone(),
+        let prepared = prepare(
+            &dir,
             store.clone(),
             options,
             vec![],
-            Ok(Connection::Disconnected),
+            Connection::Disconnected,
         )
-        .await
-        .unwrap();
+        .await;
         let current = prepared.session();
         let child = SessionId::from(format!("{}.agent-child", current.id()).as_str());
         let other = SessionId::from("other-session");
