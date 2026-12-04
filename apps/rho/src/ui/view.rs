@@ -24,7 +24,8 @@ use unicode_width::UnicodeWidthStr;
 use self::exec::{exec_exit, exec_facts, exec_session, exec_tail};
 pub(crate) use self::tool::ToolKind;
 use super::block::{self, Block, Status};
-use super::text::{markdown, plain};
+use super::row::{Row, Text};
+use super::text::{markdown, markdown_text, plain, plain_text};
 pub(crate) use super::theme::{accent, dim};
 use super::theme::{bright, theme};
 
@@ -242,26 +243,31 @@ impl ToolOutput {
         }
     }
 
+    #[cfg(test)]
     fn lines(&self, width: usize) -> Vec<Line<'static>> {
+        self.rows(width).into_iter().map(|row| row.line).collect()
+    }
+
+    fn rows(&self, width: usize) -> Vec<Row> {
         let Details::Patch(files) = &self.details else {
-            return self.block(width).lines(width);
+            return self.block(width).rows(width);
         };
         if files.is_empty() {
-            return self.block(width).lines(width);
+            return self.block(width).rows(width);
         }
         let mut out = Vec::new();
         if self.is_error {
-            out.extend(self.block(width).lines(width));
+            out.extend(self.block(width).rows(width));
         }
         for file in files {
             if !out.is_empty() {
-                out.push(Line::default());
+                out.push(Row::default());
             }
             let mut block = file.block(width, theme(), self.is_error);
             if files.len() == 1 && !self.is_error {
                 block.status = Status::Done;
             }
-            out.extend(block.lines(width));
+            out.extend(block.rows(width));
         }
         out
     }
@@ -544,7 +550,7 @@ fn explored(
     width: usize,
     live: bool,
     expanded: bool,
-) -> Vec<Line<'static>> {
+) -> Vec<Row> {
     let theme = theme();
     let inner = block::inner(width);
     let verbose = calls
@@ -672,7 +678,7 @@ fn explored(
     } else {
         block
     }
-    .lines(width)
+    .rows(width)
 }
 
 /// How many of a command's last lines of output show under it.
@@ -742,37 +748,41 @@ fn duration(seconds: u64) -> String {
 }
 
 /// An update between calls: `rho` and the text, outside any block.
-fn update(text: &str, opens: bool, width: usize) -> Vec<Line<'static>> {
+fn update(text: &str, opens: bool, width: usize) -> Vec<Row> {
     let lead = " ".repeat(block::INSET);
-    markdown(text, block::inner(width).saturating_sub(5).max(8))
+    markdown_text(text, block::inner(width).saturating_sub(5).max(8))
         .into_iter()
         .enumerate()
-        .map(|(i, mut line)| {
+        .map(|(i, text)| {
             let label = if i == 0 && opens { "rho  " } else { "     " };
-            line.spans
-                .insert(0, Span::styled(format!("{lead}{label}"), dim()));
-            line
+            text.led(Span::styled(format!("{lead}{label}"), dim()))
+                .into()
         })
         .collect()
 }
 
 /// Render the reply directly in the answer block, with no heading.
-fn answer(text: &str, opens: bool, width: usize) -> Vec<Line<'static>> {
+fn answer(text: &str, opens: bool, width: usize) -> Vec<Row> {
     let theme = theme();
-    let padding = block::row(
-        theme.bright,
+    let edge = Some(theme.bright);
+    let padding = Row::edged(
+        edge,
         theme.answer,
-        Line::default().style(bright()),
+        Line::default().style(bright()).into(),
         width,
     );
     let mut rows = Vec::new();
     if opens {
         rows.push(padding.clone());
     }
-    rows.extend(markdown(text, block::inner(width)).into_iter().map(|line| {
-        let style = bright().patch(line.style);
-        block::row(theme.bright, theme.answer, line.style(style), width)
-    }));
+    rows.extend(
+        markdown_text(text, block::inner(width))
+            .into_iter()
+            .map(|mut text| {
+                text.line.style = bright().patch(text.line.style);
+                Row::edged(edge, theme.answer, text, width)
+            }),
+    );
     // If another paragraph arrives, this row becomes its paragraph break.
     rows.push(padding);
     rows
@@ -817,29 +827,38 @@ impl Item {
     }
 
     /// The item opened in place: a call with all its output, reasoning whole.
+    #[cfg(test)]
     pub(crate) fn open_lines(&self, width: usize) -> Vec<Line<'static>> {
+        self.open_rows(width)
+            .into_iter()
+            .map(|row| row.line)
+            .collect()
+    }
+
+    /// [`open_lines`](Self::open_lines) as the transcript holds them.
+    pub(crate) fn open_rows(&self, width: usize) -> Vec<Row> {
         let verbose = |tool: &Arc<ToolOutput>| {
             let mut tool = (**tool).clone();
             tool.verbosity = Verbosity::Verbose;
             Arc::new(tool)
         };
         match self {
-            Item::Tool(tool) => Item::Tool(verbose(tool)).lines(width),
-            Item::Explored(calls) => std::iter::once(Line::default())
+            Item::Tool(tool) => Item::Tool(verbose(tool)).rows(width),
+            Item::Explored(calls) => std::iter::once(Row::default())
                 .chain(explored(calls, &[], width, false, true))
                 .collect(),
             Item::Reasoning { text, seconds } => {
-                let body = plain(text.trim(), block::inner(width), dim());
-                let mut out = vec![Line::default()];
+                let body = plain_text(text.trim(), block::inner(width), dim());
+                let mut out = vec![Row::default()];
                 out.extend(
                     Block::new("thought", grey(), Vec::new())
                         .facts(seconds.map(duration).unwrap_or_default())
-                        .body(body)
-                        .lines(width),
+                        .text(body)
+                        .rows(width),
                 );
                 out
             }
-            other => other.lines(width),
+            other => other.rows(width),
         }
     }
 
@@ -883,31 +902,37 @@ impl Item {
     }
 
     /// The item as rows, after a blank row that separates it from the one before.
+    #[cfg(test)]
     pub(crate) fn lines(&self, width: usize) -> Vec<Line<'static>> {
+        self.rows(width).into_iter().map(|row| row.line).collect()
+    }
+
+    /// [`lines`](Self::lines), each row knowing where its text is.
+    pub(crate) fn rows(&self, width: usize) -> Vec<Row> {
         let theme = theme();
         let inner = block::inner(width);
-        let mut out = vec![Line::default()];
+        let mut out = vec![Row::default()];
         match self {
             // The directory is in the terminal's title and /status.
             Item::Header { .. } => return Vec::new(),
             Item::User(text) => {
-                let padding = block::row(theme.accent, theme.band, Line::default(), width);
+                let padding = Row::edged(Some(theme.accent), theme.band, Text::default(), width);
                 out.push(padding.clone());
                 let body = text.trim_end_matches(['\r', '\n']);
-                let mut rows = plain(body, inner.saturating_sub(5).max(8), bright()).into_iter();
+                let mut rows =
+                    plain_text(body, inner.saturating_sub(5).max(8), bright()).into_iter();
                 let first = rows.next().unwrap_or_default();
-                let rest = rows
-                    .map(|mut row| {
-                        row.spans.insert(0, Span::raw("     "));
-                        row
-                    })
-                    .collect();
-                out.extend(
-                    Block::new("you", theme.accent, first.spans)
-                        .fill(theme.band)
-                        .body(rest)
-                        .lines(width),
-                );
+                let rest = rows.map(|row| row.led(Span::raw("     "))).collect();
+                let mut you = Block::new("you", theme.accent, first.line.spans)
+                    .fill(theme.band)
+                    .text(rest)
+                    .rows(width);
+                // The head's text is what you wrote, after `you  `.
+                if let Some(head) = you.first_mut() {
+                    head.text.start = (head.text.start + 5).min(head.text.end);
+                    head.ends = first.ends;
+                }
+                out.extend(you);
                 out.push(padding);
             }
             Item::Assistant {
@@ -928,18 +953,18 @@ impl Item {
                 out.extend(
                     Block::new("thought", grey(), vec![Span::styled(first, dim())])
                         .facts(seconds.map(duration).unwrap_or_default())
-                        .lines(width),
+                        .rows(width),
                 );
             }
-            Item::Tool(tool) => out.extend(tool.lines(width)),
+            Item::Tool(tool) => out.extend(tool.rows(width)),
             Item::Explored(calls) => out.extend(explored(calls, &[], width, false, false)),
             Item::Record { kind, text, note } => out.extend(
                 Block::new(kind, grey(), vec![Span::raw(text.clone())])
                     .facts(note.clone())
                     .status(Status::Done)
-                    .lines(width),
+                    .rows(width),
             ),
-            Item::Notice(Level::Info, text) => out.extend(block::notice(text, width)),
+            Item::Notice(Level::Info, text) => out.extend(block::notice_rows(text, width)),
             Item::Notice(level, text) => {
                 let (word, colour) = match level {
                     Level::Error => ("error", theme.error),
@@ -963,11 +988,7 @@ impl Item {
                         row
                     })
                     .collect();
-                out.extend(
-                    Block::new(word, colour, first.spans)
-                        .body(rest)
-                        .lines(width),
-                );
+                out.extend(Block::new(word, colour, first.spans).body(rest).rows(width));
             }
         }
         out
@@ -1654,7 +1675,11 @@ impl View {
             .iter()
             .partition(|call| looks(&call.card.name) && !call.card.subagent);
         if !self.exploring.is_empty() || !looking.is_empty() {
-            out.extend(explored(&self.exploring, &looking, width, true, false));
+            out.extend(
+                explored(&self.exploring, &looking, width, true, false)
+                    .into_iter()
+                    .map(|row| row.line),
+            );
         }
         for call in others {
             if !out.is_empty() {
@@ -2032,9 +2057,17 @@ impl View {
         let text = &self.streaming[self.streamed..];
         if !text.trim().is_empty() {
             if self.update {
-                out.extend(update(text, !self.opened, width));
+                out.extend(
+                    update(text, !self.opened, width)
+                        .into_iter()
+                        .map(|row| row.line),
+                );
             } else {
-                out.extend(answer(text, !self.opened, width));
+                out.extend(
+                    answer(text, !self.opened, width)
+                        .into_iter()
+                        .map(|row| row.line),
+                );
             }
         }
         if out.len() > max {

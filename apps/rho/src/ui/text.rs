@@ -6,20 +6,34 @@ use ratatui::text::{Line, Span};
 use tui_markdown::{Options, StyleSheet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::row::{Break, Text};
+
 /// Wraps spans to `width` columns, breaking at spaces and splitting words longer than a line. `indent` starts
 /// each continuation line.
 pub(crate) fn wrap(spans: Vec<Span<'static>>, width: usize, indent: &str) -> Vec<Line<'static>> {
+    lines(wrap_text(spans, width, indent))
+}
+
+/// [`wrap`], each row saying how it ends and how much of it is the continuation's indent.
+pub(crate) fn wrap_text(spans: Vec<Span<'static>>, width: usize, indent: &str) -> Vec<Text> {
     let width = width.max(1);
     let indent = if indent.width() < width { indent } else { "" };
     let indent_width = indent.width();
     let mut lines = Vec::new();
     let mut line: Vec<Span<'static>> = Vec::new();
     let mut column = 0;
-    let mut new_line = |line: &mut Vec<Span<'static>>, column: &mut usize| {
-        lines.push(tidy(std::mem::take(line)));
-        line.push(Span::raw(indent.to_owned()));
-        *column = indent_width;
-    };
+    let mut lead = 0;
+    let mut new_line =
+        |line: &mut Vec<Span<'static>>, column: &mut usize, lead: &mut usize, ends| {
+            lines.push(Text {
+                line: tidy(std::mem::take(line)),
+                lead: *lead,
+                ends,
+            });
+            line.push(Span::raw(indent.to_owned()));
+            *column = indent_width;
+            *lead = indent_width;
+        };
     for span in spans {
         let style = span.style;
         for token in tokens(&span.content) {
@@ -29,9 +43,9 @@ pub(crate) fn wrap(spans: Vec<Span<'static>>, width: usize, indent: &str) -> Vec
                 line.push(Span::styled(token, style));
             } else if token.starts_with(' ') {
                 // A break: the spaces go.
-                new_line(&mut line, &mut column);
+                new_line(&mut line, &mut column, &mut lead, Break::Space);
             } else if token_width <= width - indent_width && column > indent_width {
-                new_line(&mut line, &mut column);
+                new_line(&mut line, &mut column, &mut lead, Break::Space);
                 column += token_width;
                 line.push(Span::styled(token, style));
             } else {
@@ -41,7 +55,7 @@ pub(crate) fn wrap(spans: Vec<Span<'static>>, width: usize, indent: &str) -> Vec
                     let c_width = c.width().unwrap_or(0);
                     if column + c_width > width {
                         line.push(Span::styled(std::mem::take(&mut piece), style));
-                        new_line(&mut line, &mut column);
+                        new_line(&mut line, &mut column, &mut lead, Break::Word);
                     }
                     piece.push(c);
                     column += c_width;
@@ -50,8 +64,17 @@ pub(crate) fn wrap(spans: Vec<Span<'static>>, width: usize, indent: &str) -> Vec
             }
         }
     }
-    lines.push(tidy(line));
+    lines.push(Text {
+        line: tidy(line),
+        lead,
+        ends: Break::End,
+    });
     lines
+}
+
+/// The lines of rows of text.
+pub(crate) fn lines(text: Vec<Text>) -> Vec<Line<'static>> {
+    text.into_iter().map(|t| t.line).collect()
 }
 
 /// Runs of spaces and runs of everything else, alternating.
@@ -94,8 +117,13 @@ fn tidy(spans: Vec<Span<'static>>) -> Line<'static> {
 
 /// Plain text in one style, wrapped, each of its lines on its own.
 pub(crate) fn plain(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
+    lines(plain_text(text, width, style))
+}
+
+/// [`plain`] as rows of text.
+pub(crate) fn plain_text(text: &str, width: usize, style: Style) -> Vec<Text> {
     text.split('\n')
-        .flat_map(|line| wrap(vec![Span::styled(line.to_owned(), style)], width, ""))
+        .flat_map(|line| wrap_text(vec![Span::styled(line.to_owned(), style)], width, ""))
         .collect()
 }
 
@@ -126,6 +154,11 @@ impl StyleSheet for ChatMarkdown {
 
 /// Markdown as wrapped lines: headings, lists, quotes, code and inline styles, as `tui-markdown` renders them.
 pub(crate) fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
+    lines(markdown_text(text, width))
+}
+
+/// [`markdown`] as rows of text: a code block's gutter and a list's continuation indent are their lead.
+pub(crate) fn markdown_text(text: &str, width: usize) -> Vec<Text> {
     let options = Options::new(ChatMarkdown)
         .table_width(width.min(u16::MAX as usize) as u16)
         .table_row_dividers(true);
@@ -139,9 +172,8 @@ pub(crate) fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
             .collect();
         // The renderer styles the whole line for a block, and just the span for inline code.
         if line.style == ChatMarkdown.code() && width >= 3 {
-            for mut row in wrap(spans, width - 2, "") {
-                row.spans.insert(0, Span::styled("│ ", super::view::dim()));
-                out.push(row);
+            for row in wrap_text(spans, width - 2, "") {
+                out.push(row.led(Span::styled("│ ", super::view::dim())));
             }
             continue;
         }
@@ -157,7 +189,7 @@ pub(crate) fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
                     .len();
             " ".repeat(s.content[..lead].width())
         });
-        out.extend(wrap(spans, width, &indent));
+        out.extend(wrap_text(spans, width, &indent));
     }
     out
 }

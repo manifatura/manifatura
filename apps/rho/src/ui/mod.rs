@@ -14,6 +14,7 @@ mod mcp;
 mod models;
 mod palette;
 mod rewind;
+mod row;
 mod screen;
 mod sessions;
 mod sidebar;
@@ -912,8 +913,8 @@ impl App {
                     .panes_mut()
                     .filter_map(|pane| pane.release(column, row))
                     .collect();
-                if let Some(text) = released.into_iter().next() {
-                    self.copy_text(&text, "selection").await;
+                if let Some((text, what)) = released.into_iter().next() {
+                    self.copy_text(&text, &what).await;
                 }
             }
             // A pasted address goes into the sign-in that waits for it.

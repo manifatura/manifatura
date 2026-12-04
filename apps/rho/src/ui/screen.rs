@@ -10,38 +10,45 @@ use ratatui_crossterm::IntoCrossterm;
 use unicode_width::UnicodeWidthStr;
 
 use super::layout::conversation_area;
+use super::row::{self, Row};
 use super::{App, Item, View};
 
 /// From how many columns a subagent shows beside the session instead of in its place.
 const SIDE_BY_SIDE: u16 = 160;
 
-/// Endpoints in the displayed rows, ordered by (row, terminal column).
+/// How soon presses in the same row count as one double or triple click.
+const CLICKS: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// A selection being dragged, from where the button went down to where the pointer is. Its ends are a row of the
+/// transcript (with its live part after it) and a column of the pane, so it holds while the pane scrolls.
 #[derive(Clone, Copy)]
 struct Drag {
     anchor: (usize, usize),
     end: (usize, usize),
     moved: bool,
     block: Option<usize>,
+    /// The first row shown when it started, and whether the pane was following the latest output then.
+    top: usize,
+    followed: bool,
 }
 
 impl Drag {
-    /// Use the same whole graphemes for painting and copying, even if an endpoint
-    /// falls in the second cell of a wide character.
-    fn graphemes<'a>(
-        &self,
-        row: usize,
-        line: &'a Line<'static>,
-        width: usize,
-    ) -> impl Iterator<Item = (usize, &'a str)> {
+    /// The columns of row `row` it selects, of the row's `text` only: from its start on its first row, to its end
+    /// on its last, all of the text on the rows between.
+    fn columns(&self, row: usize, text: std::ops::Range<usize>) -> std::ops::Range<usize> {
         let (first, last) = (self.anchor.min(self.end), self.anchor.max(self.end));
-        let mut x = 0;
-        line.styled_graphemes(Style::default())
-            .filter_map(move |g| {
-                let start = x;
-                x += g.symbol.width();
-                (x <= width && (row, x) > first && (row, start) <= last)
-                    .then_some((start, g.symbol))
-            })
+        if !self.moved || row < first.0 || row > last.0 {
+            return 0..0;
+        }
+        let start = match row == first.0 {
+            true => first.1.max(text.start),
+            false => text.start,
+        };
+        let end = match row == last.0 {
+            true => (last.1 + 1).min(text.end),
+            false => text.end,
+        };
+        start..end.max(start)
     }
 }
 
@@ -52,14 +59,18 @@ pub(super) struct Transcript {
     block_owners: Vec<Option<usize>>,
     /// Start of each item's rows. Rewrap completed items only when the width changes.
     starts: Vec<usize>,
-    rows: Vec<Line<'static>>,
+    rows: Vec<Row>,
     width: usize,
     /// None follows the latest output; otherwise anchor the first visible row.
     top: Option<usize>,
     bottom: usize,
     area: Rect,
-    visible: Vec<Line<'static>>,
+    /// The rows on the screen, and the live rows after the transcript's as last drawn.
+    visible: Vec<Row>,
+    live: Vec<Row>,
     drag: Option<Drag>,
+    /// The latest press: when, in which row, and how many came one after another there.
+    clicks: Option<(std::time::Instant, usize, u8)>,
     /// The block Alt-↑↓ selected, and the blocks opened in place.
     pub(super) selected: Option<usize>,
     opened: std::collections::BTreeSet<usize>,
@@ -67,6 +78,10 @@ pub(super) struct Transcript {
 
 impl Transcript {
     fn update(&mut self, view: &mut View, width: usize) {
+        // What you are selecting holds still: what arrives meanwhile waits in the view until you let go.
+        if self.drag.is_some() {
+            return;
+        }
         if view.take_cleared() {
             *self = Self::default();
         }
@@ -177,16 +192,16 @@ impl Transcript {
     }
 
     /// Item `i`'s rows: opened or not, and lit when it is the one selected.
-    fn render(&self, i: usize, width: usize) -> Vec<Line<'static>> {
+    fn render(&self, i: usize, width: usize) -> Vec<Row> {
         let item = &self.items[i];
         let mut rows = match self.opened.contains(&i) {
-            true => item.open_lines(width),
-            false => item.lines(width),
+            true => item.open_rows(width),
+            false => item.rows(width),
         };
         if self.selected.is_some() && self.selected == self.block_owners[i] && !item.is_patch() {
             let theme = super::theme::theme();
             for row in &mut rows {
-                super::block::highlight(row, theme);
+                super::block::highlight(&mut row.line, theme);
             }
         }
         rows
@@ -309,30 +324,60 @@ impl Transcript {
     }
 
     pub(super) fn cancel_drag(&mut self) {
-        self.drag = None;
+        self.end_drag();
+    }
+
+    /// Lets go of the drag; a pane that followed the latest output when it started, and was not scrolled
+    /// since, follows it again.
+    fn end_drag(&mut self) -> Option<Drag> {
+        let drag = self.drag.take()?;
+        if drag.followed && self.top == Some(drag.top) {
+            self.top = None;
+        }
+        Some(drag)
+    }
+
+    /// The row of the transcript, or of its live part after it, at `index`.
+    fn row_at(&self, index: usize) -> Option<&Row> {
+        match index.checked_sub(self.rows.len()) {
+            None => self.rows.get(index),
+            Some(live) => self.live.get(live),
+        }
     }
 
     pub(super) fn press(&mut self, column: u16, row: u16) {
-        self.drag = None;
+        self.end_drag();
         let area = conversation_area(self.area);
         if !area.contains((column, row).into()) {
             return;
         }
-        let anchor = (usize::from(row - area.y), usize::from(column - area.x));
-        if anchor.0 >= self.visible.len() {
+        let offset = usize::from(row - area.y);
+        if offset >= self.visible.len() {
             return;
         }
+        let top = self.top.unwrap_or(self.bottom);
+        let anchor = (top + offset, usize::from(column - area.x));
+        let now = std::time::Instant::now();
+        let count = match self.clicks {
+            Some((when, at, count)) if at == anchor.0 && now - when < CLICKS => count + 1,
+            _ => 1,
+        };
+        self.clicks = Some((now, anchor.0, count));
         self.drag = Some(Drag {
             anchor,
             end: anchor,
             moved: false,
-            block: self.block_at_row(anchor.0),
+            block: self.block_at_row(offset),
+            top,
+            followed: self.top.is_none(),
         });
+        // Output arriving while you drag does not move the text under the pointer.
+        self.top = Some(top);
     }
 
     fn block_at_row(&self, row: usize) -> Option<usize> {
         let index = self.top.unwrap_or(self.bottom) + row;
-        if self.visible.get(row)?.spans.is_empty() || index >= self.rows.len() {
+        if self.visible.get(row)?.line.spans.is_empty() || index >= self.rows.len() {
             return None;
         }
         self.starts
@@ -354,48 +399,60 @@ impl Transcript {
         if self.selected == Some(i) || self.items[i].is_patch() {
             return;
         }
-        for (offset, line) in self.visible.iter().enumerate() {
+        for (offset, row) in self.visible.iter().enumerate() {
             let y = area.y + offset as u16;
             if y < uncovered.y || y >= uncovered.bottom() || self.block_at_row(offset) != Some(i) {
                 continue;
             }
-            let mut line = line.clone();
+            let mut line = row.line.clone();
             super::block::highlight(&mut line, super::theme::theme());
             f.render_widget(line, Rect::new(area.x, y, uncovered.right() - area.x, 1));
         }
     }
 
     pub(super) fn motion(&mut self, column: u16, row: u16) {
-        let Some(drag) = &mut self.drag else { return };
+        if self.drag.is_none() || self.visible.is_empty() {
+            return;
+        }
         let area = conversation_area(self.area);
-        drag.end = (
-            usize::from(row.saturating_sub(area.y)).min(self.visible.len() - 1),
+        // Dragged past the top or the bottom, the pane scrolls on.
+        if row < area.y {
+            self.scroll(true, 1);
+        } else if row >= area.bottom() {
+            self.scroll(false, 1);
+        }
+        let top = self.top.unwrap_or(self.bottom);
+        let offset = usize::from(row.saturating_sub(area.y)).min(self.visible.len() - 1);
+        let end = (
+            top + offset,
             usize::from(column.saturating_sub(area.x).min(area.width - 1)),
         );
-        drag.moved |=
-            column != area.x + drag.anchor.1 as u16 || row != area.y + drag.anchor.0 as u16;
+        if let Some(drag) = &mut self.drag {
+            drag.moved |= end != drag.anchor;
+            drag.end = end;
+        }
     }
 
-    pub(super) fn release(&mut self, column: u16, row: u16) -> Option<String> {
-        self.motion(column, row);
-        let drag = self.drag.take()?;
+    /// The button let go: what the drag selected, to copy, or for a click the block opened or closed, and for a
+    /// third click in a row the block's source to copy. With what it is, for saying what was copied.
+    pub(super) fn release(&mut self, _column: u16, _row: u16) -> Option<(String, String)> {
+        // Where the button comes up is not where the selection ends: the last motion said that.
+        let drag = self.end_drag()?;
         if !drag.moved {
-            if let Some(i) = drag.block {
-                self.toggle_block(i);
+            let block = drag.block?;
+            if self.clicks.is_some_and(|(_, _, count)| count >= 3) {
+                self.clicks = None;
+                return Some(self.source(block));
             }
+            self.toggle_block(block);
             return None;
         }
         let (first, last) = (drag.anchor.min(drag.end), drag.anchor.max(drag.end));
-        let mut lines = Vec::new();
-        for (offset, line) in self.visible[first.0..=last.0].iter().enumerate() {
-            let text: String = drag
-                .graphemes(first.0 + offset, line, self.width)
-                .map(|(_, symbol)| symbol)
-                .collect();
-            lines.push(text.trim_end_matches(' ').to_owned());
-        }
-        let text = lines.join("\n");
-        (!text.is_empty()).then_some(text)
+        let text = row::copy((first.0..=last.0).filter_map(|i| {
+            self.row_at(i)
+                .map(|row| (row, drag.columns(i, row.text.clone())))
+        }));
+        (!text.is_empty()).then(|| (text, "selection".to_owned()))
     }
 
     /// Lets go of the selection.
@@ -407,12 +464,16 @@ impl Transcript {
 
     /// The selected block's source text and label.
     pub(super) fn chosen(&self) -> Option<(String, String)> {
-        let owner = self.selected?;
+        Some(self.source(self.selected?))
+    }
+
+    /// Block `owner`'s source text, and what it is.
+    fn source(&self, owner: usize) -> (String, String) {
         let text = self
             .block_items(owner)
             .map(|i| self.items[i].copy_text())
             .collect();
-        Some((text, self.items[owner].kind()))
+        (text, self.items[owner].kind())
     }
 
     /// Scrolls when the pointer is over the pane as last drawn; a pane hidden or covered since does not scroll.
@@ -427,7 +488,6 @@ impl Transcript {
     }
 
     fn scroll(&mut self, up: bool, rows: usize) {
-        self.cancel_drag();
         let top = self.top.unwrap_or(self.bottom);
         let next = if up {
             top.saturating_sub(rows)
@@ -442,11 +502,10 @@ impl Transcript {
             self.drag = None;
         }
         self.area = area;
-        // Keep the text under the pointer stable while new tokens arrive.
-        if self.drag.is_some() {
-            self.draw_visible(f);
-            return;
+        if self.drag.is_none() {
+            self.live = live.into_iter().map(Row::from).collect();
         }
+        let live = &self.live;
         let height = usize::from(area.height);
         self.bottom = (self.rows.len() + live.len()).saturating_sub(height);
         self.top = self.top.filter(|&top| top < self.bottom);
@@ -468,7 +527,7 @@ impl Transcript {
                 if self.selected == Some(i) {
                     super::block::highlight(&mut head, super::theme::theme());
                 }
-                *row = head;
+                row.line = head;
             }
         }
         self.visible = visible;
@@ -477,11 +536,13 @@ impl Transcript {
 
     fn draw_visible(&self, f: &mut Frame) {
         let area = conversation_area(self.area);
-        for (row, line) in self.visible.iter().enumerate() {
-            let y = area.y + row as u16;
-            f.render_widget(line, Rect::new(area.x, y, area.width, 1));
-            if let Some(drag) = self.drag.filter(|d| d.moved) {
-                for (x, symbol) in drag.graphemes(row, line, area.width.into()) {
+        let top = self.top.unwrap_or(self.bottom);
+        for (offset, row) in self.visible.iter().enumerate() {
+            let y = area.y + offset as u16;
+            f.render_widget(&row.line, Rect::new(area.x, y, area.width, 1));
+            if let Some(drag) = self.drag {
+                let columns = drag.columns(top + offset, row.text.clone());
+                for (x, symbol) in row::graphemes(&row.line, columns) {
                     f.buffer_mut().set_style(
                         Rect::new(area.x + x as u16, y, symbol.width() as u16, 1),
                         Style::new().add_modifier(Modifier::REVERSED),
@@ -495,7 +556,7 @@ impl Transcript {
     pub(super) fn write(&self, mut out: impl Write) -> io::Result<()> {
         // The pane's own margin: a pane drawn beside another starts further right on the screen.
         let margin = conversation_area(self.area).x - self.area.x;
-        for line in &self.rows {
+        for Row { line, .. } in &self.rows {
             write!(out, "{:width$}", "", width = usize::from(margin))?;
             // A block's fill stops at its text in the shell's scrollback, which rewraps it on a resize.
             let end = line
@@ -514,6 +575,7 @@ impl Transcript {
     }
 
     pub(super) fn finish(&mut self, view: &mut View) {
+        self.drag = None;
         view.finish_transcript();
         self.update(view, self.width.max(1));
     }
@@ -783,7 +845,10 @@ mod tests {
                 .contains(Modifier::REVERSED)
         );
         assert_eq!(
-            transcript.release(body.x + 1, y).as_deref(),
+            transcript
+                .release(body.x + 1, y)
+                .map(|(text, _)| text)
+                .as_deref(),
             Some("界abc\nne")
         );
         assert!(transcript.opened.is_empty());
@@ -799,6 +864,105 @@ mod tests {
             assert_eq!(transcript.release(body.x + 2, area.y + row as u16), None);
             assert_eq!(transcript.opened.contains(&0), opened);
         }
+    }
+
+    /// A transcript of `items` drawn in a pane of `width` by `height` at the screen's top left.
+    fn drawn(
+        items: Vec<Item>,
+        width: u16,
+        height: u16,
+    ) -> (Transcript, Terminal<TestBackend>, Rect) {
+        let mut view = View::new();
+        for item in items {
+            view.push(item);
+        }
+        let mut transcript = Transcript::default();
+        let area = Rect::new(0, 0, width, height);
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        transcript.update(&mut view, conversation_area(area).width.into());
+        term.draw(|f| transcript.draw(f, area, Vec::new())).unwrap();
+        (transcript, term, conversation_area(area))
+    }
+
+    /// The screen row showing `text`.
+    fn row_of(transcript: &Transcript, text: &str) -> u16 {
+        transcript
+            .visible
+            .iter()
+            .position(|row| row.to_string().contains(text))
+            .unwrap() as u16
+    }
+
+    #[test]
+    fn a_drag_over_an_answer_copies_its_text_as_written_and_not_its_edge() {
+        let answer = "I'm rho, a coding agent working in your terminal. I can read and change code, \
+                      run commands and look things up.\n\nWhat changes anything waits for your approval.";
+        let (mut transcript, mut term, body) = drawn(vec![Item::answer(answer)], 40, 20);
+        let first = body.y + row_of(&transcript, "I'm rho");
+        let last = body.y + row_of(&transcript, "approval.");
+        assert!(last > first + 2, "the answer wraps");
+        // From the edge of its first row to past the end of its last.
+        transcript.press(body.x, first);
+        transcript.motion(body.right() - 1, last);
+        term.draw(|f| transcript.draw(f, transcript.area, Vec::new()))
+            .unwrap();
+        let buffer = term.backend().buffer();
+        assert!(
+            !buffer[(body.x, first)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            buffer[(body.x + 2, first)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            !buffer[(body.right() - 1, last)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        let copied = transcript.release(body.x, last + 3).map(|(text, _)| text);
+        assert_eq!(
+            copied.as_deref(),
+            Some(answer),
+            "where it is let go moves nothing"
+        );
+    }
+
+    #[test]
+    fn a_drag_holds_while_the_pane_scrolls_under_it() {
+        let items = (0..30)
+            .map(|i| Item::User(format!("message {i}")))
+            .collect();
+        let (mut transcript, mut term, body) = drawn(items, 40, 10);
+        let start = body.y + row_of(&transcript, "message 29");
+        transcript.press(body.right() - 1, start);
+        // The wheel goes back up, then the pointer goes to an earlier message.
+        transcript.wheel(body.x + 1, body.y + 1, true);
+        term.draw(|f| transcript.draw(f, transcript.area, Vec::new()))
+            .unwrap();
+        let earlier = body.y + row_of(&transcript, "message 28");
+        transcript.motion(body.x + 7, earlier);
+        let copied = transcript.release(body.x + 7, earlier).unwrap().0;
+        assert!(copied.starts_with("message 28"), "{copied}");
+        assert!(copied.ends_with("message 29"), "{copied}");
+        assert!(!copied.contains('▎'), "{copied}");
+    }
+
+    #[test]
+    fn a_third_click_copies_the_block_it_is_on() {
+        let answer = "First paragraph.\n\nSecond paragraph.";
+        let (mut transcript, _term, body) = drawn(vec![Item::answer(answer)], 40, 12);
+        let row = body.y + row_of(&transcript, "Second");
+        for _ in 0..2 {
+            transcript.press(body.x + 3, row);
+            assert_eq!(transcript.release(body.x + 3, row), None);
+        }
+        transcript.press(body.x + 3, row);
+        let (text, what) = transcript.release(body.x + 3, row).unwrap();
+        assert_eq!(text, answer);
+        assert_eq!(what, "the answer");
     }
 
     #[tokio::test]
@@ -1144,11 +1308,14 @@ mod tests {
             ]
         );
         let theme = crate::ui::theme::theme();
-        assert_eq!(transcript.rows[5].spans[0].style.fg, Some(theme.error));
-        assert_eq!(transcript.rows[6].spans[2].style.fg, Some(theme.text));
+        assert_eq!(transcript.rows[5].line.spans[0].style.fg, Some(theme.error));
+        assert_eq!(transcript.rows[6].line.spans[2].style.fg, Some(theme.text));
         transcript.selected = Some(1);
         transcript.redraw(1);
-        assert_eq!(transcript.rows[3].spans[0].style.bg, Some(theme.select));
+        assert_eq!(
+            transcript.rows[3].line.spans[0].style.bg,
+            Some(theme.select)
+        );
     }
 
     #[test]
@@ -1222,7 +1389,7 @@ mod tests {
         assert!(top <= transcript.starts[0] + 1, "{top}");
         let row = &transcript.rows[transcript.starts[0] + 1];
         assert_eq!(
-            row.spans[0].style.fg,
+            row.line.spans[0].style.fg,
             Some(crate::ui::theme::theme().bright)
         );
         // Past the latest, back to the composer.

@@ -6,10 +6,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+pub(crate) use super::row::INSET;
+use super::row::{Row, Text};
 use super::theme::{Theme, dim, error, ok, theme};
-
-/// The edge and the space after it.
-pub(crate) const INSET: usize = 2;
 
 /// Where a block's status sits: the last thing on its first row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +40,7 @@ pub(crate) struct Block {
     pub(crate) facts: String,
     pub(crate) status: Status,
     /// Rows under the head, already laid out at [`inner`] columns.
-    pub(crate) body: Vec<Line<'static>>,
+    pub(crate) body: Vec<Text>,
 }
 
 impl Block {
@@ -91,12 +90,23 @@ impl Block {
     }
 
     pub(crate) fn body(mut self, body: Vec<Line<'static>>) -> Self {
+        self.body = body.into_iter().map(Text::from).collect();
+        self
+    }
+
+    /// The rows under the head as text, which knows where it wrapped.
+    pub(crate) fn text(mut self, body: Vec<Text>) -> Self {
         self.body = body;
         self
     }
 
     /// The block's rows at `width` columns.
     pub(crate) fn lines(self, width: usize) -> Vec<Line<'static>> {
+        self.rows(width).into_iter().map(|row| row.line).collect()
+    }
+
+    /// The block's rows at `width` columns, each with its edge and fill around its text.
+    pub(crate) fn rows(self, width: usize) -> Vec<Row> {
         let inner = inner(width);
         let edge = if self.status == Status::Failed {
             Some(theme().error)
@@ -136,10 +146,10 @@ impl Block {
                 head.push(Span::raw(" ".repeat(inner - used - right_width)));
                 head.extend(right);
             }
-            out.push(block_row(edge, self.fill, Line::from(head), width));
+            out.push(Row::edged(edge, self.fill, Line::from(head).into(), width));
         }
-        for line in self.body {
-            out.push(block_row(edge, self.fill, line, width));
+        for text in self.body {
+            out.push(Row::edged(edge, self.fill, text, width));
         }
         out
     }
@@ -152,34 +162,7 @@ pub(crate) fn inner(width: usize) -> usize {
 
 /// A row of a block: the edge, then `content`, the fill running to the right edge.
 pub(crate) fn row(edge: Color, fill: Color, content: Line<'static>, width: usize) -> Line<'static> {
-    block_row(Some(edge), fill, content, width)
-}
-
-fn block_row(
-    edge: Option<Color>,
-    fill: Color,
-    content: Line<'static>,
-    width: usize,
-) -> Line<'static> {
-    let base = Style::new().bg(fill).patch(content.style);
-    let mut spans = vec![
-        match edge {
-            Some(edge) => Span::styled("▎", Style::new().fg(edge).bg(fill)),
-            None => Span::styled(" ", Style::new().bg(fill)),
-        },
-        Span::styled(" ", Style::new().bg(fill)),
-    ];
-    let used = INSET + content.width();
-    spans.extend(
-        content
-            .spans
-            .into_iter()
-            .map(|span| Span::styled(span.content, base.patch(span.style))),
-    );
-    if used < width {
-        spans.push(Span::styled(" ".repeat(width - used), base));
-    }
-    Line::from(spans)
+    Row::edged(Some(edge), fill, content.into(), width).line
 }
 
 /// Select the block's ordinary surface, preserving component fills such as diff markers.
@@ -229,14 +212,13 @@ pub(crate) fn clip_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'s
 }
 
 /// A notice: rho talking to you, not the model, as grey lines at the blocks' left edge, led by `·`.
-pub(crate) fn notice(text: &str, width: usize) -> Vec<Line<'static>> {
-    super::text::plain(text, width.saturating_sub(INSET + 2).max(8), dim())
+pub(crate) fn notice_rows(text: &str, width: usize) -> Vec<Row> {
+    super::text::plain_text(text, width.saturating_sub(INSET + 2).max(8), dim())
         .into_iter()
         .enumerate()
-        .map(|(i, mut line)| {
+        .map(|(i, text)| {
             let lead = if i == 0 { "  · " } else { "    " };
-            line.spans.insert(0, Span::styled(lead, dim()));
-            line
+            text.led(Span::styled(lead, dim())).into()
         })
         .collect()
 }
