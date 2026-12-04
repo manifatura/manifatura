@@ -126,6 +126,28 @@ impl Row {
     }
 }
 
+/// Rows that show part of something, `more` rows of it left out: what a click opens whole and closes again, and
+/// what lights up under the pointer. With nothing left out, its rows are ordinary ones.
+pub(crate) struct Fold {
+    pub(crate) shown: Vec<Row>,
+    pub(crate) more: usize,
+}
+
+impl Fold {
+    pub(crate) fn rows(self) -> Vec<Row> {
+        let fold = self.more > 0;
+        self.shown
+            .into_iter()
+            .map(|row| Row { fold, ..row })
+            .collect()
+    }
+
+    /// The row that says how much is left out, for a fold that shows it.
+    pub(crate) fn marker(more: usize) -> Line<'static> {
+        Line::styled(format!("⋯ {more} more lines"), super::theme::dim())
+    }
+}
+
 /// The text of `rows`, each with the columns of it taken: a row that wrapped joins the next, and a line ends
 /// where its text did.
 pub(crate) fn copy<'a>(rows: impl IntoIterator<Item = (&'a Row, Range<usize>)>) -> String {

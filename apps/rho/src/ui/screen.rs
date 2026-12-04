@@ -140,14 +140,10 @@ impl Transcript {
                 }
             }
             let owner = match &item {
-                Item::Assistant {
-                    update: false,
-                    opens: false,
-                    ..
-                } => self
+                Item::Answer { opens: false, .. } => self
                     .items
                     .iter()
-                    .rposition(|item| matches!(item, Item::Assistant { opens: true, .. }))
+                    .rposition(|item| matches!(item, Item::Answer { opens: true, .. }))
                     .and_then(|i| self.block_owners[i]),
                 _ => item.selectable().then_some(self.items.len()),
             };
@@ -209,11 +205,11 @@ impl Transcript {
 
     /// The opener and its continuation chunks. Notices can appear between chunks.
     fn block_items(&self, owner: usize) -> impl Iterator<Item = usize> + '_ {
-        let answer = matches!(self.items[owner], Item::Assistant { .. });
+        let answer = matches!(self.items[owner], Item::Answer { .. });
         std::iter::once(owner).chain(
             (owner + 1..self.starts.len())
                 .take_while(move |&i| {
-                    answer && !matches!(self.items[i], Item::Assistant { opens: true, .. })
+                    answer && !matches!(self.items[i], Item::Answer { opens: true, .. })
                 })
                 .filter(move |&i| self.block_owners[i] == Some(owner)),
         )
@@ -300,6 +296,17 @@ impl Transcript {
         if let Some(wanted) = wanted {
             self.top = (wanted < self.bottom).then_some(wanted);
         }
+    }
+
+    /// Whether block `owner` opens and closes: some of it is left out, or it is open.
+    fn folds(&self, owner: usize) -> bool {
+        self.opened.contains(&owner)
+            || self.block_items(owner).any(|i| {
+                let end = self.starts.get(i + 1).copied().unwrap_or(self.rows.len());
+                self.starts
+                    .get(i)
+                    .is_some_and(|&start| self.rows[start..end].iter().any(|row| row.fold))
+            })
     }
 
     /// Opens the selected block in place, or closes it.
@@ -396,7 +403,8 @@ impl Transcript {
         let Some(i) = self.block_at_row(usize::from(pointer.y - area.y)) else {
             return;
         };
-        if self.selected == Some(i) || self.items[i].is_patch() {
+        // Only what a click opens or closes lights up under the pointer.
+        if self.selected == Some(i) || self.items[i].is_patch() || !self.folds(i) {
             return;
         }
         for (offset, row) in self.visible.iter().enumerate() {
@@ -444,7 +452,9 @@ impl Transcript {
                 self.clicks = None;
                 return Some(self.source(block));
             }
-            self.toggle_block(block);
+            if self.folds(block) {
+                self.toggle_block(block);
+            }
             return None;
         }
         let (first, last) = (drag.anchor.min(drag.end), drag.anchor.max(drag.end));
@@ -720,7 +730,10 @@ mod tests {
     #[tokio::test]
     async fn hovering_paints_the_keyboard_colours_without_selecting_the_block() {
         let mut app = super::super::tests::loading_app();
-        app.view.push(Item::User("first".into()));
+        app.view.push(Item::Reasoning {
+            text: "first\nthen more".into(),
+            seconds: Some(2),
+        });
         app.view.push(Item::answer("second"));
         app.sidebar = true;
         let mut term = Terminal::new(TestBackend::new(80, 18)).unwrap();
@@ -741,6 +754,11 @@ mod tests {
         let hovered = term.backend().buffer().clone();
         assert_ne!(hovered[(x, y)].bg, baseline[(x, y)].bg);
         assert!(app.transcript.chosen().is_none());
+        // The answer opens to nothing more: it does not light up.
+        let answer = (app.transcript.starts[1] + 1) as u16;
+        app.input(hover(x, answer)).await;
+        term.draw(|f| app.draw_screen(f)).unwrap();
+        assert_eq!(term.backend().buffer(), &baseline);
         app.input(hover(app.sidebar_area.x, y)).await;
         term.draw(|f| app.draw_screen(f)).unwrap();
         assert_eq!(term.backend().buffer(), &baseline);
@@ -825,7 +843,10 @@ mod tests {
     #[test]
     fn a_click_toggles_the_block_but_a_drag_copies_visible_text() {
         let mut view = View::new();
-        view.push(Item::User("question".into()));
+        view.push(Item::Reasoning {
+            text: "question\nand what came of it".into(),
+            seconds: Some(2),
+        });
         let mut transcript = Transcript::default();
         let area = Rect::new(3, 1, 45, 10);
         let body = conversation_area(area);
@@ -1008,13 +1029,9 @@ mod tests {
             row("Example"),
             row("Last paragraph"),
         );
-        app.input(Input::Mouse(MouseEvent {
-            kind: MouseEventKind::Moved,
-            column: body.x + 5,
-            row: table_y,
-            modifiers: KeyModifiers::NONE,
-        }))
-        .await;
+        // Alt-↑ selects the reply whole: its paragraphs and its table, not the notice between them.
+        app.input(Input::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)))
+            .await;
         term.draw(|frame| app.draw_screen(frame)).unwrap();
         let highlighted =
             |y| term.backend().buffer()[(body.x + 5, y)].bg == super::super::theme::theme().select;
@@ -1023,9 +1040,6 @@ mod tests {
         assert!(highlighted(last_y));
         assert!(!highlighted(earlier_y));
         assert!(!highlighted(notice_y));
-
-        app.input(Input::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)))
-            .await;
         assert_eq!(app.transcript.chosen().unwrap().0, reply);
         app.input(Input::Key(KeyEvent::from(KeyCode::Char('@'))))
             .await;

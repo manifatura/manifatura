@@ -24,7 +24,7 @@ use unicode_width::UnicodeWidthStr;
 use self::exec::{exec_exit, exec_facts, exec_session, exec_tail};
 pub(crate) use self::tool::ToolKind;
 use super::block::{self, Block, Status};
-use super::row::{Row, Text};
+use super::row::{Fold, Row, Text};
 use super::text::{markdown, markdown_text, plain, plain_text};
 pub(crate) use super::theme::{accent, dim};
 use super::theme::{bright, theme};
@@ -36,10 +36,15 @@ pub(crate) enum Item {
         directory: String,
     },
     User(String),
-    /// A paragraph of a reply: an update while rho works, or its answer. `opens` marks a message's first.
-    Assistant {
+    /// A paragraph of an update rho gives while it works, a line led by `rho` outside any block. `opens` marks a
+    /// message's first.
+    Update {
         text: String,
-        update: bool,
+        opens: bool,
+    },
+    /// A paragraph of an answer: the paragraphs of one message make one block, which `opens`.
+    Answer {
+        text: String,
         opens: bool,
     },
     /// Reasoning, whole, with how long it went on when that is known.
@@ -78,10 +83,18 @@ impl Item {
     /// The answer, or a paragraph of it.
     #[cfg(test)]
     pub(crate) fn answer(text: &str) -> Self {
-        Item::Assistant {
+        Item::Answer {
             text: text.into(),
-            update: false,
             opens: true,
+        }
+    }
+
+    /// A paragraph of a reply: an update while rho works, or its answer.
+    fn reply(text: &str, update: bool, opens: bool) -> Self {
+        let text = text.to_owned();
+        match update {
+            true => Item::Update { text, opens },
+            false => Item::Answer { text, opens },
         }
     }
 }
@@ -249,15 +262,23 @@ impl ToolOutput {
     }
 
     fn rows(&self, width: usize) -> Vec<Row> {
+        let folded = || {
+            let (block, more) = self.block(width);
+            Fold {
+                shown: block.rows(width),
+                more,
+            }
+            .rows()
+        };
         let Details::Patch(files) = &self.details else {
-            return self.block(width).rows(width);
+            return folded();
         };
         if files.is_empty() {
-            return self.block(width).rows(width);
+            return folded();
         }
         let mut out = Vec::new();
         if self.is_error {
-            out.extend(self.block(width).rows(width));
+            out.extend(folded());
         }
         for file in files {
             if !out.is_empty() {
@@ -272,8 +293,9 @@ impl ToolOutput {
         out
     }
 
-    /// The call as a block: what it did on its first row, what came of it under.
-    fn block(&self, width: usize) -> Block {
+    /// The call as a block: what it did on its first row, what came of it under; and how many rows of what came
+    /// of it the block leaves out, which opening it shows.
+    fn block(&self, width: usize) -> (Block, usize) {
         let inner = block::inner(width);
         let (word, colour) = kind(&self.name, self.subagent);
         let (facts, failed) = self.facts();
@@ -287,6 +309,7 @@ impl ToolOutput {
         };
         let verbose = self.verbosity == Verbosity::Verbose;
         let mut body = Vec::new();
+        let mut more = 0;
         match self.name.as_str() {
             _ if self.subagent => {
                 if verbose {
@@ -299,8 +322,9 @@ impl ToolOutput {
                 let hidden = report.len().saturating_sub(shown);
                 body.extend(report.into_iter().take(shown));
                 if hidden > 0 {
-                    body.push(Line::styled(format!("⋯ {hidden} more lines"), dim()));
+                    body.push(Fold::marker(hidden));
                 }
+                more = hidden + if verbose { 0 } else { self.children.len() };
             }
             "update_plan" => {
                 if let Details::Plan(steps) = &self.details {
@@ -334,6 +358,7 @@ impl ToolOutput {
                         ));
                     }
                 }
+                more = self.full(inner).len().saturating_sub(body.len());
             }
             _ if self.is_error => {
                 let first = self.output.lines().find(|l| !l.trim().is_empty());
@@ -342,19 +367,20 @@ impl ToolOutput {
                     inner,
                     Style::new().fg(theme().text),
                 ));
+                more = self.full(inner).len().saturating_sub(body.len());
             }
             _ if verbose => body = self.full(inner),
-            _ => {}
+            _ => more = self.full(inner).len(),
         }
         let block = Block::new(&word, colour, self.target())
             .facts(facts)
             .status(status)
             .body(body);
-        if self.quiet_command() {
-            block.quiet()
-        } else {
-            block
-        }
+        let block = match self.quiet_command() {
+            true => block.quiet(),
+            false => block,
+        };
+        (block, more)
     }
 
     fn quiet_command(&self) -> bool {
@@ -560,6 +586,8 @@ fn explored(
     let lines_of = |c: &ToolOutput| c.output.lines().filter(|l| !l.trim().is_empty()).count();
 
     let mut body = Vec::new();
+    // The rows opening it would add.
+    let mut more = 0;
     let mut read = BTreeSet::new();
     let mut missing = BTreeSet::new();
     let (mut finds, mut searches) = (0, 0);
@@ -579,6 +607,8 @@ fn explored(
                     row.push(Span::raw(format!("  {}", first.summary)));
                 }
                 body.push(Line::from(block::clip_spans(row, inner)));
+            } else {
+                more += 1;
             }
             continue;
         }
@@ -589,6 +619,7 @@ fn explored(
             _ => searches += 1,
         }
         if !verbose && !expanded {
+            more += 1;
             continue;
         }
         let mut paths: Vec<&str> = Vec::new();
@@ -673,12 +704,15 @@ fn explored(
         .facts(facts.join(" · "))
         .status(status)
         .body(body);
-    if status == Status::Done {
-        block.quiet()
-    } else {
-        block
+    let block = match status == Status::Done {
+        true => block.quiet(),
+        false => block,
+    };
+    Fold {
+        shown: block.rows(width),
+        more,
     }
-    .rows(width)
+    .rows()
 }
 
 /// How many of a command's last lines of output show under it.
@@ -806,7 +840,7 @@ impl Item {
     pub(super) fn timed_command_head(&self, width: usize) -> Option<Line<'static>> {
         let Item::Tool(tool) = self else { return None };
         tool.command_started?;
-        tool.block(width).lines(width).into_iter().next()
+        tool.block(width).0.lines(width).into_iter().next()
     }
     /// Whether it is a plan's block, which a later one in the same turn replaces.
     pub(crate) fn is_plan(&self) -> bool {
@@ -821,7 +855,7 @@ impl Item {
     pub(crate) fn selectable(&self) -> bool {
         match self {
             Item::User(_) | Item::Reasoning { .. } | Item::Tool(_) | Item::Explored(_) => true,
-            Item::Assistant { update, opens, .. } => !update && *opens,
+            Item::Answer { opens, .. } => *opens,
             _ => false,
         }
     }
@@ -865,9 +899,10 @@ impl Item {
     /// What `c` copies of it: a command, a patch, a report, your message, the answer's text.
     pub(crate) fn copy_text(&self) -> String {
         match self {
-            Item::User(text) | Item::Assistant { text, .. } | Item::Reasoning { text, .. } => {
-                text.clone()
-            }
+            Item::User(text)
+            | Item::Update { text, .. }
+            | Item::Answer { text, .. }
+            | Item::Reasoning { text, .. } => text.clone(),
             Item::Tool(tool) => match tool.name.as_str() {
                 "exec_command" => tool.summary.clone(),
                 "apply_patch" => match &tool.details {
@@ -893,7 +928,7 @@ impl Item {
     pub(crate) fn kind(&self) -> String {
         match self {
             Item::User(_) => "your message".into(),
-            Item::Assistant { .. } => "the answer".into(),
+            Item::Answer { .. } => "the answer".into(),
             Item::Reasoning { .. } => "the thought".into(),
             Item::Tool(tool) => format!("the {} block", kind(&tool.name, tool.subagent).0),
             Item::Explored(_) => "the explored block".into(),
@@ -935,12 +970,8 @@ impl Item {
                 out.extend(you);
                 out.push(padding);
             }
-            Item::Assistant {
-                text,
-                update: true,
-                opens,
-            } => out.extend(update(text.trim_end(), *opens, width)),
-            Item::Assistant { text, opens, .. } => {
+            Item::Update { text, opens } => out.extend(update(text.trim_end(), *opens, width)),
+            Item::Answer { text, opens } => {
                 if !opens {
                     // The previous paragraph already ends with a padded row.
                     out.clear();
@@ -950,10 +981,20 @@ impl Item {
             Item::Reasoning { text, seconds } => {
                 let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
                 let first = first.trim().trim_matches('*').to_owned();
+                // Opened, the whole thought shows under the head: more than the head has when it goes on past
+                // its first line, or that line is cut.
+                let facts = seconds.map(duration).unwrap_or_default();
+                let rows = plain_text(text.trim(), inner, dim()).len();
+                let cut = "thought  ".len() + first.width() + facts.width() + 2 > inner;
+                let more = rows.saturating_sub(usize::from(!cut));
                 out.extend(
-                    Block::new("thought", grey(), vec![Span::styled(first, dim())])
-                        .facts(seconds.map(duration).unwrap_or_default())
-                        .rows(width),
+                    Fold {
+                        shown: Block::new("thought", grey(), vec![Span::styled(first, dim())])
+                            .facts(facts)
+                            .rows(width),
+                        more,
+                    }
+                    .rows(),
                 );
             }
             Item::Tool(tool) => out.extend(tool.rows(width)),
@@ -1740,11 +1781,7 @@ impl View {
             // Paragraphs keep the blank line between them, as the whole reply rendered would have.
             let opens = !self.opened;
             self.opened = true;
-            self.push(Item::Assistant {
-                text: text.to_owned(),
-                update: self.update,
-                opens,
-            });
+            self.push(Item::reply(text, self.update, opens));
         }
         self.streamed += end;
     }
@@ -1761,11 +1798,7 @@ impl View {
     /// Shows a complete text block as a separate update or answer.
     fn push_reply(&mut self, text: &str, phase: Option<Phase>) {
         if !text.trim().is_empty() {
-            self.push(Item::Assistant {
-                text: text.to_owned(),
-                update: phase == Some(Phase::Commentary),
-                opens: true,
-            });
+            self.push(Item::reply(text, phase == Some(Phase::Commentary), true));
         }
     }
 
@@ -2485,6 +2518,46 @@ mod tests {
     }
 
     #[test]
+    fn only_what_leaves_something_out_folds() {
+        let folds = |item: Item| item.rows(80).iter().any(|row| row.fold);
+        let thought = |text: &str| Item::Reasoning {
+            text: text.into(),
+            seconds: Some(1),
+        };
+        assert!(folds(thought("one\ntwo")));
+        assert!(!folds(thought("one")), "its head says it all");
+        assert!(folds(thought(&"long ".repeat(30))), "its head cuts it");
+        assert!(!folds(Item::answer("an answer")));
+        assert!(!folds(Item::User("a question".into())));
+        let tool = |name: &str, output: &str, verbosity| {
+            Item::Tool(Arc::new(ToolOutput {
+                name: name.into(),
+                output: output.into(),
+                details: tool_details(
+                    name,
+                    &json!({"plan": [{"step": "Read", "status": "completed"}]}),
+                ),
+                verbosity,
+                ..Default::default()
+            }))
+        };
+        assert!(folds(tool("skill", "what it said", Verbosity::Normal)));
+        assert!(
+            !folds(tool("skill", "", Verbosity::Normal)),
+            "nothing to show"
+        );
+        assert!(
+            !folds(tool("skill", "what it said", Verbosity::Verbose)),
+            "all shown"
+        );
+        assert!(!folds(tool(
+            "update_plan",
+            "Plan updated",
+            Verbosity::Normal
+        )));
+    }
+
+    #[test]
     fn every_kind_of_call_shows_the_same_live_and_read_back() {
         let plan = json!({"plan": [{"step": "Read", "status": "completed"}, {"step": "Fix", "status": "in_progress"}]});
         let patch =
@@ -2905,9 +2978,8 @@ mod tests {
         delta(&mut view, "```\nAfter.", false);
         assert_eq!(
             view.take_committed(),
-            [Item::Assistant {
+            [Item::Answer {
                 text: "```\na\n\nb\n```\n".into(),
-                update: false,
                 opens: false
             }]
         );
@@ -2918,9 +2990,8 @@ mod tests {
         });
         assert_eq!(
             view.take_committed(),
-            [Item::Assistant {
+            [Item::Answer {
                 text: "After.".into(),
-                update: false,
                 opens: false
             }]
         );
