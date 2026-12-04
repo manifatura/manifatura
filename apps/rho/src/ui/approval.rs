@@ -213,7 +213,7 @@ impl Ask {
         if spare >= 1 {
             rows.push(Line::default());
         }
-        let first = (self.selected + 1).saturating_sub(choices);
+        let first = super::palette::first_shown(self.selected, choices);
         for (i, choice) in self.choices.iter().enumerate().skip(first).take(choices) {
             let chosen = i == self.selected;
             let label = if choice.label.chars().count() + 6 <= inner {

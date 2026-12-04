@@ -55,6 +55,15 @@ fn path_label(path: &str, width: usize) -> String {
     format!("…{}", &path[start..])
 }
 
+/// The rows the parts of the dock want: the composer, the completions with the files hint, the agents strip and
+/// the log.
+struct DockRows {
+    editor: u16,
+    menu: usize,
+    strip: usize,
+    logs: usize,
+}
+
 impl App {
     pub(super) fn pane_height(&self, width: u16, height: u16) -> u16 {
         // An action waits as a block by the composer, the footer under it.
@@ -72,21 +81,27 @@ impl App {
             return ask.height(width, limit);
         }
         let editor_width = conversation_area(Rect::new(0, 0, width, height)).width;
-        let editor = self.editor_rows(editor_width);
-        let logs = if self.logs_open {
-            self.log.len().clamp(1, LOG_PANEL) + 1
-        } else {
-            0
-        };
-        let strip = self.strip_rows();
-        let extras = logs
-            + strip
-            + self
-                .completion_lines(&self.dock_completions(), self.picked, editor_width.into())
-                .len()
-            + usize::from(self.files.hint().is_some());
+        let menu = self
+            .completion_lines(&self.dock_completions(), self.picked, editor_width.into())
+            .len();
+        let wants = self.dock_wants(editor_width, menu);
+        let extras = wants.menu + wants.strip + wants.logs;
         // Leave a blank row between the transcript and the controls when space permits.
-        (editor + 2 + extras.min(usize::from(limit)) as u16).min(limit)
+        (wants.editor + 2 + extras.min(usize::from(limit)) as u16).min(limit)
+    }
+
+    /// The rows each part of the dock wants, at `width` columns, with `menu` rows of completions: the parts are
+    /// counted here only, for the dock's height and for drawing it.
+    fn dock_wants(&self, width: u16, menu: usize) -> DockRows {
+        DockRows {
+            editor: self.editor_rows(width),
+            menu: menu + usize::from(self.files.hint().is_some()),
+            strip: self.strip_rows(),
+            logs: match self.logs_open {
+                true => 1 + self.log.len().clamp(1, LOG_PANEL),
+                false => 0,
+            },
+        }
     }
 
     fn editor_rows(&self, width: u16) -> u16 {
@@ -151,25 +166,23 @@ impl App {
         } else {
             0
         };
-        let editor = self
-            .editor_rows(rows.width)
-            .min(rows.height.saturating_sub(reserved));
-        let mut spare = rows.height - editor;
         let completions = self.dock_completions();
         let hint = self.files.hint();
         let picked = self.picked.min(completions.len().saturating_sub(1));
         let menu_lines = self.completion_lines(&completions, picked, width);
-        let menu = (menu_lines.len() + usize::from(hint.is_some())).min(spare as usize) as u16;
-        spare -= menu;
-        // The agents strip, right over the composer, while there are subagents.
-        let strip = (self.strip_rows() as u16).min(spare);
-        spare -= strip;
-        let logs = if self.logs_open {
-            (1 + self.log.len().clamp(1, LOG_PANEL)).min(spare as usize) as u16
-        } else {
-            0
+        let wants = self.dock_wants(rows.width, menu_lines.len());
+        let editor = wants.editor.min(rows.height.saturating_sub(reserved));
+        let mut spare = rows.height - editor;
+        let mut fit = |want: usize| {
+            let got = want.min(usize::from(spare)) as u16;
+            spare -= got;
+            got
         };
-        take(&mut rows, spare - logs);
+        let menu = fit(wants.menu);
+        // The agents strip, right over the composer, while there are subagents.
+        let strip = fit(wants.strip);
+        let logs = fit(wants.logs);
+        take(&mut rows, spare);
         if let Some(hint) = hint
             && menu > 0
         {
@@ -183,7 +196,7 @@ impl App {
             .iter()
             .position(|(i, _)| *i == Some(picked))
             .unwrap_or(0);
-        let first = (at + 1).saturating_sub(room);
+        let first = palette::first_shown(at, room);
         for (_, line) in menu_lines.into_iter().skip(first).take(room) {
             f.render_widget(line, take(&mut rows, 1));
         }
@@ -399,7 +412,7 @@ impl App {
             .iter()
             .position(|(i, _)| *i == Some(picked))
             .unwrap_or(0);
-        let first = (at + 1).saturating_sub(room);
+        let first = palette::first_shown(at, room);
         out.extend(menu.into_iter().skip(first).take(room).map(|(_, l)| l));
         // Filled to the bar's height, the keys at its bottom.
         let pad = height.saturating_sub(out.len() + 1);

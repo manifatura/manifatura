@@ -691,7 +691,7 @@ impl App {
         let shown = order.iter().position(|&o| o == self.viewing()).unwrap_or(0);
         // Keep the selected row, else the one shown, in view.
         let keep = selected.unwrap_or(shown);
-        let first = (keep + 1).saturating_sub(STRIP_ROWS);
+        let first = super::palette::first_shown(keep, STRIP_ROWS);
         let mut rows = Vec::new();
         for (i, target) in order.iter().enumerate().skip(first).take(STRIP_ROWS) {
             let viewing = i == shown;

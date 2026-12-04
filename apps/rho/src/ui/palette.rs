@@ -174,7 +174,7 @@ impl List<'_> {
             .iter()
             .position(|(i, _)| *i == Some(self.selected))
             .unwrap_or(0);
-        let first = (at + 1).saturating_sub(room);
+        let first = first_shown(at, room);
         let mut out = top;
         let mut placed = Vec::new();
         for (row, line) in body.into_iter().skip(first).take(room) {
@@ -301,6 +301,11 @@ pub(crate) fn keys(keys: &[(&str, &str)], width: usize) -> Line<'static> {
         spans.push(Span::styled(format!(" {what}"), dim()));
     }
     Line::from(block::clip_spans(spans, width))
+}
+
+/// The first of a list's rows to show, so that row `at` is in `room` rows: the list scrolls only as far as it.
+pub(crate) fn first_shown(at: usize, room: usize) -> usize {
+    (at + 1).saturating_sub(room)
 }
 
 /// What typing does to a palette's search: a character goes in, Backspace takes the last out. Whether the key
