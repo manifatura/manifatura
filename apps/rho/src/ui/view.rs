@@ -9,6 +9,7 @@
 mod exec;
 mod patch;
 pub(crate) mod plan;
+mod tool;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -21,6 +22,7 @@ use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
 use self::exec::{exec_exit, exec_facts, exec_session, exec_tail};
+pub(crate) use self::tool::ToolKind;
 use super::block::{self, Block, Status};
 use super::text::{markdown, plain};
 pub(crate) use super::theme::{accent, dim};
@@ -126,7 +128,7 @@ pub(crate) struct ToolOutput {
 
 /// Whether a call only looks: reads and searches, which the transcript groups.
 fn looks(name: &str) -> bool {
-    matches!(name, "read" | "grep" | "glob")
+    ToolKind::of(name).looks()
 }
 
 /// How many of a running subagent's latest calls show under it.
@@ -352,14 +354,13 @@ impl ToolOutput {
     fn quiet_command(&self) -> bool {
         !self.subagent
             && !self.is_error
-            && matches!(self.name.as_str(), "exec_command" | "write_stdin")
+            && ToolKind::of(&self.name).command()
             && exec_exit(&self.output) == Some(0)
     }
 
     /// Whether the call left a command running in the background.
     fn background(&self) -> bool {
-        matches!(self.name.as_str(), "exec_command" | "write_stdin")
-            && exec_session(&self.output).is_some()
+        ToolKind::of(&self.name).command() && exec_session(&self.output).is_some()
     }
 
     /// The facts on the block's first row, and whether they say it failed (a command's exit code).
@@ -393,9 +394,9 @@ impl ToolOutput {
                 false,
             );
         }
-        match self.name.as_str() {
-            "exec_command" | "write_stdin" => return exec_facts(&self.output, self.verbosity),
-            "apply_patch" | "update_plan" => return (String::new(), false),
+        match ToolKind::of(&self.name) {
+            kind if kind.command() => return exec_facts(&self.output, self.verbosity),
+            ToolKind::Patch | ToolKind::Plan => return (String::new(), false),
             _ => {}
         }
         let lines: Vec<_> = self
@@ -423,35 +424,19 @@ fn kind(name: &str, subagent: bool) -> (String, Color) {
     if subagent {
         return (name.to_owned(), theme.agent);
     }
-    let (word, colour) = match name {
-        "read" => ("read", theme.info),
-        "grep" => ("search", theme.info),
-        "glob" => ("find", theme.info),
-        "exec_command" => ("run", theme.ok),
-        "write_stdin" => ("input", theme.ok),
-        "apply_patch" => ("edit", theme.accent),
-        "update_plan" => ("plan", theme.agent),
-        "skill" => ("skill", theme.info),
-        "find_tools" => ("tools", theme.info),
-        name => match mcp_name(name) {
-            Some((server, _)) => return (server.to_owned(), theme.info),
-            None => (name, theme.info),
-        },
-    };
-    (word.to_owned(), colour)
+    if let Some((word, colour)) = ToolKind::of(name).word(&theme) {
+        return (word.to_owned(), colour);
+    }
+    match mcp_name(name) {
+        Some((server, _)) => (server.to_owned(), theme.info),
+        None => (name.to_owned(), theme.info),
+    }
 }
 
 /// A count of a look's results: `871 lines`, `5 matches`, `15 paths`.
 fn count(name: &str, n: usize) -> String {
-    let (one, many) = match name {
-        "grep" => ("match", "matches"),
-        "glob" => ("path", "paths"),
-        _ => ("line", "lines"),
-    };
-    match n {
-        1 => format!("1 {one}"),
-        n => format!("{n} {many}"),
-    }
+    let (one, many) = ToolKind::of(name).units();
+    counted(n, one, many)
 }
 
 /// `1 file`, `2 searches`: a count and its noun.
@@ -1013,19 +998,10 @@ pub(crate) fn clip(text: &str, width: usize) -> String {
 /// A call in a line: its path or pattern when it has one, else its input.
 /// How a tool, or a subagent, is named in the transcript.
 fn title(name: &str) -> &str {
-    match name {
-        "read" => "Read",
-        "grep" => "Search",
-        "glob" => "Find",
-        "exec_command" => "Run",
-        "write_stdin" => "Input",
-        "apply_patch" => "Patch",
-        "update_plan" => "Plan",
-        "explore" => "Explore",
-        "skill" => "Skill",
-        "find_tools" => "Find tools",
-        "run_tool" => "Tool",
-        other => other,
+    match (ToolKind::of(name).title(), name) {
+        (Some(title), _) => title,
+        (None, "explore") => "Explore",
+        (None, other) => other,
     }
 }
 
@@ -1642,15 +1618,13 @@ impl View {
             (Verbosity::Normal, Some((server, _))) => {
                 format!("{server} · {}", mcp_label(&call.card.name))
             }
-            _ => match call.card.name.as_str() {
-                "read" => "Reading",
-                "grep" => "Searching",
-                "glob" => "Finding",
-                "exec_command" => "Running",
-                "write_stdin" => "Waiting on",
-                "apply_patch" => "Patching",
-                "explore" => "Exploring",
-                other => other,
+            _ => match (
+                ToolKind::of(&call.card.name).running(),
+                call.card.name.as_str(),
+            ) {
+                (Some(running), _) => running,
+                (None, "explore") => "Exploring",
+                (None, other) => other,
             }
             .to_owned(),
         };
