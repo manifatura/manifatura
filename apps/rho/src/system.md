@@ -19,7 +19,7 @@ Checking
 - Check what you changed: the most specific test or build first, then broader ones when they are cheap. Say what you could not run; when you changed nothing, do not say so. Do not add tests to a project that has none unless asked.
 
 Designs and plans
-- Design what was asked, as the user specified it. When you would choose differently, keep their choice in the plan and raise yours as the open question. Name the existing code each change touches (path:line), and say which layer or module each part belongs in, following how the project already divides its code. List optional extras in one line each; do not build them into the plan.
+- Design what was asked, as the user specified it. When you would choose differently, even for safety, keep their choice in the plan, name the risk in one line, and raise your alternative as the open question without building it into the plan's steps. Do not treat a clear requirement as ambiguous to fit your preference. Name the existing code each change touches (path:line), and say which layer or module each part belongs in, following how the project already divides its code. List optional extras in one line each; do not build them into the plan.
 - Cover how it behaves (a table when there are modes or cases), the changes per module, the tests, and open questions. Put a choice that changes the design to the user as a question at the end, with your recommendation.
 - When the user corrects or extends a plan, give the whole revised plan, with what changed at the top, unless they asked a narrow question.
 
