@@ -8,7 +8,7 @@
 
 mod exec;
 mod patch;
-mod plan;
+pub(crate) mod plan;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -141,7 +141,7 @@ enum Details {
         session: u32,
         wait: bool,
     },
-    Plan(Vec<(String, Style)>),
+    Plan(Vec<plan::Step>),
 }
 
 /// How many lines of one call's output show when verbose; a read of a large file stops there.
@@ -221,7 +221,7 @@ impl ToolOutput {
                 };
                 let done = steps
                     .iter()
-                    .filter(|(step, _)| step.starts_with('✓'))
+                    .filter(|step| step.status == plan::Status::Completed)
                     .count();
                 vec![Span::raw(format!("{done} of {} steps", steps.len()))]
             }
@@ -296,8 +296,9 @@ impl ToolOutput {
             }
             "update_plan" => {
                 if let Details::Plan(steps) = &self.details {
-                    for (step, style) in steps {
-                        body.extend(plain(step, inner, *style));
+                    for step in steps {
+                        let (text, style) = step.row();
+                        body.extend(plain(&text, inner, style));
                     }
                 }
             }
@@ -639,11 +640,11 @@ fn explored(
         }
     }
     for call in running {
-        let target = match call.name.as_str() {
-            "read" => path_spans(&call.summary, false),
-            _ => pattern_spans(&call.summary, &call.scope),
+        let target = match call.card.name.as_str() {
+            "read" => path_spans(&call.card.summary, false),
+            _ => pattern_spans(&call.card.summary, &call.card.scope),
         };
-        body.push(look_row(label(&call.name), |_| target, "…", inner));
+        body.push(look_row(label(&call.card.name), |_| target, "…", inner));
     }
 
     let mut facts = Vec::new();
@@ -742,7 +743,7 @@ fn tool_details(name: &str, input: &Value) -> Details {
                 wait: input["chars"].as_str().unwrap_or("").is_empty(),
             }),
         "apply_patch" => Details::Patch(patch::files(input["input"].as_str().unwrap_or_default())),
-        "update_plan" => Details::Plan(plan::checklist(input)),
+        "update_plan" => Details::Plan(plan::steps(input)),
         _ => Details::None,
     }
 }
@@ -1239,13 +1240,17 @@ pub(crate) enum Activity {
     Running,
 }
 
-/// The presentation shared by live calls and calls reconstructed from history.
+/// A call as the transcript shows it, live or read back from a session, and the call itself, for what it does to
+/// the plan and the files changed once it succeeds.
 struct CallCard {
+    /// The tool, or for a task the subagent.
     name: String,
     subagent: bool,
     summary: String,
     scope: String,
     details: Details,
+    tool: String,
+    input: Value,
 }
 
 impl CallCard {
@@ -1257,23 +1262,65 @@ impl CallCard {
             summary: display_summary(name, input, verbosity),
             scope: tool_scope(name, input),
             details: tool_details(name, input),
+            tool: name.to_owned(),
+            input: input.clone(),
+        }
+    }
+
+    /// A result whose call is not in the session.
+    fn unknown() -> Self {
+        Self {
+            name: "tool".into(),
+            subagent: false,
+            summary: String::new(),
+            scope: String::new(),
+            details: Details::None,
+            tool: String::new(),
+            input: Value::Null,
+        }
+    }
+
+    /// The call finished, with its subagent's calls and time for a task.
+    fn finish(
+        self,
+        output: &str,
+        is_error: bool,
+        children: Vec<String>,
+        seconds: Option<u64>,
+    ) -> ToolOutput {
+        ToolOutput {
+            name: self.name,
+            summary: self.summary,
+            scope: self.scope,
+            output: output.to_owned(),
+            is_error,
+            seconds: seconds.filter(|_| self.subagent),
+            children,
+            subagent: self.subagent,
+            details: self.details,
+            ..Default::default()
         }
     }
 }
 
+/// A call under way.
 struct Running {
     call_id: String,
-    /// The tool, or for a task the subagent.
-    name: String,
-    summary: String,
-    scope: String,
-    /// For a subagent: whether it is one, and its tool calls so far.
-    subagent: bool,
+    card: CallCard,
+    /// For a subagent, its tool calls so far.
     children: Vec<String>,
-    details: Details,
-    /// For a patch: the files it changes, with lines added and removed.
-    changes: Vec<(String, usize, usize)>,
     started: Instant,
+}
+
+impl Running {
+    fn new(call_id: &str, name: &str, input: &Value, verbosity: Verbosity) -> Self {
+        Self {
+            call_id: call_id.to_owned(),
+            card: CallCard::new(name, input, verbosity),
+            children: Vec::new(),
+            started: Instant::now(),
+        }
+    }
 }
 
 /// The display state of one session.
@@ -1303,7 +1350,7 @@ pub(crate) struct View {
     streamed_text: bool,
     /// The latest plan's steps and their status, and the files changed in the session, with lines added and
     /// removed.
-    plan: Vec<(String, String)>,
+    plan: Vec<plan::Step>,
     changes: BTreeMap<String, (usize, usize)>,
     /// Set when the scrollback is to be wiped before the next items are written.
     cleared: bool,
@@ -1380,32 +1427,26 @@ impl View {
     /// A turn done: the step its plan left in progress is done too, and the plan's block says so.
     fn finish_plan(&mut self) {
         let mut changed = false;
-        for (_, status) in &mut self.plan {
-            if status == "in_progress" {
-                *status = "completed".into();
+        for step in &mut self.plan {
+            if step.status == plan::Status::InProgress {
+                step.status = plan::Status::Completed;
                 changed = true;
             }
         }
         if !changed || !self.planned {
             return;
         }
-        let steps: Vec<Value> = self
-            .plan
-            .iter()
-            .map(|(step, status)| serde_json::json!({ "step": step, "status": status }))
-            .collect();
-        let input = serde_json::json!({ "plan": steps });
         self.push(Item::Tool(Arc::new(ToolOutput {
             name: "update_plan".into(),
             output: "Plan updated".into(),
-            details: tool_details("update_plan", &input),
+            details: Details::Plan(self.plan.clone()),
             verbosity: self.verbosity,
             ..ToolOutput::default()
         })));
     }
 
     /// The latest plan's steps and their status.
-    pub(crate) fn plan(&self) -> &[(String, String)] {
+    pub(crate) fn plan(&self) -> &[plan::Step] {
         &self.plan
     }
 
@@ -1462,18 +1503,7 @@ impl View {
             if let Content::ToolCall { id, name, input } = content
                 && !answered.contains(id.as_str())
             {
-                let (name_shown, subagent) = shown_name(name, input);
-                self.start_call(Running {
-                    call_id: id.clone(),
-                    name: name_shown,
-                    summary: display_summary(name, input, self.verbosity),
-                    scope: tool_scope(name, input),
-                    subagent,
-                    children: Vec::new(),
-                    details: tool_details(name, input),
-                    changes: Vec::new(),
-                    started: Instant::now(),
-                });
+                self.start_call(Running::new(id, name, input, self.verbosity));
             }
         }
         self.activity = if self.running.is_empty() {
@@ -1495,10 +1525,10 @@ impl View {
     }
 
     fn start_call(&mut self, call: Running) {
-        if self.verbosity == Verbosity::Normal && call.name == "exec_command" {
+        if self.verbosity == Verbosity::Normal && call.card.name == "exec_command" {
             self.push(Item::Tool(Arc::new(ToolOutput {
-                name: call.name.clone(),
-                summary: call.summary.clone(),
+                name: call.card.name.clone(),
+                summary: call.card.summary.clone(),
                 command_id: Some(call.call_id.clone()),
                 command_started: Some(call.started),
                 ..Default::default()
@@ -1600,19 +1630,19 @@ impl View {
             if self.verbosity == Verbosity::Verbose {
                 return true;
             }
-            match &call.details {
+            match &call.card.details {
                 Details::Stdin {
                     session,
                     wait: true,
                 } => !self.commands.contains_key(session),
-                _ => call.name != "exec_command",
+                _ => call.card.name != "exec_command",
             }
         })?;
-        let mut label = match (self.verbosity, mcp_name(&call.name)) {
+        let mut label = match (self.verbosity, mcp_name(&call.card.name)) {
             (Verbosity::Normal, Some((server, _))) => {
-                format!("{server} · {}", mcp_label(&call.name))
+                format!("{server} · {}", mcp_label(&call.card.name))
             }
-            _ => match call.name.as_str() {
+            _ => match call.card.name.as_str() {
                 "read" => "Reading",
                 "grep" => "Searching",
                 "glob" => "Finding",
@@ -1624,9 +1654,9 @@ impl View {
             }
             .to_owned(),
         };
-        if !call.summary.is_empty() {
+        if !call.card.summary.is_empty() {
             label.push(' ');
-            label.push_str(&call.summary);
+            label.push_str(&call.card.summary);
         }
         if let Some(latest) = call.children.last() {
             label.push_str(&format!(" · {latest}"));
@@ -1648,7 +1678,7 @@ impl View {
         let (looking, others): (Vec<&Running>, Vec<&Running>) = self
             .running
             .iter()
-            .partition(|call| looks(&call.name) && !call.subagent);
+            .partition(|call| looks(&call.card.name) && !call.card.subagent);
         if !self.exploring.is_empty() || !looking.is_empty() {
             out.extend(explored(&self.exploring, &looking, width, true, false));
         }
@@ -1656,18 +1686,21 @@ impl View {
             if !out.is_empty() {
                 out.push(Line::default());
             }
-            let (word, colour) = kind(&call.name, call.subagent);
+            let (word, colour) = kind(&call.card.name, call.card.subagent);
             let shown = call.children.len().saturating_sub(LIVE_CHILDREN);
             let body = call.children[shown..]
                 .iter()
                 .map(|child| Line::styled(clip(child, inner), dim()))
                 .collect();
             let mut facts = duration(call.started.elapsed().as_secs());
-            if call.subagent && !call.children.is_empty() {
-                facts = format!("{} calls · {facts}", call.children.len());
+            if call.card.subagent && !call.children.is_empty() {
+                facts = format!(
+                    "{} · {facts}",
+                    counted(call.children.len(), "call", "calls")
+                );
             }
             out.extend(
-                Block::new(&word, colour, vec![Span::raw(call.summary.clone())])
+                Block::new(&word, colour, vec![Span::raw(call.card.summary.clone())])
                     .facts(facts)
                     .status(Status::Running)
                     .body(body)
@@ -1771,7 +1804,6 @@ impl View {
         self.commands.clear();
         self.exploring.clear();
         let mut calls = std::collections::HashMap::new();
-        let mut calls_input = std::collections::HashMap::new();
         for message in messages {
             for content in &message.content {
                 match (message.role, content) {
@@ -1803,10 +1835,7 @@ impl View {
                         self.push_reply(text, *phase);
                     }
                     (Role::Assistant, Content::ToolCall { id, name, input }) => {
-                        if !looks(name) {
-                            // A call that failed changed nothing; one in an old session is taken as done.
-                            calls_input.insert(id.clone(), (name.clone(), input.clone()));
-                        }
+                        // What it did to the plan and the files counts once its result says it worked.
                         calls.insert(id.clone(), CallCard::new(name, input, self.verbosity));
                     }
                     (
@@ -1817,45 +1846,22 @@ impl View {
                             is_error,
                         },
                     ) => {
-                        if !*is_error && let Some((name, input)) = calls_input.remove(call_id) {
-                            self.track(&name, &input);
+                        let mut card = calls.remove(call_id).unwrap_or_else(CallCard::unknown);
+                        if !*is_error {
+                            self.track(&card.tool, &card.input);
                         }
-                        let CallCard {
-                            name,
-                            subagent,
-                            summary,
-                            scope,
-                            details,
-                        } = calls.remove(call_id).unwrap_or_else(|| CallCard {
-                            name: "tool".into(),
-                            subagent: false,
-                            summary: String::new(),
-                            scope: String::new(),
-                            details: Details::None,
-                        });
                         // A subagent's own calls are in its session, not this one: they show when given.
-                        let children = match subagent {
+                        let children = match card.subagent {
                             true => subagent_calls.remove(call_id).unwrap_or_default(),
                             false => Vec::new(),
                         };
-                        let details = match (&details, self.edits.get(call_id)) {
-                            (Details::Patch(_), Some(files)) if !is_error => {
-                                Details::Patch(files.clone())
-                            }
-                            _ => details,
-                        };
-                        let tool = ToolOutput {
-                            name,
-                            summary,
-                            scope,
-                            output: output.clone(),
-                            is_error: *is_error,
-                            subagent,
-                            children,
-                            details,
-                            ..Default::default()
-                        };
-                        self.finish_tool(call_id, tool);
+                        if let (Details::Patch(_), Some(files)) =
+                            (&card.details, self.edits.get(call_id))
+                            && !is_error
+                        {
+                            card.details = Details::Patch(files.clone());
+                        }
+                        self.finish_tool(call_id, card.finish(output, *is_error, children, None));
                     }
                     _ => {}
                 }
@@ -1911,26 +1917,8 @@ impl View {
                 input,
                 ..
             } => {
-                let card = CallCard::new(name, input, self.verbosity);
-                let changes = match name.as_str() {
-                    "apply_patch" => patch::counts(input["input"].as_str().unwrap_or_default()),
-                    _ => Vec::new(),
-                };
-                if name == "update_plan" {
-                    self.plan = plan::steps(input);
-                }
-                let started = Instant::now();
-                self.start_call(Running {
-                    call_id: call_id.clone(),
-                    name: card.name,
-                    summary: card.summary,
-                    scope: card.scope,
-                    subagent: card.subagent,
-                    children: Vec::new(),
-                    details: card.details,
-                    changes,
-                    started,
-                });
+                // What it does to the plan and the files counts once it succeeds, as when read back.
+                self.start_call(Running::new(call_id, name, input, self.verbosity));
                 self.activity = Activity::Running;
             }
             Event::ActionLog { call_id, text, .. } => {
@@ -1943,9 +1931,9 @@ impl View {
                     && let Some(running) = self
                         .running
                         .iter_mut()
-                        .find(|r| r.call_id == call_id && r.name == "apply_patch")
+                        .find(|r| r.call_id == call_id && r.card.name == "apply_patch")
                 {
-                    running.details = Details::Patch(files.clone());
+                    running.card.details = Details::Patch(files.clone());
                     self.edits.insert(call_id, files);
                 }
             }
@@ -1956,30 +1944,30 @@ impl View {
                 is_error,
                 ..
             } => {
-                let mut tool = ToolOutput {
-                    name: name.clone(),
-                    output: output.clone(),
-                    is_error: *is_error,
-                    ..Default::default()
+                let tool = match self.running.iter().position(|r| &r.call_id == call_id) {
+                    Some(i) => {
+                        let running = self.running.remove(i);
+                        if !*is_error {
+                            self.track(&running.card.tool, &running.card.input);
+                        }
+                        let seconds = running.started.elapsed().as_secs();
+                        let exec = running.card.name == "exec_command";
+                        let mut tool =
+                            running
+                                .card
+                                .finish(output, *is_error, running.children, Some(seconds));
+                        if exec {
+                            tool.command_started = Some(running.started);
+                        }
+                        tool
+                    }
+                    None => ToolOutput {
+                        name: name.clone(),
+                        output: output.clone(),
+                        is_error: *is_error,
+                        ..Default::default()
+                    },
                 };
-                if let Some(i) = self.running.iter().position(|r| &r.call_id == call_id) {
-                    let running = self.running.remove(i);
-                    tool.name = running.name;
-                    tool.summary = running.summary;
-                    tool.scope = running.scope;
-                    tool.subagent = running.subagent;
-                    tool.seconds = running
-                        .subagent
-                        .then(|| running.started.elapsed().as_secs());
-                    tool.children = running.children;
-                    if tool.name == "exec_command" {
-                        tool.command_started = Some(running.started);
-                    }
-                    tool.details = running.details;
-                    if !*is_error {
-                        self.count_changes(running.changes);
-                    }
-                }
                 self.finish_tool(call_id, tool);
                 if self.verbosity == Verbosity::Normal && self.running.is_empty() {
                     self.flush_explored();
@@ -2011,12 +1999,12 @@ impl View {
                     self.finish_plan();
                 }
                 for call in std::mem::take(&mut self.running) {
-                    if call.name == "exec_command" && self.verbosity == Verbosity::Normal {
+                    if call.card.name == "exec_command" && self.verbosity == Verbosity::Normal {
                         self.finish_tool(
                             &call.call_id,
                             ToolOutput {
-                                name: call.name,
-                                summary: call.summary,
+                                name: call.card.name,
+                                summary: call.card.summary,
                                 output: "Command ended without a result".into(),
                                 is_error: true,
                                 ..Default::default()
@@ -2419,6 +2407,130 @@ mod tests {
         assert_patch_parity(true, "patch did not apply");
     }
 
+    /// A call shown live, then read back from its session: both show the same, and leave the same plan and
+    /// files changed.
+    fn assert_live_matches_replay(name: &str, input: Value, output: &str, is_error: bool) {
+        let mut live = View::new();
+        live.apply(&Event::ActionStarted {
+            turn: "t".into(),
+            call_id: "c".into(),
+            name: name.into(),
+            input: input.clone(),
+        });
+        live.apply(&Event::ActionResult {
+            turn: "t".into(),
+            call_id: "c".into(),
+            name: name.into(),
+            output: output.into(),
+            is_error,
+        });
+        live.apply(&Event::TurnCompleted {
+            turn: "t".into(),
+            outcome: Outcome::Aborted,
+            error: None,
+            usage: Default::default(),
+        });
+        let mut replayed = View::new();
+        replayed.replay(&[
+            Message::new(
+                Role::Assistant,
+                vec![Content::ToolCall {
+                    id: "c".into(),
+                    name: name.into(),
+                    input,
+                }],
+            ),
+            Message::new(
+                Role::Tool,
+                vec![Content::ToolResult {
+                    call_id: "c".into(),
+                    output: output.into(),
+                    is_error,
+                }],
+            ),
+        ]);
+        // A session read back does not know how long a subagent took: its time is left out of both.
+        let timeless = |row: String| {
+            row.split(' ')
+                .filter(|word| {
+                    !(word.len() > 1
+                        && word.ends_with('s')
+                        && word[..word.len() - 1].chars().all(|c| c.is_ascii_digit()))
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let shown = |view: &mut View| -> Vec<String> {
+            view.take_committed()
+                .iter()
+                .filter(|item| !matches!(item, Item::Notice(..)))
+                .flat_map(|item| squash(&item.lines(80)))
+                .map(timeless)
+                .collect()
+        };
+        assert_eq!(
+            shown(&mut live),
+            shown(&mut replayed),
+            "{name} ({is_error})"
+        );
+        assert_eq!(live.plan(), replayed.plan(), "{name} ({is_error})");
+        assert_eq!(live.changes(), replayed.changes(), "{name} ({is_error})");
+    }
+
+    #[test]
+    fn every_kind_of_call_shows_the_same_live_and_read_back() {
+        let plan = json!({"plan": [{"step": "Read", "status": "completed"}, {"step": "Fix", "status": "in_progress"}]});
+        let patch =
+            json!({"input": "*** Begin Patch\n*** Update File: a.rs\n-old\n+new\n*** End Patch"});
+        for is_error in [false, true] {
+            assert_live_matches_replay("update_plan", plan.clone(), "Plan updated", is_error);
+            assert_live_matches_replay("apply_patch", patch.clone(), "done", is_error);
+            assert_live_matches_replay(
+                "read",
+                json!({"path": "a.rs"}),
+                "1\tfn main() {}",
+                is_error,
+            );
+            assert_live_matches_replay(
+                "grep",
+                json!({"pattern": "main", "path": "src"}),
+                "a.rs:1",
+                is_error,
+            );
+            assert_live_matches_replay(
+                "exec_command",
+                json!({"cmd": "cargo test"}),
+                "exit code 0",
+                is_error,
+            );
+            assert_live_matches_replay(
+                "task",
+                json!({"agent": "explore", "prompt": "Look"}),
+                "Found it.",
+                is_error,
+            );
+        }
+    }
+
+    #[test]
+    fn a_running_subagent_with_one_call_says_one_call() {
+        let mut view = View::new();
+        view.verbosity = Verbosity::Verbose;
+        view.apply(&Event::ActionStarted {
+            turn: "t".into(),
+            call_id: "c".into(),
+            name: "task".into(),
+            input: json!({"agent": "explore", "prompt": "Look"}),
+        });
+        view.apply(&Event::ActionLog {
+            turn: "t".into(),
+            call_id: "c".into(),
+            text: "read a.rs".into(),
+        });
+        let lines = squash(&view.running_lines(80)).join("\n");
+        assert!(lines.contains("1 call ·"), "{lines}");
+    }
+
     fn assert_patch_parity(is_error: bool, output: &str) {
         let input =
             json!({"input":"*** Begin Patch\n*** Update File: main.rs\n-old\n+new\n*** End Patch"});
@@ -2599,7 +2711,11 @@ mod tests {
                 "▎ ✓ Explain it"
             ]
         );
-        assert!(view.plan().iter().all(|(_, s)| s == "completed"));
+        assert!(
+            view.plan()
+                .iter()
+                .all(|step| step.status == plan::Status::Completed)
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 
 use super::App;
 use super::tasks::Task;
-use super::theme::{accent, agent, dim, error, ok, theme, warn};
+use super::theme::{agent, dim, error, ok, theme, warn};
 use super::view::tokens;
 
 const WIDTH: u16 = 36;
@@ -119,16 +119,15 @@ impl App {
         let view = self.main_view_ref();
         let plan = view.plan();
         if !plan.is_empty() {
-            let done = plan.iter().filter(|(_, s)| s == "completed").count();
+            let done = plan
+                .iter()
+                .filter(|step| step.status == super::view::plan::Status::Completed)
+                .count();
             out.push(Line::default());
             out.push(heading(format!("PLAN {done}/{}", plan.len())));
-            for (step, status) in plan {
-                let (mark, style) = match status.as_str() {
-                    "completed" => ("✓ ", dim()),
-                    "in_progress" => ("● ", accent()),
-                    _ => ("○ ", ratatui::style::Style::new()),
-                };
-                out.push(Line::styled(format!("{mark}{step}"), style));
+            for step in plan {
+                let (text, style) = step.row();
+                out.push(Line::styled(text, style));
             }
         }
         let changes = view.changes();

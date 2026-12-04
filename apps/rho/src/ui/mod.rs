@@ -3456,6 +3456,13 @@ mod tests {
                 {"step": "Fix", "status": "in_progress"}
             ]}),
         });
+        app.view.apply(&Event::ActionResult {
+            turn: "t".into(),
+            call_id: "1".into(),
+            name: "update_plan".into(),
+            output: "Plan updated".into(),
+            is_error: false,
+        });
         let draw = |app: &mut App, width: u16| {
             let mut term = Terminal::new(TestBackend::new(width, 20)).unwrap();
             term.draw(|f| app.draw_screen(f)).unwrap();
