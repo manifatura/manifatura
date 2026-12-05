@@ -41,7 +41,7 @@ use crossterm::event::{
 use crossterm::{SynchronizedUpdate, execute, terminal};
 use manifatura::kit::{Answer, ApprovalEvent};
 use manifatura::skills::Skill;
-use manifatura::subagents::Progress;
+use manifatura::kit::task::Progress;
 use manifatura::tools::exec::{EXEC_TOOL, ExecEvent, STDIN_TOOL};
 use manifatura::{Abort, Effort, Event, Session, SessionId, SessionMeta};
 use ratatui::layout::{Position, Rect};
@@ -412,7 +412,7 @@ async fn subagent_calls(ready: &Prepared, parent: &SessionId) -> HashMap<String,
         };
         let call_id = entries.iter().find_map(|e| match &e.record {
             manifatura::Record::Custom { kind, data }
-                if kind == manifatura::subagents::CUSTOM_KIND =>
+                if kind == manifatura::kit::task::CUSTOM_KIND =>
             {
                 data["call_id"].as_str().map(str::to_owned)
             }
@@ -613,7 +613,7 @@ impl App {
                 name,
                 input,
                 ..
-            } if name == manifatura::subagents::TASK_TOOL => {
+            } if name == manifatura::kit::task::TASK_TOOL => {
                 let asked = ["description", "prompt"]
                     .iter()
                     .find_map(|key| input[key].as_str())
@@ -1745,7 +1745,7 @@ impl App {
         self.main_view().apply(&Event::ActionStarted {
             turn: DELEGATED.into(),
             call_id: DELEGATED.into(),
-            name: manifatura::subagents::TASK_TOOL.into(),
+            name: manifatura::kit::task::TASK_TOOL.into(),
             input: serde_json::json!({ "agent": agent, "description": task }),
         });
         let abort = Abort::new();
@@ -1787,7 +1787,7 @@ impl App {
         self.main_view().apply(&Event::ActionResult {
             turn: DELEGATED.into(),
             call_id: DELEGATED.into(),
-            name: manifatura::subagents::TASK_TOOL.into(),
+            name: manifatura::kit::task::TASK_TOOL.into(),
             output: report.output.clone(),
             is_error: report.is_error,
         });

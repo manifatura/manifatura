@@ -23,7 +23,8 @@ use manifatura::sandbox::Sandbox;
 use manifatura::skills::{AGENTS_DIR, SKILL_TOOL, SkillSet, Skills, SystemPromptExt, Visibility};
 use manifatura::snapshots::Snapshots;
 use manifatura::store::JsonlStore;
-use manifatura::subagents::{Definition, Progress, Subagent, Subagents};
+use manifatura::kit::agents::{Definition, keep_tools};
+use manifatura::kit::task::{Progress, Subagent, Task};
 use manifatura::tools::Local;
 use manifatura::tools::exec::{Exec, is_escalation};
 use manifatura::{
@@ -172,7 +173,7 @@ pub(crate) struct Prepared {
     /// The session whose turn last failed for want of room, even after a summary.
     pub(crate) overflowed: Overflowed,
     /// The subagents behind the `task` tool, which `/name task` also starts.
-    pub(crate) subagents: Subagents,
+    pub(crate) subagents: Task,
     /// What the running subagents do, event by event, for the screen to follow them.
     pub(crate) progress: Option<tokio::sync::mpsc::UnboundedReceiver<Progress>>,
     /// The files as each turn found them, for `/rewind`.
@@ -371,7 +372,7 @@ pub(crate) async fn prepare(
     let mut known: Vec<String> = tools.iter().map(|t| t.name().to_owned()).collect();
     known.extend(
         [
-            manifatura::subagents::TASK_TOOL,
+            manifatura::kit::task::TASK_TOOL,
             SKILL_TOOL,
             kit::SEARCH_TOOL,
             kit::CALL_TOOL,
@@ -706,7 +707,7 @@ pub(crate) struct PromptParts {
 /// guidelines of the tools it has, `AGENTS.md` unless it says not to, the skills when it can load them, and where
 /// and when it runs. The hooks are its parent's.
 fn subagent_agent(parent: Agent, definition: &Definition, parts: &PromptParts) -> Agent {
-    let agent = manifatura::subagents::keep_tools(parent, definition.tools.as_deref());
+    let agent = keep_tools(parent, definition.tools.as_deref());
     let tools = agent.tool_list().to_vec();
     let body = format!("{AGENT_PREAMBLE}\n\n{}", definition.body.trim());
     let mut prompt = SystemPrompt::new(body).tools(&tools);
@@ -730,7 +731,7 @@ fn subagents(
     parts: &PromptParts,
     known: &[String],
     problems: &mut Vec<String>,
-) -> Subagents {
+) -> Task {
     let mut agents = BTreeMap::new();
     for dir in [personal, project] {
         for (path, definition) in read_agents(dir, problems) {
@@ -769,7 +770,7 @@ fn subagents(
         };
         list.push(subagent);
     }
-    Subagents::new(list)
+    Task::new(list)
 }
 
 /// Adds the `rules` of the agent `name`'s definition at `path` to `policy`, for that agent only, leaving out
@@ -882,7 +883,7 @@ fn policy(
         policy = policy.tool_default(*tool, Decision::Allow);
     }
     // A session and its subagents share their "always" answers.
-    let policy = policy.session_tree(manifatura::subagents::root);
+    let policy = policy.session_tree(|cx| cx.root().to_string());
     let (everywhere, here) = (config_path.to_path_buf(), cwd.join(paths::LOCAL_CONFIG));
     Ok(policy
         .default(Decision::Ask)
@@ -1080,7 +1081,7 @@ mod tests {
             Definition::parse("---\nname: investigator\ndescription: Investigates.\n---\nBody.\n")
                 .unwrap();
         let mut with = tools.clone();
-        with.push(Subagents::new([Subagent::from_definition(def)]).tool());
+        with.push(Task::new([Subagent::from_definition(def)]).tool());
         let prompt = instructions(BASE, &with, &[], &SkillSet::default(), &cwd);
         assert!(
             prompt.contains("a table of what was affected")
@@ -1168,7 +1169,7 @@ mod tests {
         .unwrap();
         let reviewer =
             Definition::parse("---\nname: reviewer\ndescription: Inspect\n---\n").unwrap();
-        let subs = Subagents::new([Subagent::from_definition(reviewer)]);
+        let subs = Task::new([Subagent::from_definition(reviewer)]);
         let crawl = Tool::new("exa__crawl", "Crawls.")
             .run_json(json!({"type": "object"}), |_, _| async { Ok("crawled") })
             .with_remote_origin("exa", "crawl");

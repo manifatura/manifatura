@@ -71,9 +71,7 @@ impl Connections {
             let connected = connected.lock().unwrap();
             // A subagent's tools are a ceiling: refreshing a connection must not add tools its own tool list left
             // out.
-            let child = cx
-                .state::<usize>(manifatura::subagents::DEPTH_KEY)
-                .is_some();
+            let child = cx.lineage().is_some();
             let mut tools = BTreeMap::new();
             let mut guidance = String::new();
             for (name, server) in connected.iter() {
@@ -467,12 +465,9 @@ mod tests {
             .hooks(connections.hooks());
         let provider = ScriptedProvider::new().text("done");
         let runtime = Runtime::builder().provider(provider.clone()).build();
-        // A subagent's session is known by its depth, not by its id.
-        let child = runtime.session(&agent, SessionId::from("child"));
-        child
-            .set_state(manifatura::subagents::DEPTH_KEY, 1)
-            .await
-            .unwrap();
+        // A subagent's session is known by its lineage, not by its id.
+        let top = runtime.session(&agent, SessionId::from("top"));
+        let child = top.child(&agent).await.unwrap();
         child.prompt("Review").await.unwrap().wait().await.unwrap();
         let requests = provider.requests();
         assert!(requests[0].tools.is_empty());
