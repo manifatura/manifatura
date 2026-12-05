@@ -587,6 +587,16 @@ impl App {
         }
     }
 
+    /// A session that could not be opened or written to, in words: one another rho holds says what to do instead.
+    pub(super) fn session_error(error: &manifatura::Error) -> String {
+        match error {
+            manifatura::Error::Store(e) if e.is_conflict() => {
+                "this session is open in another rho: /new starts a fresh one, /sessions picks another".into()
+            }
+            error => error.to_string(),
+        }
+    }
+
     /// This session's view, whether it is shown or a subagent's is.
     pub(super) fn main_view(&mut self) -> &mut View {
         match &mut self.focused {
@@ -1740,7 +1750,7 @@ impl App {
                     let _ = turn.wait().await;
                 });
             }
-            Err(error) => self.view.notice(Level::Error, error.to_string()),
+            Err(error) => self.view.notice(Level::Error, Self::session_error(&error)),
         }
     }
 
@@ -2752,6 +2762,31 @@ mod tests {
         app.resync_commands().await;
         assert!(app.background.is_empty());
         assert!(app.view.take_committed().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_session_another_rho_holds_says_so() {
+        use manifatura::{Agent, Runtime, testing::ScriptedProvider};
+        let (mut app, dir) = ready_app("held").await;
+        let id = app.ready.as_ref().unwrap().id.clone();
+        // Another process's store, which takes the session first.
+        let other = Arc::new(manifatura::store::JsonlStore::new(dir.join("sessions")).unwrap());
+        let held = Runtime::builder()
+            .store(other)
+            .provider(ScriptedProvider::new())
+            .build()
+            .session(&Agent::new("other"), id.clone());
+        held.history().await.unwrap();
+
+        app.send("hello".into(), "hello".into()).await;
+        let shown = format!("{:?}", app.view.take_committed());
+        assert!(shown.contains("open in another rho"), "{shown}");
+
+        assert!(!app.show_session(id).await);
+        let shown = format!("{:?}", app.view.take_committed());
+        assert!(shown.contains("/new starts a fresh one"), "{shown}");
+        drop(held);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

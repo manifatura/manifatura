@@ -247,6 +247,10 @@ impl App {
                 self.switch(id);
                 true
             }
+            Err(error) if matches!(&error, manifatura::Error::Store(e) if e.is_conflict()) => {
+                self.view.notice(Level::Error, Self::session_error(&error));
+                false
+            }
             Err(error) => {
                 self.view
                     .notice(Level::Error, format!("Could not resume session: {error}"));
