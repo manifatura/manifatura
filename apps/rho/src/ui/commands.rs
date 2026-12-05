@@ -63,8 +63,8 @@ pub(super) const COMMANDS: &[Command] = &[
     ),
     Command::new(
         "/rewind",
-        "",
-        "go back to before a message: the code, the conversation or both",
+        "[undo]",
+        "go back to before a message: the code, the conversation or both; undo puts back the last rewind",
         Needs::Idle,
     ),
     Command::new(
@@ -269,7 +269,7 @@ impl App {
             self.view.notice(Level::Info, "still connecting");
             return;
         }
-        if needs == Needs::Idle && self.view.is_busy() {
+        if needs == Needs::Idle && (self.view.is_busy() || self.rewinding.is_some()) {
             self.view.notice(
                 Level::Info,
                 format!("{command} waits until the agent is done"),
@@ -292,6 +292,7 @@ impl App {
             "/rules" => self.show_rules(),
             "/new" => self.new_session(),
             "/sessions" => self.open_sessions().await,
+            "/rewind" if argument == "undo" => self.undo_rewind(),
             "/rewind" => self.open_rewind().await,
             "/mcp" => self.open_mcp(argument),
             "/skills" => self.open_skills(),
@@ -586,10 +587,12 @@ impl App {
             Err(error) => self
                 .view
                 .notice(Level::Error, format!("could not read the session: {error}")),
-            Ok(points) if points.is_empty() => {
+            Ok(points) if points.is_empty() && self.undo.is_none() => {
                 self.view.notice(Level::Info, "nothing to go back to yet")
             }
-            Ok(points) => self.modal = Some(Modal::Rewind(Rewind::new(points))),
+            Ok(points) => {
+                self.modal = Some(Modal::Rewind(Rewind::new(points).undo(self.undo.is_some())))
+            }
         }
     }
 

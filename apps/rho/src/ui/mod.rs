@@ -12,6 +12,7 @@ mod listing;
 pub(crate) mod logs;
 mod mcp;
 mod models;
+mod ops;
 mod palette;
 mod rewind;
 mod row;
@@ -39,9 +40,9 @@ use crossterm::event::{
     PushKeyboardEnhancementFlags,
 };
 use crossterm::{SynchronizedUpdate, execute, terminal};
+use manifatura::kit::task::Progress;
 use manifatura::kit::{Answer, ApprovalEvent};
 use manifatura::skills::Skill;
-use manifatura::kit::task::Progress;
 use manifatura::tools::exec::{EXEC_TOOL, ExecEvent, STDIN_TOOL};
 use manifatura::{Abort, Effort, Event, Session, SessionId, SessionMeta};
 use ratatui::layout::{Position, Rect};
@@ -197,6 +198,10 @@ struct App {
     focused: Option<Focused>,
     /// The agents strip's selected row, while ↓ has it.
     strip: Option<usize>,
+    /// A rewind under way, which holds back messages and commands until it reports.
+    rewinding: Option<rewind::Rewinding>,
+    /// Where the last rewind started from, for `/rewind undo`. Kept for this run only.
+    undo: Option<ops::Target>,
     /// The task panel's rows' screen lines, and the footer's tasks label, for clicks.
     task_rows: Vec<(Rect, usize)>,
     tasks_button: Option<Rect>,
@@ -310,6 +315,7 @@ async fn screen(
             }
             let preparing = loading.is_some();
             let signing_in = app.login.is_some();
+            let rewinding = app.rewinding.is_some();
             tokio::select! {
                 _ = tokio::time::sleep_until(next_frame), if !draw => continue,
                 result = async { app.login.as_mut().expect("checked").await }, if signing_in => {
@@ -352,6 +358,9 @@ async fn screen(
                 loaded = async { loading.as_mut().expect("checked").await }, if preparing => {
                     loading = None;
                     app.ready(loaded??).await?;
+                }
+                report = async { app.rewinding.as_mut().expect("checked").finished().await }, if rewinding => {
+                    app.rewound(report).await;
                 }
                 _ = ticker.tick(), if app.ticking() => app.tick += 1,
             }
@@ -521,6 +530,8 @@ impl App {
             asked: HashMap::new(),
             focused: None,
             strip: None,
+            rewinding: None,
+            undo: None,
             task_rows: Vec::new(),
             tasks_button: None,
             context: None,
@@ -782,7 +793,7 @@ impl App {
         if let Some(point) = last
             .filter(|p| self.viewing().is_none() && self.text().is_empty() && p.text != typed(WAKE))
         {
-            self.rewind_to(point, Restore::Conversation).await;
+            self.rewind_to(point, Restore::Conversation);
         }
         self.main_view().notice(
             Level::Warn,
@@ -958,7 +969,11 @@ impl App {
                 Some(Outcome::Cancel) => self.modal = None,
                 Some(Outcome::Go(point, restore)) => {
                     self.modal = None;
-                    self.rewind_to(point, restore).await;
+                    self.rewind_to(point, restore);
+                }
+                Some(Outcome::Undo) => {
+                    self.modal = None;
+                    self.undo_rewind();
                 }
                 None => {}
             },
@@ -1673,6 +1688,13 @@ impl App {
                     format!("{agent} has finished; Esc goes back to the session to carry on there"),
                 ),
             }
+            return;
+        }
+        if self.rewinding.is_some() {
+            self.view.notice(
+                Level::Info,
+                "a rewind is under way; send this once it reports",
+            );
             return;
         }
         if let Some((agent, _, _)) = &self.exploring {
@@ -3492,7 +3514,7 @@ mod tests {
             .map(|c| c.text)
             .collect()
         };
-        assert_eq!(names("/re"), ["/rewind"]);
+        assert_eq!(names("/re"), ["/rewind "]);
         assert_eq!(names("/s"), ["/sessions", "/status", "/skills", "/sidebar"]);
         assert_eq!(names("/theme l"), ["/theme light"]);
         assert_eq!(
