@@ -1849,7 +1849,15 @@ impl App {
     /// config.
     async fn use_model(&mut self, model: String, effort: Option<Effort>) {
         let Some(ready) = &self.ready else { return };
-        if model != self.model
+        // A session with nothing in it yet records the choice with its first message (`pin`), so choosing alone
+        // stores nothing.
+        let started = ready
+            .session()
+            .entries()
+            .await
+            .map_or(true, |entries| !entries.is_empty());
+        if started
+            && model != self.model
             && let Err(error) = ready.session().set_model(model.clone()).await
         {
             self.view
@@ -1858,11 +1866,14 @@ impl App {
         }
         self.model = model;
         if let Some(effort) = effort.filter(|e| Some(*e) != self.effort) {
-            match ready.session().set_reasoning(effort).await {
-                Ok(()) => self.effort = Some(effort),
-                Err(error) => self
-                    .view
-                    .notice(Level::Error, format!("could not set the effort: {error}")),
+            match started {
+                true => match ready.session().set_reasoning(effort).await {
+                    Ok(()) => self.effort = Some(effort),
+                    Err(error) => self
+                        .view
+                        .notice(Level::Error, format!("could not set the effort: {error}")),
+                },
+                false => self.effort = Some(effort),
             }
         }
         self.start_with = (Some(self.model.clone()), self.effort);
@@ -2777,7 +2788,7 @@ mod tests {
             .provider(ScriptedProvider::new())
             .build()
             .session(&Agent::new("other"), id.clone());
-        held.history().await.unwrap();
+        held.set_label("theirs").await.unwrap();
 
         app.send("hello".into(), "hello".into()).await;
         let shown = format!("{:?}", app.view.take_committed());
@@ -2787,6 +2798,31 @@ mod tests {
         let shown = format!("{:?}", app.view.take_committed());
         assert!(shown.contains("/new starts a fresh one"), "{shown}");
         drop(held);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_model_chosen_before_anything_is_sent_is_recorded_with_the_first_message() {
+        use manifatura::Store;
+        let (mut app, dir) = ready_app("choose-first").await;
+        let store = app.ready.as_ref().unwrap().store.clone();
+        app.use_model("other-model".into(), None).await;
+        assert_eq!(app.model, "other-model");
+        assert!(
+            store.list().await.unwrap().is_empty(),
+            "choosing stores nothing"
+        );
+
+        app.prompt("hello".into()).await;
+        let id = app.ready.as_ref().unwrap().id.clone();
+        let entries = store.load(&id).await.unwrap();
+        assert!(
+            entries.iter().any(|e| matches!(
+                &e.record,
+                manifatura::Record::ModelChange { model: Some(m), .. } if m == "other-model"
+            )),
+            "{entries:?}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
