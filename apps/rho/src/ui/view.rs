@@ -1367,6 +1367,9 @@ pub(crate) struct View {
     update: bool,
     opened: bool,
     streamed_text: bool,
+    /// Joined partway through a message ([`Self::follow`]): its deltas so far were missed, so the rest are
+    /// dropped and the message shows whole once it is stored.
+    joined: bool,
     /// The latest plan's steps and their status, and the files changed in the session, with lines added and
     /// removed.
     plan: Vec<plan::Step>,
@@ -1397,6 +1400,7 @@ impl View {
             update: false,
             opened: false,
             streamed_text: false,
+            joined: false,
             plan: Vec::new(),
             changes: BTreeMap::new(),
             cleared: false,
@@ -1531,6 +1535,7 @@ impl View {
             Activity::Running
         };
         self.since = Some(Instant::now());
+        self.joined = true;
     }
 
     /// Whether the scrollback is to be wiped, once.
@@ -1898,6 +1903,7 @@ impl View {
             Event::MessageStarted { phase, .. } => {
                 // The message before it ends here; this one is an update or the answer.
                 self.finish_reply();
+                self.joined = false;
                 self.update = *phase == Some(Phase::Commentary);
             }
             Event::ReasoningDelta { text, .. } => {
@@ -1905,6 +1911,7 @@ impl View {
                 self.reasoning.push_str(text);
                 self.activity = Activity::Thinking;
             }
+            Event::TextDelta { .. } if self.joined => self.activity = Activity::Generating,
             Event::TextDelta { text, .. } => {
                 // The reasoning is over once the answer starts.
                 self.collapse_reasoning();
@@ -1916,7 +1923,7 @@ impl View {
             Event::MessageAppended { message, .. } if message.role == Role::Assistant => {
                 self.finish_reply();
                 // If nothing streamed, render the stored text with its original boundaries.
-                if !self.streamed_text {
+                if !self.streamed_text || std::mem::take(&mut self.joined) {
                     for content in &message.content {
                         if let Content::Text { text, phase } = content {
                             self.push_reply(text, *phase);
@@ -3377,5 +3384,46 @@ mod tests {
             "{full:?}"
         );
         assert!(full.iter().any(|l| l.contains("All pass.")), "{full:?}");
+    }
+
+    #[test]
+    fn a_message_joined_partway_shows_whole_once_stored() {
+        let text = |t: &str| Content::Text {
+            text: t.into(),
+            phase: None,
+        };
+        let mut view = View::new();
+        view.follow(&[Message::new(Role::User, vec![text("hi")])]);
+        // The message's first deltas went by before the screen joined.
+        view.apply(&Event::TextDelta {
+            turn: "t".into(),
+            text: "…and the end".into(),
+        });
+        assert!(view.is_busy());
+        view.apply(&Event::MessageAppended {
+            turn: "t".into(),
+            message: Message::new(Role::Assistant, vec![text("The start, and the end")]),
+            usage: None,
+        });
+        let shown = format!("{:?}", view.take_committed());
+        assert!(shown.contains("The start, and the end"), "{shown}");
+        assert!(!shown.contains("…and the end"), "{shown}");
+
+        // The next message streams as usual.
+        view.apply(&Event::MessageStarted {
+            turn: "t".into(),
+            phase: None,
+        });
+        view.apply(&Event::TextDelta {
+            turn: "t".into(),
+            text: "Streamed whole.".into(),
+        });
+        view.apply(&Event::MessageAppended {
+            turn: "t".into(),
+            message: Message::new(Role::Assistant, vec![text("Streamed whole.")]),
+            usage: None,
+        });
+        let shown = format!("{:?}", view.take_committed());
+        assert_eq!(shown.matches("Streamed whole.").count(), 1, "{shown}");
     }
 }

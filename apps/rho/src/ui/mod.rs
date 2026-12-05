@@ -332,11 +332,7 @@ async fn screen(
                     }
                     None => return Ok(()),
                 },
-                event = next(&mut app.events) => match event {
-                    Ok(event) => app.event(event).await,
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => app.events = None,
-                },
+                event = next(&mut app.events) => app.session_event(event).await,
                 event = next(&mut app.approvals) => match event {
                     Ok(event) => app.approval(event),
                     Err(broadcast::error::RecvError::Lagged(_)) => app.resync_approvals(),
@@ -344,7 +340,7 @@ async fn screen(
                 },
                 event = next(&mut app.commands) => match event {
                     Ok(event) => app.command_event(event).await,
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => app.resync_commands().await,
                     Err(broadcast::error::RecvError::Closed) => app.commands = None,
                 },
                 Some(explored) = recv_explored(&mut app.exploring) => app.explored(explored).await,
@@ -612,6 +608,15 @@ impl App {
     pub(super) fn panes_mut(&mut self) -> impl Iterator<Item = &mut Transcript> {
         std::iter::once(&mut self.transcript)
             .chain(self.focused.as_mut().map(|f| &mut f.transcript))
+    }
+
+    /// What the session's receiver gave: an event, word that some were missed, or its end.
+    async fn session_event(&mut self, received: Result<Event, broadcast::error::RecvError>) {
+        match received {
+            Ok(event) => self.event(event).await,
+            Err(broadcast::error::RecvError::Lagged(_)) => self.resync_events().await,
+            Err(broadcast::error::RecvError::Closed) => self.events = None,
+        }
     }
 
     /// A session event: to the transcript, and the context meter.
@@ -1941,6 +1946,46 @@ impl App {
         }
     }
 
+    /// After the screen fell behind the session's events and missed some: the conversation read again from the
+    /// session, and a turn still running followed from where it is.
+    pub(super) async fn resync_events(&mut self) {
+        let Some(ready) = &self.ready else { return };
+        let session = ready.session();
+        let history = match session.history_so_far().await {
+            Ok(history) => history,
+            Err(error) => {
+                self.main_view().notice(
+                    Level::Warn,
+                    format!(
+                        "missed some of the session's events, and could not read it again: {error}"
+                    ),
+                );
+                return;
+            }
+        };
+        let entries = session.entries().await;
+        let running = session.is_running();
+        let shown = match &mut self.focused {
+            Some(focused) => &mut focused.session,
+            None => &mut self.view,
+        };
+        let mut view = View::new();
+        view.verbosity = shown.verbosity;
+        view.clear();
+        restore_view(&mut view, ready, &ready.id, entries, &history).await;
+        if running {
+            view.follow(&history);
+        } else {
+            // Its end was among the events missed.
+            self.abort = None;
+        }
+        *shown = view;
+        self.main_view().notice(
+            Level::Info,
+            "the screen fell behind the session: its conversation was read again",
+        );
+    }
+
     /// Draws this session's conversation again, the scrollback wiped first; `false` when it could not be read.
     async fn redraw(&mut self) -> bool {
         let Some(ready) = &self.ready else {
@@ -2654,6 +2699,60 @@ mod tests {
             input,
         };
         manifatura::kit::Request::new(SessionId::from("s"), call)
+    }
+
+    #[tokio::test]
+    async fn a_screen_that_falls_behind_reads_the_session_again() {
+        use manifatura::{Runtime, testing::ScriptedProvider};
+        let (dir, store) = temp_workspace("resync");
+        let mut app = App::new(dir.clone(), &test_options());
+        let mut ready = prepare(&dir, store.clone(), test_options(), vec![], unused_key()).await;
+        ready.runtime = Runtime::builder()
+            .store(store.clone())
+            .env(ready.env.clone())
+            .provider(ScriptedProvider::new().text("the whole answer"))
+            .build();
+        // Only the conversation calls the scripted provider, not the background titler.
+        app.named.insert(ready.id.clone());
+        app.ready(ready).await.unwrap();
+        app.view.take_committed();
+        app.background.insert(7);
+
+        app.send("hello".into(), "hello".into()).await;
+        app.view.apply(&Event::TurnStarted { turn: "t".into() });
+        assert!(app.view.is_busy() && app.abort.is_some());
+        // The turn runs to its end while the screen reads none of it, through a receiver too small to keep up.
+        let (tx, rx) = broadcast::channel(2);
+        app.events = Some(rx);
+        let session = app.ready.as_ref().unwrap().session();
+        tokio::time::timeout(Duration::from_secs(10), session.history())
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 0..3 {
+            tx.send(Event::TurnStarted { turn: "t".into() }).unwrap();
+        }
+        let received = app.events.as_mut().unwrap().recv().await;
+        assert!(matches!(
+            received,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+        app.session_event(received).await;
+
+        assert!(!app.view.is_busy(), "the turn's end was among the missed");
+        assert!(app.abort.is_none());
+        let shown = format!("{:?}", app.view.take_committed());
+        assert!(
+            shown.contains("hello") && shown.contains("the whole answer"),
+            "{shown}"
+        );
+        assert!(shown.contains("read again"), "{shown}");
+
+        // The commands' receiver falls behind too: a command exec no longer keeps is dropped, with no notice.
+        app.resync_commands().await;
+        assert!(app.background.is_empty());
+        assert!(app.view.take_committed().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     async fn app_with_background_command() -> (App, PathBuf) {

@@ -193,6 +193,30 @@ impl App {
         }
     }
 
+    /// After the screen fell behind the commands' events: the exits missed, shown as they would have been, and
+    /// the commands exec no longer keeps dropped. Which commands run in the background comes from the session's
+    /// events, not these.
+    pub(super) async fn resync_commands(&mut self) {
+        let Some(ready) = &self.ready else { return };
+        let session = ready.id.clone();
+        let exited: Vec<(u32, i32)> = ready
+            .exec
+            .processes(&session)
+            .into_iter()
+            .filter(|p| self.background.contains(&p.id))
+            .filter_map(|p| Some((p.id, p.exit?)))
+            .collect();
+        self.forget_finished();
+        for (id, code) in exited {
+            self.command_event(ExecEvent::Exited {
+                session: session.clone(),
+                id,
+                code,
+            })
+            .await;
+        }
+    }
+
     /// Whether an exit in the background starts a turn: only when nothing runs and nobody is being asked.
     fn wakes(&self) -> bool {
         self.ready.is_some()
