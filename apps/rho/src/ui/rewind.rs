@@ -63,7 +63,7 @@ impl App {
         self.start_rewind(target, format!("rewound to before: {first}"), text);
     }
 
-    /// `/rewind undo`, or the picker's first row: back to where the last rewind started.
+    /// The rewind picker's first row: back to where the last rewind started.
     pub(super) fn undo_rewind(&mut self) {
         match self.undo.clone() {
             Some(target) => self.start_rewind(target, "last rewind undone".into(), None),
@@ -150,7 +150,7 @@ impl App {
                 if report.files.is_some() || report.branched {
                     self.view.notice(
                         Level::Warn,
-                        "the rewind stopped partway: /rewind undo puts back what it changed",
+                        "the rewind stopped partway: its undo, first in /rewind, puts back what it changed",
                     );
                 }
             }

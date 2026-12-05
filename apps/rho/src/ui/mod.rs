@@ -200,7 +200,7 @@ struct App {
     strip: Option<usize>,
     /// A rewind under way, which holds back messages and commands until it reports.
     rewinding: Option<rewind::Rewinding>,
-    /// Where the last rewind started from, for `/rewind undo`. Kept for this run only.
+    /// Where the last rewind started from, for the rewind picker's undo row. Kept for this run only.
     undo: Option<ops::Target>,
     /// The task panel's rows' screen lines, and the footer's tasks label, for clicks.
     task_rows: Vec<(Rect, usize)>,
@@ -3648,7 +3648,7 @@ mod tests {
             .map(|c| c.text)
             .collect()
         };
-        assert_eq!(names("/re"), ["/rewind "]);
+        assert_eq!(names("/re"), ["/rewind"]);
         assert_eq!(names("/s"), ["/sessions", "/status", "/skills", "/sidebar"]);
         assert_eq!(names("/theme l"), ["/theme light"]);
         assert_eq!(

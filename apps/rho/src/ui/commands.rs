@@ -63,8 +63,8 @@ pub(super) const COMMANDS: &[Command] = &[
     ),
     Command::new(
         "/rewind",
-        "[undo]",
-        "go back to before a message: the code, the conversation or both; undo puts back the last rewind",
+        "",
+        "go back to before a message: the code, the conversation or both",
         Needs::Idle,
     ),
     Command::new(
@@ -292,7 +292,6 @@ impl App {
             "/rules" => self.show_rules(),
             "/new" => self.new_session(),
             "/sessions" => self.open_sessions().await,
-            "/rewind" if argument == "undo" => self.undo_rewind(),
             "/rewind" => self.open_rewind().await,
             "/mcp" => self.open_mcp(argument),
             "/skills" => self.open_skills(),
