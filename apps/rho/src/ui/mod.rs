@@ -1849,13 +1849,13 @@ impl App {
     /// config.
     async fn use_model(&mut self, model: String, effort: Option<Effort>) {
         let Some(ready) = &self.ready else { return };
-        // A session with nothing in it yet records the choice with its first message (`pin`), so choosing alone
-        // stores nothing.
-        let started = ready
-            .session()
-            .entries()
-            .await
-            .map_or(true, |entries| !entries.is_empty());
+        // A session no message was sent in records the choice with its first one (`pin`): only sending stores a
+        // session, so choosing alone stores nothing.
+        let started = ready.session().entries().await.map_or(true, |entries| {
+            entries
+                .iter()
+                .any(|e| matches!(e.record, manifatura::Record::Message { .. }))
+        });
         if started
             && model != self.model
             && let Err(error) = ready.session().set_model(model.clone()).await
@@ -2806,20 +2806,44 @@ mod tests {
         use manifatura::Store;
         let (mut app, dir) = ready_app("choose-first").await;
         let store = app.ready.as_ref().unwrap().store.clone();
-        app.use_model("other-model".into(), None).await;
+        // A session read before anything is sent may have its header stored: that does not count as sent.
+        app.ready
+            .as_ref()
+            .unwrap()
+            .session()
+            .history()
+            .await
+            .unwrap();
+        app.use_model("other-model".into(), Some(Effort::High))
+            .await;
         assert_eq!(app.model, "other-model");
+        let id = app.ready.as_ref().unwrap().id.clone();
         assert!(
-            store.list().await.unwrap().is_empty(),
-            "choosing stores nothing"
+            store
+                .load(&id)
+                .await
+                .unwrap()
+                .iter()
+                .all(|e| !matches!(e.record, manifatura::Record::ModelChange { .. })),
+            "choosing records nothing"
         );
 
         app.prompt("hello".into()).await;
-        let id = app.ready.as_ref().unwrap().id.clone();
         let entries = store.load(&id).await.unwrap();
         assert!(
             entries.iter().any(|e| matches!(
                 &e.record,
                 manifatura::Record::ModelChange { model: Some(m), .. } if m == "other-model"
+            )),
+            "{entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| matches!(
+                &e.record,
+                manifatura::Record::ModelChange {
+                    reasoning: Some(Effort::High),
+                    ..
+                }
             )),
             "{entries:?}"
         );
