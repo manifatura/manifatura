@@ -200,7 +200,8 @@ struct App {
     strip: Option<usize>,
     /// A rewind under way, which holds back messages and commands until it reports.
     rewinding: Option<rewind::Rewinding>,
-    /// Where the last rewind started from, for the rewind picker's undo row: the session's last rewind record.
+    /// Where the last rewind started from, for the rewind picker's undo row: the session's last rewind record, until
+    /// a message is sent after it.
     undo: Option<ops::Target>,
     /// The task panel's rows' screen lines, and the footer's tasks label, for clicks.
     task_rows: Vec<(Rect, usize)>,
@@ -1726,9 +1727,12 @@ impl App {
         if self.view.is_busy() {
             // Sent while the agent works: it reads it before its next step.
             match ready.session().steer(text) {
-                true => self
-                    .view
-                    .push(Item::User(format!("{shown}  (sent while working)"))),
+                true => {
+                    // A message sent after a rewind is where its undo ends.
+                    self.undo = None;
+                    self.view
+                        .push(Item::User(format!("{shown}  (sent while working)")));
+                }
                 false => self
                     .view
                     .notice(Level::Warn, "could not send that while the agent works"),
@@ -1746,6 +1750,8 @@ impl App {
         let Some(ready) = &self.ready else { return };
         match ready.session().prompt(text).await {
             Ok(turn) => {
+                // A message sent after a rewind is where its undo ends.
+                self.undo = None;
                 self.abort = Some(turn.abort_handle());
                 // The screen follows the session's events; the turn's own result adds nothing to them.
                 tokio::spawn(async move {
@@ -2921,7 +2927,7 @@ mod tests {
 
         app.new_session();
         assert!(app.undo.is_none(), "a new session has no rewind to undo");
-        assert!(app.show_session(id).await);
+        assert!(app.show_session(id.clone()).await);
         assert_eq!(
             app.undo,
             Some(ops::Target {
@@ -2931,6 +2937,18 @@ mod tests {
         );
         let shown = format!("{:?}", app.view.take_committed());
         assert!(shown.contains("stopped partway"), "{shown}");
+
+        // A message sent after it ends its undo, now and once the session is opened again.
+        app.prompt("next".into()).await;
+        assert!(app.undo.is_none());
+        let session = app.ready.as_ref().unwrap().session();
+        let _ = tokio::time::timeout(Duration::from_secs(10), session.history()).await;
+        drop(session);
+        app.new_session();
+        assert!(app.show_session(id).await);
+        assert!(app.undo.is_none());
+        let shown = format!("{:?}", app.view.take_committed());
+        assert!(!shown.contains("stopped partway"), "{shown}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

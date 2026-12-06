@@ -82,6 +82,8 @@ pub(crate) struct Last {
     branched: bool,
     /// Whether anything joined the conversation after it.
     moved_on: bool,
+    /// Whether a message was sent after it, which ends its undo.
+    pub(crate) sent_after: bool,
 }
 
 /// The last rewind recorded in `entries`, in the order they were written: an undo can leave it off the current
@@ -101,6 +103,9 @@ pub(crate) fn last(entries: &[Entry]) -> Option<Last> {
             .iter()
             .any(|e| matches!(e.record, Record::Branch { .. })),
         moved_on: after.iter().any(|e| !e.record.is_meta()),
+        sent_after: after.iter().any(|e| {
+            matches!(&e.record, Record::Message { message } if message.role == manifatura::Role::User)
+        }),
     })
 }
 
@@ -474,7 +479,7 @@ mod tests {
             assert_eq!(report.error, None, "{name}");
 
             let (last, unfinished) = ws.restart().await;
-            assert!(!unfinished, "{name}");
+            assert!(!unfinished && !last.sent_after, "{name}");
             let undone = rewind(&ws.handles, &last.undo).await;
             assert_eq!(undone.error, None, "{name}");
             assert_eq!(ws.read(), "three", "{name}");
@@ -484,6 +489,18 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_after_a_rewind_is_seen_after_a_restart() {
+        let mut ws = Ws::new("sent-after").await;
+        let target = Target::before(&ws.second().await, Restore::Both).unwrap();
+        assert_eq!(rewind(&ws.handles, &target).await.error, None);
+        // Whether the model answers or not: the message is sent.
+        let turn = ws.handles.session.prompt("again").await.unwrap();
+        let _ = turn.wait().await;
+        let (last, _) = ws.restart().await;
+        assert!(last.sent_after);
     }
 
     #[tokio::test]

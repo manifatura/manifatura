@@ -83,7 +83,7 @@ For servers that support OAuth Client ID Metadata Documents (CIMD), set `client_
   conversation, or both. A conversation that goes back leaves the screen at that message, with the message back in
   the composer to edit. Before it changes anything, rho snapshots the files and records in the session where the
   conversation is, so the first row of `/rewind` undoes the last rewind, putting back what it changed, even one that
-  stopped partway. That holds after a restart too: opening a session whose last rewind rho was closed in the middle
+  stopped partway, until you send a message. That holds after a restart too: opening a session whose last rewind rho was closed in the middle
   of says so. It waits while subagents run, and while background commands run when the files go back.
 - **One rho per session**: a session open in another rho is not written to; rho says so and suggests `/new` or
   `/sessions`. When the screen falls behind a busy session, it reads the conversation again instead of skipping
