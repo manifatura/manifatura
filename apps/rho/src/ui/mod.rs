@@ -2776,6 +2776,132 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A model that calls `read` on its first step, and on its second waits for `gate` before it answers.
+    #[derive(Clone)]
+    struct Gated {
+        steps: Arc<std::sync::atomic::AtomicUsize>,
+        gate: Arc<tokio::sync::Notify>,
+    }
+
+    impl manifatura::Provider for Gated {
+        fn stream(
+            &self,
+            _: manifatura::ModelRequest,
+            _: manifatura::Abort,
+        ) -> manifatura::BoxStream<'static, manifatura::StreamEvent> {
+            use futures_util::StreamExt;
+            use manifatura::{Content, Message, Response, Role, StopReason, StreamEvent, Usage};
+            let step = self.steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let gate = self.gate.clone();
+            let done = |content, stop| {
+                StreamEvent::Done(Response {
+                    message: Message::new(Role::Assistant, content),
+                    stop,
+                    usage: Usage::default(),
+                })
+            };
+            if step == 0 {
+                let call = Content::ToolCall {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({"path": "f.txt"}),
+                };
+                return futures_util::stream::iter([done(vec![call], StopReason::ToolUse)]).boxed();
+            }
+            futures_util::stream::once(async move { gate.notified().await })
+                .flat_map(move |()| {
+                    futures_util::stream::iter([
+                        StreamEvent::MessageStarted { phase: None },
+                        StreamEvent::TextDelta("the end".into()),
+                        done(vec![Content::text("the end")], StopReason::Stop),
+                    ])
+                })
+                .boxed()
+        }
+
+        fn default_model(&self) -> Option<String> {
+            Some("gated".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_screen_that_falls_behind_during_a_turn_shows_each_message_once() {
+        use manifatura::Runtime;
+        let (dir, store) = temp_workspace("resync-running");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f.txt"), "contents").unwrap();
+        let provider = Gated {
+            steps: Arc::default(),
+            gate: Arc::default(),
+        };
+        let mut app = App::new(dir.clone(), &test_options());
+        let mut ready = prepare(&dir, store.clone(), test_options(), vec![], unused_key()).await;
+        ready.runtime = Runtime::builder()
+            .store(store.clone())
+            .env(ready.env.clone())
+            .provider(provider.clone())
+            .build();
+        app.named.insert(ready.id.clone());
+        app.ready(ready).await.unwrap();
+        app.view.take_committed();
+
+        app.send("hello".into(), "hello".into()).await;
+        // The turn read the file and waits on its second step, while the screen read none of its events.
+        while provider.steps.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut real = app.events.take().unwrap();
+        let mut sent = Vec::new();
+        while let Ok(event) = real.try_recv() {
+            sent.push(event);
+        }
+        assert!(
+            sent.iter().any(|e| matches!(e, Event::ActionResult { .. })),
+            "{sent:?}"
+        );
+        // A receiver too small to keep up: what it kept is already stored.
+        let (tx, rx) = broadcast::channel(4);
+        app.events = Some(rx);
+        for event in sent {
+            tx.send(event).unwrap();
+        }
+        let received = app.events.as_mut().unwrap().recv().await;
+        assert!(matches!(
+            received,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+        app.session_event(received).await;
+        assert!(
+            app.view.is_busy() && app.abort.is_some(),
+            "the turn runs on"
+        );
+
+        // The events it kept, and the turn's newer ones as they come.
+        provider.gate.notify_one();
+        loop {
+            while let Ok(event) = real.try_recv() {
+                tx.send(event).unwrap();
+            }
+            match tokio::time::timeout(
+                Duration::from_millis(50),
+                app.events.as_mut().unwrap().recv(),
+            )
+            .await
+            {
+                Ok(received) => app.session_event(received).await,
+                Err(_) if !app.view.is_busy() => break,
+                Err(_) => {}
+            }
+        }
+
+        assert!(app.abort.is_none(), "the turn ended");
+        let shown = format!("{:?}", app.view.take_committed());
+        assert_eq!(shown.matches("the end").count(), 1, "{shown}");
+        assert_eq!(shown.matches("f.txt").count(), 1, "{shown}");
+        assert_eq!(shown.matches("hello").count(), 1, "{shown}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_session_another_rho_holds_says_so() {
         use manifatura::{Agent, Runtime, testing::ScriptedProvider};

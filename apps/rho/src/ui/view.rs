@@ -1370,6 +1370,8 @@ pub(crate) struct View {
     /// Joined partway through a message ([`Self::follow`]): its deltas so far were missed, so the rest are
     /// dropped and the message shows whole once it is stored.
     joined: bool,
+    /// What the conversation read on joining already holds, while events it holds may still arrive.
+    replay: Option<Replay>,
     /// The latest plan's steps and their status, and the files changed in the session, with lines added and
     /// removed.
     plan: Vec<plan::Step>,
@@ -1383,6 +1385,47 @@ pub(crate) struct View {
     pub(crate) verbosity: Verbosity,
     /// Whether this turn showed a plan, which the transcript keeps as one block, brought up to date.
     planned: bool,
+}
+
+/// The conversation as read on joining a turn under way: its assistant messages since the last prompt, and its
+/// calls, started and answered.
+struct Replay {
+    messages: Vec<Message>,
+    next: usize,
+    called: std::collections::HashSet<String>,
+    answered: std::collections::HashSet<String>,
+}
+
+impl Replay {
+    fn new(messages: &[Message]) -> Self {
+        let start = messages
+            .iter()
+            .rposition(|m| m.role == Role::User)
+            .map_or(0, |i| i + 1);
+        let mut called = std::collections::HashSet::new();
+        let mut answered = std::collections::HashSet::new();
+        for content in messages.iter().flat_map(|m| &m.content) {
+            match content {
+                Content::ToolCall { id, .. } => {
+                    called.insert(id.clone());
+                }
+                Content::ToolResult { call_id, .. } => {
+                    answered.insert(call_id.clone());
+                }
+                _ => {}
+            }
+        }
+        Self {
+            messages: messages[start..]
+                .iter()
+                .filter(|m| m.role == Role::Assistant)
+                .cloned()
+                .collect(),
+            next: 0,
+            called,
+            answered,
+        }
+    }
 }
 
 impl View {
@@ -1401,6 +1444,7 @@ impl View {
             opened: false,
             streamed_text: false,
             joined: false,
+            replay: None,
             plan: Vec::new(),
             changes: BTreeMap::new(),
             cleared: false,
@@ -1536,6 +1580,45 @@ impl View {
         };
         self.since = Some(Instant::now());
         self.joined = true;
+        self.replay = Some(Replay::new(messages));
+    }
+
+    /// Whether `event` is one the conversation read on joining already showed. Events come in the order their
+    /// records were stored, so the first one it doesn't hold ends the replay: all after it are new.
+    fn replayed(&mut self, event: &Event) -> bool {
+        let Some(replay) = &mut self.replay else {
+            return false;
+        };
+        let held = match event {
+            Event::MessageAppended { message, .. } if message.role == Role::Assistant => {
+                match replay.messages[replay.next..]
+                    .iter()
+                    .position(|m| m == message)
+                {
+                    Some(i) => {
+                        replay.next += i + 1;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            Event::ActionStarted { call_id, .. } => replay.called.contains(call_id),
+            Event::ActionResult { call_id, .. } => replay.answered.contains(call_id),
+            // About a call it holds the result of: it is already shown.
+            Event::ActionLog { call_id, .. } => return replay.answered.contains(call_id),
+            // A message starting may be one it holds: its text shows once it is stored, as when joined.
+            Event::MessageStarted { phase, .. } => {
+                self.update = *phase == Some(Phase::Commentary);
+                return true;
+            }
+            Event::ReasoningDelta { .. } => return true,
+            Event::TurnCompleted { .. } => false,
+            _ => return false,
+        };
+        if !held {
+            self.replay = None;
+        }
+        held
     }
 
     /// Whether the scrollback is to be wiped, once.
@@ -1889,6 +1972,9 @@ impl View {
     }
 
     pub(crate) fn apply(&mut self, event: &Event) {
+        if self.replayed(event) {
+            return;
+        }
         match event {
             Event::TurnStarted { .. } => {
                 self.activity = Activity::Thinking;
@@ -3425,5 +3511,87 @@ mod tests {
         });
         let shown = format!("{:?}", view.take_committed());
         assert_eq!(shown.matches("Streamed whole.").count(), 1, "{shown}");
+    }
+
+    #[test]
+    fn events_the_joined_conversation_holds_show_nothing_more() {
+        let text = |t: &str| Content::Text {
+            text: t.into(),
+            phase: None,
+        };
+        let turn = || "t".to_string();
+        let call = Content::ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            input: serde_json::json!({"path": "f.txt"}),
+        };
+        let first = Message::new(Role::Assistant, vec![text("Reading it."), call.clone()]);
+        let held = [
+            Message::new(Role::User, vec![text("hi")]),
+            first.clone(),
+            Message::new(
+                Role::Tool,
+                vec![Content::ToolResult {
+                    call_id: "c1".into(),
+                    output: "contents".into(),
+                    is_error: false,
+                }],
+            ),
+        ];
+        let mut view = View::new();
+        view.follow(&held);
+        // Events the conversation read already holds, still in the receiver.
+        for event in [
+            Event::MessageStarted {
+                turn: turn(),
+                phase: None,
+            },
+            Event::TextDelta {
+                turn: turn(),
+                text: "Reading it.".into(),
+            },
+            Event::MessageAppended {
+                turn: turn(),
+                message: first,
+                usage: None,
+            },
+            Event::ActionStarted {
+                turn: turn(),
+                call_id: "c1".into(),
+                name: "read".into(),
+                input: serde_json::json!({"path": "f.txt"}),
+            },
+            Event::ActionResult {
+                turn: turn(),
+                call_id: "c1".into(),
+                name: "read".into(),
+                output: "contents".into(),
+                is_error: false,
+            },
+        ] {
+            view.apply(&event);
+        }
+        assert!(view.take_committed().is_empty());
+
+        // The first new one ends the replay; the message after it streams as usual.
+        for reply in ["It says contents.", "Anything else?"] {
+            view.apply(&Event::MessageStarted {
+                turn: turn(),
+                phase: None,
+            });
+            view.apply(&Event::TextDelta {
+                turn: turn(),
+                text: reply.into(),
+            });
+            view.apply(&Event::MessageAppended {
+                turn: turn(),
+                message: Message::new(Role::Assistant, vec![text(reply)]),
+                usage: None,
+            });
+        }
+        let shown = format!("{:?}", view.take_committed());
+        assert_eq!(shown.matches("It says contents.").count(), 1, "{shown}");
+        assert_eq!(shown.matches("Anything else?").count(), 1, "{shown}");
+        assert!(!shown.contains("Reading it."), "{shown}");
     }
 }
