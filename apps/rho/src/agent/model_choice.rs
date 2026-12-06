@@ -76,3 +76,71 @@ pub(crate) fn effort_label(effort: Option<Effort>) -> String {
         Some(effort) => effort.as_str().into(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(slug: &str, default: Option<Effort>, efforts: &[Effort]) -> Model {
+        let mut m = Model::new(slug);
+        m.default_effort = default;
+        m.efforts = efforts.iter().map(|e| (*e, String::new())).collect();
+        m
+    }
+
+    #[test]
+    fn an_effort_the_model_lacks_falls_through_to_the_next_then_its_default() {
+        let models = [
+            model("a", Some(Effort::Medium), &[Effort::Low, Effort::Medium]),
+            model("b", Some(Effort::High), &[Effort::High, Effort::XHigh]),
+        ];
+        let fit = |model, wanted: &[Option<Effort>]| fit_effort(&models, model, wanted);
+        // A flag, then what the session recorded, then the config's default.
+        assert_eq!(
+            fit("a", &[Some(Effort::Low), Some(Effort::Medium)]),
+            Some(Effort::Low)
+        );
+        assert_eq!(
+            fit("a", &[None, Some(Effort::XHigh), Some(Effort::Low)]),
+            Some(Effort::Low)
+        );
+        assert_eq!(fit("b", &[Some(Effort::Low), None]), Some(Effort::High));
+        assert_eq!(fit("b", &[]), Some(Effort::High));
+        // A model the catalog does not know takes what is asked.
+        assert_eq!(fit("c", &[Some(Effort::Max)]), Some(Effort::Max));
+        assert_eq!(default_effort(&models, "c"), None);
+    }
+
+    #[test]
+    fn the_last_choice_recorded_is_the_sessions() {
+        let change = |model: Option<&str>, reasoning| {
+            manifatura::Entry::new(
+                None,
+                manifatura::Record::ModelChange {
+                    model: model.map(str::to_string),
+                    reasoning,
+                },
+            )
+        };
+        let entries = [
+            change(Some("a"), Some(Effort::Low)),
+            change(Some("b"), None),
+            change(None, Some(Effort::High)),
+        ];
+        assert_eq!(
+            recorded_choice(&entries),
+            (Some("b".to_string()), Some(Effort::High))
+        );
+        assert_eq!(recorded_choice(&[]), (None, None));
+    }
+
+    #[test]
+    fn efforts_read_and_print() {
+        assert_eq!(parse_effort("High"), Ok(Effort::High));
+        assert_eq!(parse_effort("none"), Ok(Effort::Off));
+        assert_eq!(parse_effort("xhigh"), Ok(Effort::XHigh));
+        assert!(parse_effort("extreme").is_err());
+        assert_eq!(effort_label(None), "default");
+        assert_eq!(effort_label(Some(Effort::Medium)), "medium");
+    }
+}
