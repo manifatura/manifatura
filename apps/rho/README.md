@@ -12,6 +12,8 @@ cargo run -p rho -- models           # models for the active connection
 
 Use `/connect` → **OpenAI** to sign in with ChatGPT, enter an API key, or use `OPENAI_API_KEY`. The provider and the way to reach it are chosen in the command bar (← goes back a step); the key is typed in a block by the composer, and a record stays in the conversation once connected. Entered keys are masked and saved in `~/.config/rho/openai.json` (under `$XDG_CONFIG_HOME` if set), readable only by your user. Environment keys aren’t saved. An existing ChatGPT login stays active until you switch; `/status` shows which connection pays for requests.
 
+`/connect` → **OpenAI-compatible server** connects to llama.cpp's `llama-server`, vLLM or a hosted API that speaks Chat Completions: enter its base URL (`http://localhost:8080/v1` to start with) and, if it takes one, a key. rho connects once the server lists its models, and keeps the server in the same file. A server with one model, as `llama-server` is, has it chosen; otherwise `/models` lists them as `server/<model id>`. rho takes the context window from llama.cpp's `/props` when the server has it. No reasoning effort is sent to a server until you choose one with `/effort`, since a model's chat template may refuse one it does not know.
+
 Use `/models` to choose a model. ChatGPT lists your plan’s models. With an API key, `/models` and `rho models` list the IDs OpenAI returns for that key, including models for other tasks. Choose a Responses model that supports tool calls. If your key cannot list models, use `/models openai/<model-id>` or `rho --model openai/<model-id>` directly. Older model settings without a provider prefix still refer to OpenAI.
 
 ### Commands

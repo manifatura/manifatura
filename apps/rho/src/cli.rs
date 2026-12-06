@@ -89,13 +89,23 @@ pub(crate) async fn auth(command: Auth) -> Result<()> {
     let current = Connection::load()?;
     match command {
         Auth::Login => {
-            if let connect::Action::Choose(method, key) = connect::terminal(&current)? {
-                if method == Method::ChatGpt {
-                    login().await?;
+            match connect::terminal(&current)? {
+                connect::Action::Choose(method, key) => {
+                    if method == Method::ChatGpt {
+                        login().await?;
+                    }
+                    choose(method, key)?;
                 }
-                choose(method, key)?;
-                println!("{}", Connection::load()?.label());
+                connect::Action::Server { url, key } => {
+                    let server = crate::provider::Server::new(&url, key)?;
+                    let models = server.models().await?;
+                    crate::provider::choose_server(server)?;
+                    let names: Vec<_> = models.iter().map(|m| m.display_name.as_str()).collect();
+                    println!("Models: {}", names.join(", "));
+                }
+                connect::Action::Cancel => return Ok(()),
             }
+            println!("{}", Connection::load()?.label());
             Ok(())
         }
         Auth::Logout => {

@@ -873,8 +873,10 @@ impl App {
         if let Some(Modal::Connect(dialog)) = &mut self.modal {
             if let Some(action) = dialog.input(input) {
                 self.modal = None;
-                if let ConnectAction::Choose(method, key) = action {
-                    self.connect_method(method, key).await;
+                match action {
+                    ConnectAction::Choose(method, key) => self.connect_method(method, key).await,
+                    ConnectAction::Server { url, key } => self.connect_server(&url, key).await,
+                    ConnectAction::Cancel => {}
                 }
             }
             return;
@@ -1549,13 +1551,59 @@ impl App {
                     ready.router.update(&connection, &[]);
                     self.view.push(Item::Record {
                         kind: "connect".into(),
-                        text: format!("OpenAI · {}", connection.label()),
+                        text: format!("{} · {}", connection.provider(), connection.label()),
                         note: "/models to choose a model".into(),
                     });
                     ready.connection = connection;
                 }
             }
             Err(e) => self.view.notice(Level::Error, e.to_string()),
+        }
+    }
+
+    /// Connects to the OpenAI-compatible server at `url` once it answers with its models, and keeps it for next
+    /// time. A server with one model, as `llama-server` is, has it chosen too.
+    async fn connect_server(&mut self, url: &str, key: Option<String>) {
+        let server = match crate::provider::Server::new(url, key) {
+            Ok(server) => server,
+            Err(error) => return self.view.notice(Level::Error, error.to_string()),
+        };
+        let models = match server.models().await {
+            Ok(models) => models,
+            Err(error) => return self.view.notice(Level::Error, format!("{error:#}")),
+        };
+        if let Err(error) = crate::provider::choose_server(server.clone()) {
+            return self.view.notice(Level::Error, error.to_string());
+        }
+        self.use_server(server, models).await;
+    }
+
+    /// Talks to `server` from now on, with the `models` it listed.
+    async fn use_server(
+        &mut self,
+        server: crate::provider::Server,
+        models: Vec<crate::provider::Model>,
+    ) {
+        let Some(ready) = &mut self.ready else { return };
+        let connection = Connection::Server(server);
+        ready.router.update(&connection, &models);
+        // A server gets an effort only once one is chosen for it.
+        ready.router.effort_chosen(false);
+        self.effort = None;
+        let note = match models.as_slice() {
+            [only] => format!("using {}", only.display_name),
+            _ => format!("{} models · /models to choose one", models.len()),
+        };
+        self.view.push(Item::Record {
+            kind: "connect".into(),
+            text: format!("{} · {}", connection.provider(), connection.label()),
+            note,
+        });
+        ready.connection = connection;
+        let only = (models.len() == 1).then(|| models[0].slug.clone());
+        ready.models = models;
+        if let Some(model) = only {
+            self.use_model(model, None).await;
         }
     }
 
@@ -1884,6 +1932,12 @@ impl App {
                 false => self.effort = Some(effort),
             }
         }
+        // An effort chosen is one a server may be sent.
+        if effort.is_some()
+            && let Some(ready) = &self.ready
+        {
+            ready.router.effort_chosen(true);
+        }
         self.start_with = (Some(self.model.clone()), self.effort);
         let label = self.effort.map(|e| effort_label(Some(e)));
         let saved = crate::paths::save_choice(&ready.config_path, &self.model, label.as_deref());
@@ -1893,11 +1947,17 @@ impl App {
             } else {
                 ""
             };
+        // A server's model by its name, not its whole id.
+        let name = match ready.models.iter().find(|m| m.slug == self.model) {
+            Some(m) if m.slug.starts_with(&format!("{}/", crate::provider::SERVER)) => {
+                format!("{} on the server", m.display_name)
+            }
+            _ => self.model.clone(),
+        };
         self.view.notice(
             Level::Info,
             format!(
-                "{} at {} effort{default}; new sessions start on it too",
-                self.model,
+                "{name} at {} effort{default}; new sessions start on it too",
                 effort_label(self.effort)
             ),
         );
@@ -2201,7 +2261,7 @@ impl App {
             if !ready.skills.is_empty() {
                 rows.push(("skills".into(), ready.skills.names().join(", ")));
             }
-            rows.push(("plan".into(), ready.connection.label().into()));
+            rows.push(("plan".into(), ready.connection.label()));
             if matches!(ready.connection, Connection::ChatGpt(_)) {
                 rows.push(("usage".into(), manifatura::auth::openai::USAGE_URL.into()));
             }
@@ -2949,6 +3009,76 @@ mod tests {
         assert!(app.undo.is_none());
         let shown = format!("{:?}", app.view.take_committed());
         assert!(!shown.contains("stopped partway"), "{shown}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_turn_runs_through_an_openai_compatible_server() {
+        use crate::provider::{Server, fake};
+        use serde_json::json;
+        let (mut app, dir) = ready_app("server-turn").await;
+        // Only the conversation calls the server, not the background titler.
+        let id = app.ready.as_ref().unwrap().id.clone();
+        app.named.insert(id);
+        std::fs::write(dir.join("f.txt"), "the contents\n").unwrap();
+        let fake = fake::serve(
+            "qwen3.5-9b",
+            16_384,
+            vec![
+                (
+                    vec![
+                        json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                        "function": {"name": "read", "arguments": "{\"path\":\"f.txt\"}"}}]}),
+                    ],
+                    "tool_calls",
+                ),
+                (vec![json!({"content": "It says: the contents."})], "stop"),
+            ],
+        )
+        .await;
+        let server = Server::new(&fake.url, None).unwrap();
+        let models = server.models().await.unwrap();
+        app.use_server(server, models).await;
+        // Its only model is the one used.
+        assert_eq!(app.model, "server/qwen3.5-9b");
+        let shown = format!("{:?}", app.view.take_committed());
+        assert!(shown.contains("OpenAI-compatible · server at"), "{shown}");
+        assert!(
+            shown.contains("qwen3.5-9b on the server at default effort"),
+            "{shown}"
+        );
+
+        app.send("what does f.txt say?".into(), "what does f.txt say?".into())
+            .await;
+        let session = app.ready.as_ref().unwrap().session();
+        let history = tokio::time::timeout(Duration::from_secs(20), session.history())
+            .await
+            .unwrap()
+            .unwrap();
+        let texts: Vec<String> = history.iter().map(|m| m.text()).collect();
+        assert_eq!(texts.last().unwrap(), "It says: the contents.", "{texts:?}");
+        let requests = fake.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["model"], "qwen3.5-9b");
+        // No effort is sent until one is chosen for the server: a model's template may refuse one it doesn't know.
+        assert!(
+            requests[0].get("reasoning_effort").is_none(),
+            "{}",
+            requests[0]
+        );
+        // The file's contents went back to the model as the call's result.
+        let second = requests[1]["messages"].to_string();
+        assert!(second.contains("the contents"), "{second}");
+
+        app.use_model("server/qwen3.5-9b".into(), Some(Effort::Low))
+            .await;
+        app.send("again".into(), "again".into()).await;
+        tokio::time::timeout(Duration::from_secs(20), session.history())
+            .await
+            .unwrap()
+            .unwrap();
+        let requests = fake.requests.lock().unwrap().clone();
+        assert_eq!(requests[2]["reasoning_effort"], "low");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
