@@ -81,9 +81,10 @@ For servers that support OAuth Client ID Metadata Documents (CIMD), set `client_
 - **Rewind**: as each turn starts, rho snapshots the workspace (what `.gitignore` leaves out is left out) in a git
   repository of its own, never your `.git`. `/rewind` goes back to before one of your messages: the code, the
   conversation, or both. A conversation that goes back leaves the screen at that message, with the message back in
-  the composer to edit. Before it changes anything, rho snapshots the files and notes where the conversation is, so
-  the first row of `/rewind` undoes the last rewind, putting back what it changed, even one that stopped
-  partway; this run only. It waits while subagents run, and while background commands run when the files go back.
+  the composer to edit. Before it changes anything, rho snapshots the files and records in the session where the
+  conversation is, so the first row of `/rewind` undoes the last rewind, putting back what it changed, even one that
+  stopped partway. That holds after a restart too: opening a session whose last rewind rho was closed in the middle
+  of says so. It waits while subagents run, and while background commands run when the files go back.
 - **One rho per session**: a session open in another rho is not written to; rho says so and suggests `/new` or
   `/sessions`. When the screen falls behind a busy session, it reads the conversation again instead of skipping
   what it missed.

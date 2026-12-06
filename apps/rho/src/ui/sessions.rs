@@ -200,6 +200,7 @@ impl App {
             use manifatura::Store;
             match ready.store.load(&id).await {
                 Ok(entries) => {
+                    let entries_for_undo = entries.clone();
                     let (model, effort) = recorded_choice(&entries);
                     if let Some(model) = model {
                         self.model = qualified(&model);
@@ -216,6 +217,7 @@ impl App {
                     )
                     .await;
                     self.switch(id);
+                    self.recall_rewind(&entries_for_undo).await;
                 }
                 Err(error) => {
                     self.view
@@ -231,6 +233,7 @@ impl App {
                 self.forget_children();
                 self.view.clear();
                 let entries = session.entries().await;
+                let recalled = entries.as_ref().map(Vec::clone).unwrap_or_default();
                 let Some(ready) = &self.ready else {
                     return false;
                 };
@@ -245,6 +248,7 @@ impl App {
                 );
                 self.adopt_choice(&session);
                 self.switch(id);
+                self.recall_rewind(&recalled).await;
                 true
             }
             Err(error) if matches!(&error, manifatura::Error::Store(e) if e.is_conflict()) => {
@@ -276,6 +280,7 @@ impl App {
 
     fn switch(&mut self, id: SessionId) {
         self.events = None;
+        self.undo = None;
         self.abort = None;
         self.context = None;
         self.background.clear();

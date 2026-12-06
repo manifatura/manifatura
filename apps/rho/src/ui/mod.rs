@@ -200,7 +200,7 @@ struct App {
     strip: Option<usize>,
     /// A rewind under way, which holds back messages and commands until it reports.
     rewinding: Option<rewind::Rewinding>,
-    /// Where the last rewind started from, for the rewind picker's undo row. Kept for this run only.
+    /// Where the last rewind started from, for the rewind picker's undo row: the session's last rewind record.
     undo: Option<ops::Target>,
     /// The task panel's rows' screen lines, and the footer's tasks label, for clicks.
     task_rows: Vec<(Rect, usize)>,
@@ -575,7 +575,9 @@ impl App {
         let mut prepared = prepared;
         self.progress = prepared.progress.take();
         self.sessions = recent_sessions(prepared.store.as_ref()).await?;
+        let entries = std::mem::take(&mut prepared.entries);
         self.ready = Some(prepared);
+        self.recall_rewind(&entries).await;
         self.subscribe_when_ready();
         Ok(())
     }
@@ -2899,6 +2901,36 @@ mod tests {
         assert_eq!(shown.matches("the end").count(), 1, "{shown}");
         assert_eq!(shown.matches("f.txt").count(), 1, "{shown}");
         assert_eq!(shown.matches("hello").count(), 1, "{shown}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn opening_a_session_takes_up_its_last_rewind() {
+        let (mut app, dir) = ready_app("recall-rewind").await;
+        let id = app.ready.as_ref().unwrap().id.clone();
+        // A rewind of the conversation recorded, which never moved it: rho stopped partway.
+        let session = app.ready.as_ref().unwrap().session();
+        session
+            .append_custom(
+                ops::KIND,
+                serde_json::json!({"undo": {"leaf": null}, "target": {"leaf": "gone"}}),
+            )
+            .await
+            .unwrap();
+        drop(session);
+
+        app.new_session();
+        assert!(app.undo.is_none(), "a new session has no rewind to undo");
+        assert!(app.show_session(id).await);
+        assert_eq!(
+            app.undo,
+            Some(ops::Target {
+                leaf: Some(None),
+                tree: None
+            })
+        );
+        let shown = format!("{:?}", app.view.take_committed());
+        assert!(shown.contains("stopped partway"), "{shown}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

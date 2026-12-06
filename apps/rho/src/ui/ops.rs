@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use manifatura::snapshots::{Restored, Snapshots};
-use manifatura::{Env, Session};
+use manifatura::{Entry, Env, Record, Session};
+use serde_json::{Value, json};
 
 use super::rewind::{Point, Restore};
 
@@ -34,6 +35,87 @@ impl Target {
         };
         let leaf = (restore != Restore::Code).then(|| point.parent.clone());
         Some(Self { leaf, tree })
+    }
+}
+
+impl Target {
+    /// As a rewind record keeps it: `leaf` absent leaves the conversation, `null` starts it over.
+    fn to_json(&self) -> Value {
+        let mut out = json!({});
+        if let Some(leaf) = &self.leaf {
+            out["leaf"] = json!(leaf);
+        }
+        if let Some(tree) = &self.tree {
+            out["tree"] = json!(tree);
+        }
+        out
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        let leaf = match value.get("leaf") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(id)) => Some(Some(id.clone())),
+            Some(_) => return None,
+        };
+        let tree = match value.get("tree") {
+            None => None,
+            Some(Value::String(tree)) => Some(tree.clone()),
+            Some(_) => return None,
+        };
+        Some(Self { leaf, tree })
+    }
+}
+
+/// The kind of the custom record a rewind writes before it changes anything: where it goes and where everything
+/// was, so a rho that stopped partway through can put it back after a restart.
+pub(crate) const KIND: &str = "rho.rewind";
+
+/// The last rewind a session recorded.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Last {
+    /// Where everything was before it.
+    pub(crate) undo: Target,
+    /// Where it went.
+    pub(crate) target: Target,
+    /// Whether the conversation moved after it was recorded.
+    branched: bool,
+    /// Whether anything joined the conversation after it.
+    moved_on: bool,
+}
+
+/// The last rewind recorded in `entries`, in the order they were written: an undo can leave it off the current
+/// branch.
+pub(crate) fn last(entries: &[Entry]) -> Option<Last> {
+    let at = entries
+        .iter()
+        .rposition(|e| matches!(&e.record, Record::Custom { kind, .. } if kind == KIND))?;
+    let Record::Custom { data, .. } = &entries[at].record else {
+        return None;
+    };
+    let after = &entries[at + 1..];
+    Some(Last {
+        undo: Target::from_json(&data["undo"])?,
+        target: Target::from_json(&data["target"])?,
+        branched: after
+            .iter()
+            .any(|e| matches!(e.record, Record::Branch { .. })),
+        moved_on: after.iter().any(|e| !e.record.is_meta()),
+    })
+}
+
+/// Whether `last` stopped before it was done. A rewind of the conversation is done once it branched, as it does
+/// last; one of the files alone, when nothing came after it, once the files are as it left them.
+pub(crate) async fn unfinished(snapshots: &Snapshots, env: &dyn Env, last: &Last) -> bool {
+    if last.target.leaf.is_some() {
+        return !last.branched;
+    }
+    match &last.target.tree {
+        Some(tree) if !last.moved_on => snapshots
+            .changes(env, tree)
+            .await
+            .is_ok_and(|changes| !changes.is_empty()),
+        _ => false,
     }
 }
 
@@ -73,6 +155,12 @@ pub(crate) async fn rewind(handles: &Handles, target: &Target) -> Report {
                 return report;
             }
         }
+    }
+    // Recorded before anything changes, so a rho that stops partway can put it back after a restart.
+    let record = json!({ "undo": undo.to_json(), "target": target.to_json() });
+    if let Err(error) = handles.session.append_custom(KIND, record).await {
+        report.error = Some(format!("could not record the rewind first: {error}"));
+        return report;
     }
     // From here something may change: undo is offered even when a step fails.
     report.undo = Some(undo);
@@ -179,6 +267,19 @@ mod tests {
                 .iter()
                 .map(|m| m.text())
                 .collect()
+        }
+
+        /// rho started again on the session: a new runtime reading it from the store, and the last rewind it
+        /// recorded, with whether it stopped partway.
+        async fn restart(&mut self) -> (Last, bool) {
+            let session = runtime(&self.store, &self.dir)
+                .session(&agent(&self.handles.snapshots), SessionId::from("s"));
+            self.handles.session = session;
+            let entries = self.handles.session.entries().await.unwrap();
+            let last = last(&entries).expect("a rewind was recorded");
+            let unfinished =
+                unfinished(&self.handles.snapshots, self.handles.env.as_ref(), &last).await;
+            (last, unfinished)
         }
 
         async fn texts(&self) -> Vec<String> {
@@ -303,6 +404,114 @@ mod tests {
         assert_eq!(undone.error, None);
         assert_eq!(ws.read(), "three");
         assert_eq!(ws.texts().await, ["one", "ok one", "two", "ok two"]);
+    }
+
+    #[tokio::test]
+    async fn a_rewind_stopped_before_the_conversation_moved_is_undone_after_a_restart() {
+        let mut ws = Ws::new("restart-branch").await;
+        let point = ws.second().await;
+        // It stops after the files went back, as a rho closed then would.
+        let target = Target {
+            leaf: Some(Some("no-such-entry".into())),
+            tree: point.tree.clone(),
+        };
+        let report = rewind(&ws.handles, &target).await;
+        assert!(report.error.is_some() && report.files.is_some());
+        assert_eq!(ws.read(), "two");
+
+        let (last, unfinished) = ws.restart().await;
+        assert!(unfinished);
+        assert_eq!(last.target, target);
+        assert_eq!(Some(&last.undo), report.undo.as_ref());
+        let undone = rewind(&ws.handles, &last.undo).await;
+        assert_eq!(undone.error, None);
+        assert_eq!(ws.read(), "three");
+        assert_eq!(ws.texts().await, ["one", "ok one", "two", "ok two"]);
+        assert_eq!(ws.reopened().await, ["one", "ok one", "two", "ok two"]);
+
+        // The undo is the last rewind now, and it finished.
+        let (last, unfinished) = ws.restart().await;
+        assert!(!unfinished);
+        assert_eq!(last.target, report.undo.unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rewind_stopped_partway_through_the_files_is_undone_after_a_restart() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut ws = Ws::new("restart-files").await;
+        // A file new since the snapshot, in a directory nothing can be removed from: the restore writes `f.txt`
+        // back, then stops at removing it.
+        let locked = ws.dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("new.txt"), "new").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let target = Target::before(&ws.second().await, Restore::Both).unwrap();
+        let report = rewind(&ws.handles, &target).await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = report.error.as_deref().unwrap();
+        assert!(error.starts_with("could not restore the files"), "{error}");
+        assert_eq!(ws.read(), "two", "some files changed");
+
+        let (last, unfinished) = ws.restart().await;
+        assert!(unfinished);
+        let undone = rewind(&ws.handles, &last.undo).await;
+        assert_eq!(undone.error, None);
+        assert_eq!(ws.read(), "three");
+        assert_eq!(
+            std::fs::read_to_string(locked.join("new.txt")).unwrap(),
+            "new"
+        );
+        assert_eq!(ws.texts().await, ["one", "ok one", "two", "ok two"]);
+    }
+
+    #[tokio::test]
+    async fn a_finished_rewind_can_still_be_undone_after_a_restart() {
+        for (name, restore) in [("done-both", Restore::Both), ("done-code", Restore::Code)] {
+            let mut ws = Ws::new(name).await;
+            let target = Target::before(&ws.second().await, restore).unwrap();
+            let report = rewind(&ws.handles, &target).await;
+            assert_eq!(report.error, None, "{name}");
+
+            let (last, unfinished) = ws.restart().await;
+            assert!(!unfinished, "{name}");
+            let undone = rewind(&ws.handles, &last.undo).await;
+            assert_eq!(undone.error, None, "{name}");
+            assert_eq!(ws.read(), "three", "{name}");
+            assert_eq!(
+                ws.texts().await,
+                ["one", "ok one", "two", "ok two"],
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rewind_of_the_files_alone_that_stopped_is_told_by_the_files() {
+        let mut ws = Ws::new("code-stopped").await;
+        let target = Target::before(&ws.second().await, Restore::Code).unwrap();
+        rewind(&ws.handles, &target).await;
+        // The files as they were before it, as if it never got to them.
+        ws.write("three");
+        let (_, unfinished) = ws.restart().await;
+        assert!(unfinished);
+    }
+
+    #[test]
+    fn a_target_keeps_whether_the_conversation_starts_over() {
+        for target in [
+            Target::default(),
+            Target {
+                leaf: Some(None),
+                tree: None,
+            },
+            Target {
+                leaf: Some(Some("e".into())),
+                tree: Some("t".into()),
+            },
+        ] {
+            assert_eq!(Target::from_json(&target.to_json()), Some(target));
+        }
     }
 
     #[test]

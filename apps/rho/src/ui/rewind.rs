@@ -63,6 +63,22 @@ impl App {
         self.start_rewind(target, format!("rewound to before: {first}"), text);
     }
 
+    /// Takes up the last rewind a session opened from `entries` recorded, for the picker's undo row, and says so
+    /// when it stopped partway, as when rho was closed while it ran.
+    pub(super) async fn recall_rewind(&mut self, entries: &[manifatura::Entry]) {
+        let Some(ready) = &self.ready else { return };
+        let Some(last) = ops::last(entries) else {
+            return;
+        };
+        if ops::unfinished(&ready.snapshots, ready.env.as_ref(), &last).await {
+            self.view.notice(
+                Level::Warn,
+                "the last rewind stopped partway: its undo, first in /rewind, puts back what it changed",
+            );
+        }
+        self.undo = Some(last.undo);
+    }
+
     /// The rewind picker's first row: back to where the last rewind started.
     pub(super) fn undo_rewind(&mut self) {
         match self.undo.clone() {
