@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, ensure};
 use manifatura::auth::openai::{API_BASE, SignIn};
-use manifatura::providers::{Models, OpenAi, responses::Responses};
+use manifatura::providers::{ModelOverride, Models, OpenAi, responses::Responses};
 use manifatura::{Abort, BoxStream, Effort, ModelInfo, ModelRequest, Provider, StreamEvent};
 use serde::{Deserialize, Serialize};
 
@@ -386,12 +386,11 @@ impl Connection {
             let mut routes = Models::new().with(SERVER, provider);
             for m in catalog {
                 if let Some(context_window) = m.context_window {
-                    routes = routes.with_info(
+                    routes = routes.with_override(
                         &m.slug,
-                        ModelInfo {
-                            context_window,
-                            max_output: (context_window / 4).max(1_024),
-                        },
+                        ModelOverride::new()
+                            .context_window(context_window)
+                            .max_output((context_window / 4).max(1_024)),
                     );
                 }
             }
@@ -402,21 +401,19 @@ impl Connection {
             Self::ApiKey { key, .. } => Responses::new(API_BASE).key(key),
             Self::Server(_) | Self::Disconnected => return Models::new(),
         };
-        let mut routes = Models::new().with("openai", provider).with_info(
+        let mut routes = Models::new().with("openai", provider).with_override(
             "openai",
-            ModelInfo {
-                context_window: 272_000,
-                max_output: 32_000,
-            },
+            ModelOverride::new()
+                .context_window(272_000)
+                .max_output(32_000),
         );
         for m in catalog {
             if let Some(context_window) = m.context_window {
-                routes = routes.with_info(
+                routes = routes.with_override(
                     &m.slug,
-                    ModelInfo {
-                        context_window,
-                        max_output: 32_000,
-                    },
+                    ModelOverride::new()
+                        .context_window(context_window)
+                        .max_output(32_000),
                 );
             }
         }

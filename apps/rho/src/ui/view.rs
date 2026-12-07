@@ -3409,7 +3409,7 @@ mod tests {
                 Role::Assistant,
                 vec![Content::Thinking {
                     text: "Check the build".into(),
-                    signature: None,
+                    native: None,
                 }],
             ),
             call(
