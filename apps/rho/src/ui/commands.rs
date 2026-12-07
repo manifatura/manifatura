@@ -344,7 +344,7 @@ impl App {
         if let Some(login) = self.login.take() {
             login.abort();
         }
-        self.modal = Some(Modal::Connect(Dialog::Providers));
+        self.modal = Some(Modal::Connect(Dialog::new()));
     }
 
     /// `/models [model]` and `/effort [level]`: a picker, or the choice made.
@@ -370,12 +370,15 @@ impl App {
                     )));
                 } else {
                     let model = qualified(argument);
-                    if ready.connection.offers(&ready.models, &model) {
+                    if ready.connections.offers(&ready.models, &model) {
                         self.use_model(model, None).await;
                     } else {
                         self.view.notice(
                             Level::Warn,
-                            format!("{model} is unavailable on {}", ready.connection.label()),
+                            format!(
+                                "{model} is not offered by a connected provider ({})",
+                                ready.connections.label()
+                            ),
                         );
                     }
                 }

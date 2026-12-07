@@ -15,7 +15,7 @@ clap = { version = "4.6.9", features = ["derive"] }
 crossterm = { version = "0.29.0", features = ["osc52"] }
 futures-util.workspace = true
 ignore = "0.4.33"
-manifatura = { workspace = true, features = ["auth", "kit", "mcp", "mcp-oauth", "policy", "pty", "sandbox", "skills", "snapshots", "store-jsonl", "tools"] }
+manifatura = { workspace = true, features = ["auth", "kit", "providers-anthropic", "mcp", "mcp-oauth", "policy", "pty", "sandbox", "skills", "snapshots", "store-jsonl", "tools"] }
 nucleo-matcher = "0.3.1"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 ratatui-core = { version = "0.1.2", default-features = false, features = ["serde"] }

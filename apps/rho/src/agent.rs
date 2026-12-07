@@ -34,7 +34,7 @@ use manifatura::tools::exec::Exec;
 use manifatura::{Agent, Effort, Env, Message, Runtime, Session, SessionId, Store};
 
 use crate::paths;
-use crate::provider::{Connection, Model, Router, qualified};
+use crate::provider::{Connections, Model, qualified};
 
 pub(crate) use self::model_choice::{
     default_effort, effort_label, efforts, fit_effort, parse_effort, recorded_choice,
@@ -132,12 +132,13 @@ pub(crate) struct Prepared {
     pub(crate) workspace_rules: crate::trust::WorkspaceRules,
     /// Your `config.toml`, where "always allow … everywhere" writes.
     pub(crate) config_path: PathBuf,
-    /// The models the plan offers, and the one in use.
+    /// The connected providers' models, once listed, and the one in use.
     pub(crate) models: Vec<Model>,
     pub(crate) model: String,
     pub(crate) effort: Option<Effort>,
-    pub(crate) connection: Connection,
-    pub(crate) router: Router,
+    /// The providers connected, whose models `registry` routes to; it changes as they connect and disconnect.
+    pub(crate) connections: Connections,
+    pub(crate) registry: manifatura::providers::Models,
     /// What the prompt starts with, read again for each new session.
     pub(crate) base: Base,
 }
@@ -173,12 +174,14 @@ pub(crate) async fn prepare(
     store: Arc<JsonlStore>,
     options: ChatOptions,
     mcp: Vec<(String, crate::mcp::Entry)>,
-    connection: Result<Connection>,
+    connections: Result<Connections>,
 ) -> Result<Prepared> {
     let mut problems = options.notices.clone();
-    let connection = connection.unwrap_or_else(|error| {
-        problems.push(format!("could not read the provider connection: {error}"));
-        Connection::Disconnected
+    let connections = connections.unwrap_or_else(|error| {
+        problems.push(format!(
+            "could not read the provider connections: {error:#}"
+        ));
+        Connections::default()
     });
     // Servers whose every call asks, whatever the rules allow.
     let always_ask: Vec<String> = mcp
@@ -319,8 +322,8 @@ pub(crate) async fn prepare(
     let mcp_connections = crate::mcp::Connections::default();
     let summarizer = Arc::new(Summarizer::default());
     let overflowed = Overflowed::default();
-    let router = Router::default();
-    router.update(&connection, &[]);
+    let registry = manifatura::providers::Models::new();
+    connections.register(&registry);
     let mut agent = Agent::new(instructions)
         .name(AGENT_NAME)
         .model(model.clone())
@@ -357,7 +360,7 @@ pub(crate) async fn prepare(
         .hooks(overflow_seen(&overflowed));
 
     let runtime = Runtime::builder()
-        .provider(router.clone())
+        .provider(registry.clone())
         .store(store.clone())
         .env(env.clone())
         .build();
@@ -396,8 +399,8 @@ pub(crate) async fn prepare(
         models: Vec::new(),
         model,
         effort,
-        connection,
-        router,
+        connections,
+        registry,
         base,
     })
 }

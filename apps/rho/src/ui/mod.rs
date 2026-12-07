@@ -67,7 +67,7 @@ use crate::agent::{
     recent_sessions,
 };
 use crate::connect::{Action as ConnectAction, Dialog};
-use crate::provider::{Connection, Method, qualified};
+use crate::provider::{Access, Connection, Connections, Kind, Model, Server, qualified};
 
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 const KEPT_LOG_LINES: usize = 200;
@@ -294,7 +294,7 @@ async fn screen(
         store,
         options,
         mcp,
-        Connection::load(),
+        Connections::load(),
     )));
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -322,7 +322,7 @@ async fn screen(
                 result = async { app.login.as_mut().expect("checked").await }, if signing_in => {
                     app.login = None;
                     match result.map_err(anyhow::Error::from).and_then(|v| v) {
-                        Ok(()) => app.activate(Method::ChatGpt, None),
+                        Ok(()) => app.activate(Kind::OpenAi, Access::ChatGpt),
                         Err(e) => app.view.notice(Level::Error, format!("ChatGPT sign-in: {e}")),
                     }
                 }
@@ -871,11 +871,20 @@ impl App {
             return;
         }
         if let Some(Modal::Connect(dialog)) = &mut self.modal {
-            if let Some(action) = dialog.input(input) {
+            let none = Connections::default();
+            let now = self
+                .ready
+                .as_ref()
+                .map_or(&none, |ready| &ready.connections);
+            if let Some(action) = dialog.input(input, now) {
                 self.modal = None;
                 match action {
-                    ConnectAction::Choose(method, key) => self.connect_method(method, key).await,
+                    ConnectAction::Connect(Kind::OpenAi, Access::ChatGpt) => {
+                        self.connect_chatgpt().await
+                    }
+                    ConnectAction::Connect(kind, access) => self.activate(kind, access),
                     ConnectAction::Server { url, key } => self.connect_server(&url, key).await,
+                    ConnectAction::Disconnect(kind) => self.disconnect_provider(kind),
                     ConnectAction::Cancel => {}
                 }
             }
@@ -1542,144 +1551,177 @@ impl App {
         }
     }
 
-    fn activate(&mut self, method: Method, key: Option<String>) {
-        let result = crate::provider::choose(method, key).and_then(|_| Connection::load());
-        match result {
-            Ok(connection) => {
-                if let Some(ready) = &mut self.ready {
-                    ready.models.clear();
-                    ready.router.update(&connection, &[]);
-                    self.view.push(Item::Record {
-                        kind: "connect".into(),
-                        text: format!("{} · {}", connection.provider(), connection.label()),
-                        note: "/models to choose a model".into(),
-                    });
-                    ready.connection = connection;
-                }
-            }
-            Err(e) => self.view.notice(Level::Error, e.to_string()),
+    /// Connects `kind` through `access`, keeping it for next time; its models are in `/models` from now on.
+    fn activate(&mut self, kind: Kind, access: Access) {
+        match crate::provider::connect(kind, access) {
+            Ok(()) => self.reconnect_provider(kind),
+            Err(e) => self.view.notice(Level::Error, format!("{e:#}")),
         }
+    }
+
+    /// Disconnects `kind`; the other providers stay connected.
+    fn disconnect_provider(&mut self, kind: Kind) {
+        match crate::provider::disconnect(kind) {
+            Ok(()) => self.reconnect_provider(kind),
+            Err(e) => self.view.notice(Level::Error, format!("{e:#}")),
+        }
+    }
+
+    /// Reads the connections again and routes what they offer, after `changed` connected or disconnected. Their
+    /// models are listed again when next needed.
+    fn reconnect_provider(&mut self, changed: Kind) {
+        let Some(ready) = &mut self.ready else { return };
+        let connections = match Connections::load() {
+            Ok(connections) => connections,
+            Err(e) => return self.view.notice(Level::Error, format!("{e:#}")),
+        };
+        connections.register(&ready.registry);
+        ready.models.clear();
+        let (text, note) = match connections.get(changed) {
+            Some(connection) => (connection.label(), "/models to choose a model".to_owned()),
+            None if connections.is_empty() => (
+                format!("{} · disconnected", changed.title()),
+                "/connect to connect a provider".to_owned(),
+            ),
+            None => (
+                format!("{} · disconnected", changed.title()),
+                format!("still connected: {}", connections.label()),
+            ),
+        };
+        self.view.push(Item::Record {
+            kind: "connect".into(),
+            text,
+            note,
+        });
+        ready.connections = connections;
     }
 
     /// Connects to the OpenAI-compatible server at `url` once it answers with its models, and keeps it for next
     /// time. A server with one model, as `llama-server` is, has it chosen too.
     async fn connect_server(&mut self, url: &str, key: Option<String>) {
-        let server = match crate::provider::Server::new(url, key) {
+        let server = match Server::new(url, key) {
             Ok(server) => server,
             Err(error) => return self.view.notice(Level::Error, error.to_string()),
         };
-        let models = match server.models().await {
-            Ok(models) => models,
-            Err(error) => return self.view.notice(Level::Error, format!("{error:#}")),
-        };
-        if let Err(error) = crate::provider::choose_server(server.clone()) {
-            return self.view.notice(Level::Error, error.to_string());
+        if let Err(error) = Connections::probe(&server).await {
+            return self.view.notice(Level::Error, format!("{error:#}"));
         }
-        self.use_server(server, models).await;
+        if let Err(error) = crate::provider::connect(Kind::Server, Access::Server(server.clone())) {
+            return self.view.notice(Level::Error, format!("{error:#}"));
+        }
+        self.use_server(server).await;
     }
 
-    /// Talks to `server` from now on, with the `models` it listed.
-    async fn use_server(
-        &mut self,
-        server: crate::provider::Server,
-        models: Vec<crate::provider::Model>,
-    ) {
+    /// Talks to `server` from now on, beside the other providers, and lists every provider's models again.
+    async fn use_server(&mut self, server: Server) {
         let Some(ready) = &mut self.ready else { return };
-        let connection = Connection::Server(server);
-        ready.router.update(&connection, &models);
-        self.effort = None;
-        let note = match models.as_slice() {
+        ready.connections.set_server(server);
+        ready.connections.register(&ready.registry);
+        let (models, problems) = ready.connections.models(&ready.registry).await;
+        for problem in problems {
+            self.view
+                .notice(Level::Warn, format!("Could not list models: {problem}"));
+        }
+        let Some(ready) = &mut self.ready else { return };
+        let served: Vec<&Model> = models
+            .iter()
+            .filter(|m| m.slug.starts_with(&format!("{}/", Kind::Server.name())))
+            .collect();
+        let note = match served.as_slice() {
             [only] => format!("using {}", only.display_name),
-            _ => format!("{} models · /models to choose one", models.len()),
+            served => format!("{} models · /models to choose one", served.len()),
         };
+        let only = (served.len() == 1).then(|| served[0].slug.clone());
+        let text = ready
+            .connections
+            .get(Kind::Server)
+            .map(crate::provider::Connection::label)
+            .unwrap_or_default();
         self.view.push(Item::Record {
             kind: "connect".into(),
-            text: format!("{} · {}", connection.provider(), connection.label()),
+            text,
             note,
         });
-        ready.connection = connection;
-        let only = (models.len() == 1).then(|| models[0].slug.clone());
         ready.models = models;
         if let Some(model) = only {
             self.use_model(model, None).await;
         }
     }
 
-    async fn connect_method(&mut self, method: Method, key: Option<String>) {
-        if method == Method::ChatGpt {
-            let sign_in = crate::provider::chatgpt();
-            if !sign_in.account().is_some_and(|a| a.plan_usage) {
-                match sign_in.login().await {
-                    Ok(login) => {
-                        crate::cli::open_browser(login.url());
-                        self.view.notice(Level::Info, "Finish signing in with ChatGPT in the browser. For remote sign-in, use `rho auth login`.");
-                        self.login = Some(tokio::spawn(async move {
-                            anyhow::ensure!(
-                                login.finish().await?.plan_usage,
-                                "plan usage was not allowed"
-                            );
-                            Ok(())
-                        }));
-                    }
-                    Err(e) => self.view.notice(Level::Error, e.to_string()),
-                }
-                return;
-            }
+    /// OpenAI through the ChatGPT plan: signs in first unless rho is signed in to a plan that allows it.
+    async fn connect_chatgpt(&mut self) {
+        let sign_in = crate::provider::chatgpt();
+        if sign_in.account().is_some_and(|a| a.plan_usage) {
+            return self.activate(Kind::OpenAi, Access::ChatGpt);
         }
-        self.activate(method, key);
+        match sign_in.login().await {
+            Ok(login) => {
+                crate::cli::open_browser(login.url());
+                self.view.notice(Level::Info, "Finish signing in with ChatGPT in the browser. For remote sign-in, use `rho auth login`.");
+                self.login = Some(tokio::spawn(async move {
+                    anyhow::ensure!(
+                        login.finish().await?.plan_usage,
+                        "plan usage was not allowed"
+                    );
+                    Ok(())
+                }));
+            }
+            Err(e) => self.view.notice(Level::Error, e.to_string()),
+        }
     }
 
-    /// Fetch account-specific metadata only for model actions, never for local history.
+    /// Lists the connected providers' models unless they are listed. An OpenAI model named outright works even
+    /// when the key may not list models.
     async fn load_models(&mut self, requested: &str) -> bool {
         let Some(ready) = &mut self.ready else {
             return false;
         };
-        if matches!(ready.connection, Connection::Disconnected) {
+        if ready.connections.is_empty() {
             self.view
                 .notice(Level::Info, "No provider connected · /connect");
-            self.modal = Some(Modal::Connect(Dialog::Providers));
+            self.modal = Some(Modal::Connect(Dialog::new()));
             return false;
         }
-        let api_key = matches!(ready.connection, Connection::ApiKey { .. });
-        // An explicit model must work even when the key has no list-models permission.
-        if api_key && !requested.is_empty() {
-            if !ready.connection.offers(&ready.models, requested) {
+        let openai_key = matches!(
+            ready.connections.get(Kind::OpenAi),
+            Some(crate::provider::Connection::Key { .. })
+        );
+        if openai_key
+            && let Some(id) = requested.strip_prefix("openai/")
+            && !ready.models.iter().any(|m| m.slug == requested)
+        {
+            if !ready.connections.offers(&ready.models, requested) {
                 self.view.notice(
                     Level::Warn,
                     format!("Invalid OpenAI model: {requested}; use /models to choose one"),
                 );
                 return false;
             }
-            if let Some(id) = requested.strip_prefix("openai/")
-                && !ready.models.iter().any(|m| m.slug == requested)
-            {
-                ready.models.push(crate::provider::Model::api(id));
-                ready.router.update(&ready.connection, &ready.models);
-            }
+            ready.models.push(Model::api(id));
             return true;
         }
-        if api_key || ready.models.is_empty() {
-            match ready.connection.models().await {
-                Ok(models) if !models.is_empty() => {
-                    ready.router.update(&ready.connection, &models);
-                    ready.models = models;
-                }
-                Ok(_) => {
-                    self.view
-                        .notice(Level::Warn, "This connection lists no models · /connect");
-                    return false;
-                }
-                Err(e) => {
-                    let hint = if api_key {
-                        "; select a known model with /models openai/<model-id>"
-                    } else {
-                        ""
-                    };
-                    self.view
-                        .notice(Level::Error, format!("Could not load models: {e}{hint}"));
-                    return false;
-                }
+        if ready.models.is_empty() {
+            let (models, problems) = ready.connections.models(&ready.registry).await;
+            for problem in problems {
+                let hint = if problem.starts_with("OpenAI:") && openai_key {
+                    "; select a known model with /models openai/<model-id>"
+                } else {
+                    ""
+                };
+                self.view.notice(
+                    Level::Warn,
+                    format!("Could not list models: {problem}{hint}"),
+                );
             }
+            if models.is_empty() {
+                self.view
+                    .notice(Level::Warn, "No connected provider lists models · /connect");
+                return false;
+            }
+            let Some(ready) = &mut self.ready else {
+                return false;
+            };
+            ready.models = models;
         }
         true
     }
@@ -1706,20 +1748,31 @@ impl App {
         }
         let ready = self.ready.as_ref().expect("loaded models");
         if self.model.is_empty() {
-            if matches!(ready.connection, Connection::ChatGpt(_)) {
-                self.model = ready.models[0].slug.clone();
+            // The plan's first model, on a ChatGPT plan; otherwise you choose.
+            let plan = ready
+                .models
+                .iter()
+                .find(|m| m.slug.starts_with("openai/"))
+                .filter(|_| {
+                    matches!(
+                        ready.connections.get(Kind::OpenAi),
+                        Some(Connection::ChatGpt(_))
+                    )
+                });
+            if let Some(first) = plan {
+                self.model = first.slug.clone();
             } else {
                 self.modal = Some(Modal::Models(ModelPicker::new(&ready.models, "", None)));
                 return false;
             }
         }
-        if !ready.connection.offers(&ready.models, &self.model) {
+        if !ready.connections.offers(&ready.models, &self.model) {
             self.view.notice(
                 Level::Warn,
                 format!(
-                    "{} is unavailable on {} · choose a model",
+                    "{} is not offered by a connected provider ({}) · choose a model",
                     self.model,
-                    ready.connection.label()
+                    ready.connections.label()
                 ),
             );
             self.modal = Some(Modal::Models(ModelPicker::new(
@@ -1941,7 +1994,10 @@ impl App {
         };
         // A server's model by its name, not its whole id.
         let name = match ready.models.iter().find(|m| m.slug == self.model) {
-            Some(m) if m.slug.starts_with(&format!("{}/", crate::provider::SERVER)) => {
+            Some(m)
+                if m.slug
+                    .starts_with(&format!("{}/", crate::provider::Kind::Server.name())) =>
+            {
                 format!("{} on the server", m.display_name)
             }
             _ => self.model.clone(),
@@ -2254,8 +2310,11 @@ impl App {
             if !ready.skills.is_empty() {
                 rows.push(("skills".into(), ready.skills.names().join(", ")));
             }
-            rows.push(("plan".into(), ready.connection.label()));
-            if matches!(ready.connection, Connection::ChatGpt(_)) {
+            rows.push(("providers".into(), ready.connections.label()));
+            if matches!(
+                ready.connections.get(Kind::OpenAi),
+                Some(Connection::ChatGpt(_))
+            ) {
                 rows.push(("usage".into(), manifatura::auth::openai::USAGE_URL.into()));
             }
         }
@@ -2304,19 +2363,20 @@ mod tests {
         store: Arc<manifatura::store::JsonlStore>,
         options: ChatOptions,
         servers: Vec<(String, crate::mcp::Entry)>,
-        connection: Connection,
+        connections: Connections,
     ) -> Prepared {
-        crate::agent::prepare(dir.to_path_buf(), store, options, servers, Ok(connection))
+        crate::agent::prepare(dir.to_path_buf(), store, options, servers, Ok(connections))
             .await
             .unwrap()
     }
 
     /// An API key that is never sent.
-    fn unused_key() -> Connection {
-        Connection::ApiKey {
+    fn unused_key() -> Connections {
+        Connections::of(vec![Connection::Key {
+            kind: Kind::OpenAi,
             key: "unused".into(),
             environment: false,
-        }
+        }])
     }
 
     /// An app with its workspace open and no provider connected, its screen empty; and the workspace's
@@ -2324,14 +2384,7 @@ mod tests {
     async fn ready_app(name: &str) -> (App, PathBuf) {
         let (dir, store) = temp_workspace(name);
         let mut app = App::new(dir.clone(), &test_options());
-        let prepared = prepare(
-            &dir,
-            store,
-            test_options(),
-            vec![],
-            Connection::Disconnected,
-        )
-        .await;
+        let prepared = prepare(&dir, store, test_options(), vec![], Connections::default()).await;
         app.ready(prepared).await.unwrap();
         app.view.take_committed();
         (app, dir)
@@ -2587,7 +2640,7 @@ mod tests {
         // Seed history separately so the test never sends a real provider request.
         let offline = manifatura::Runtime::builder()
             .store(prepared.store.clone())
-            .provider(crate::provider::Router::default())
+            .provider(manifatura::providers::Models::new())
             .build();
         let _ = offline
             .session(
@@ -2695,7 +2748,7 @@ mod tests {
         let options = test_options();
         let mut app = App::new(dir.clone(), &options);
         let servers = vec![("slow".into(), Entry::default())];
-        let mut prepared = prepare(&dir, store, options, servers, Connection::Disconnected).await;
+        let mut prepared = prepare(&dir, store, options, servers, Connections::default()).await;
         prepared.config_path = dir.join("config.toml");
         app.ready = Some(prepared);
         let initial = app.opening_mcp.spawn(std::future::pending());
@@ -2739,7 +2792,7 @@ mod tests {
         let (dir, store) = temp_workspace("offline");
         let rt = Runtime::builder()
             .store(store.clone())
-            .provider(crate::provider::Router::default())
+            .provider(manifatura::providers::Models::new())
             .build();
         let session = rt.session(&Agent::new("").name("rho"), id.clone());
         session.set_model("legacy-model").await.unwrap();
@@ -2754,7 +2807,7 @@ mod tests {
         options.model = None;
         options.resume = Some(id.to_string());
         let mut app = App::new(dir.clone(), &options);
-        let prepared = prepare(&dir, store, options, vec![], Connection::Disconnected).await;
+        let prepared = prepare(&dir, store, options, vec![], Connections::default()).await;
         assert!(
             prepared
                 .history
@@ -3030,12 +3083,14 @@ mod tests {
         )
         .await;
         let server = Server::new(&fake.url, None).unwrap();
-        let models = server.models().await.unwrap();
-        app.use_server(server, models).await;
+        app.use_server(server).await;
         // Its only model is the one used.
         assert_eq!(app.model, "server/qwen3.5-9b");
         let shown = format!("{:?}", app.view.take_committed());
-        assert!(shown.contains("OpenAI-compatible · server at"), "{shown}");
+        assert!(
+            shown.contains("OpenAI-compatible server · http://"),
+            "{shown}"
+        );
         assert!(
             shown.contains("qwen3.5-9b on the server at default effort"),
             "{shown}"
@@ -3914,14 +3969,7 @@ mod tests {
         let (dir, store) = temp_workspace("delete");
         let options = test_options();
         let mut app = App::new(dir.clone(), &options);
-        let prepared = prepare(
-            &dir,
-            store.clone(),
-            options,
-            vec![],
-            Connection::Disconnected,
-        )
-        .await;
+        let prepared = prepare(&dir, store.clone(), options, vec![], Connections::default()).await;
         let current = prepared.session();
         let child = SessionId::from(format!("{}.agent-child", current.id()).as_str());
         let other = SessionId::from("other-session");

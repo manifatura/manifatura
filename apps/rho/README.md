@@ -7,22 +7,29 @@ manifatura grows the pieces it needs; it is not published.
 cargo run -p rho                     # open the workspace; no sign-in needed
 cargo run -p rho -- --continue       # the latest session here
 cargo run -p rho -- --resume [ID]    # one of them, or the list
-cargo run -p rho -- models           # models for the active connection
+cargo run -p rho -- models           # models of every connected provider
 ```
 
-Use `/connect` → **OpenAI** to sign in with ChatGPT, enter an API key, or use `OPENAI_API_KEY`. The provider and the way to reach it are chosen in the command bar (← goes back a step); the key is typed in a block by the composer, and a record stays in the conversation once connected. Entered keys are masked and saved in `~/.config/rho/openai.json` (under `$XDG_CONFIG_HOME` if set), readable only by your user. Environment keys aren’t saved. An existing ChatGPT login stays active until you switch; `/status` shows which connection pays for requests.
+Use `/connect` to connect a provider. Several can be connected at once, and `/models` lists all of their models as `<provider>/<model id>`:
 
-`/connect` → **OpenAI-compatible server** connects to llama.cpp's `llama-server`, vLLM or a hosted API that speaks Chat Completions: enter its base URL (`http://localhost:8080/v1` to start with) and, if it takes one, a key. rho connects once the server lists its models, and keeps the server in the same file. A server with one model, as `llama-server` is, has it chosen; otherwise `/models` lists them as `server/<model id>`. rho takes the context window from llama.cpp's `/props` when the server has it.
+- **OpenAI**: sign in with ChatGPT to use your plan, enter an API key, or use `OPENAI_API_KEY`.
+- **Anthropic**: enter an API key, or use `ANTHROPIC_API_KEY`.
+- **OpenRouter**: enter an API key, or use `OPENROUTER_API_KEY`.
+- **OpenAI-compatible server**: see below.
 
-Use `/models` to choose a model. ChatGPT lists your plan’s models. With an API key, `/models` and `rho models` list the IDs OpenAI returns for that key, including models for other tasks. Choose a Responses model that supports tool calls. If your key cannot list models, use `/models openai/<model-id>` or `rho --model openai/<model-id>` directly. Older model settings without a provider prefix still refer to OpenAI.
+The provider and the way to reach it are chosen in the command bar (← goes back a step); a key is typed in a block by the composer, and a record stays in the conversation once connected. Entered keys are masked and saved in `~/.config/rho/connections.json` (under `$XDG_CONFIG_HOME` if set), readable only by your user. Environment keys aren’t saved. A provider you haven't set up in `/connect` is connected through its key in the environment when one is set, and OpenAI through the ChatGPT plan when rho is signed in to one. Choose **Disconnect** under a provider to stop using it, even with its key in the environment. `/status` shows what is connected.
+
+`/connect` → **OpenAI-compatible server** connects to llama.cpp's `llama-server`, vLLM or a hosted API that speaks Chat Completions: enter its base URL (`http://localhost:8080/v1` to start with) and, if it takes one, a key. rho connects once the server lists its models, and saves the server with the other connections. A server with one model, as `llama-server` is, has it chosen; otherwise `/models` lists them as `server/<model id>`. rho takes the context window from llama.cpp's `/props` when the server has it.
+
+Use `/models` to choose a model. ChatGPT lists your plan’s models; Anthropic, OpenRouter and a server list theirs, with the efforts each takes. With an OpenAI API key, `/models` and `rho models` list the IDs OpenAI returns for that key, including models for other tasks. Choose a Responses model that supports tool calls. If your key cannot list models, use `/models openai/<model-id>` or `rho --model openai/<model-id>` directly. A model ID without a provider prefix refers to OpenAI.
 
 ### Commands
 
 | Command | What it does |
 | --- | --- |
 | `rho auth login` | Opens the provider and connection picker. For ChatGPT over SSH, sign in on another machine and paste the address the browser ends on |
-| `rho auth logout` | Disconnects the active method. Removes an active saved key or signs out of the active ChatGPT account. Leaves environment variables alone |
-| `rho auth status` | Shows the active connection without printing keys; exits 1 if disconnected |
+| `rho auth logout` | Disconnects every provider, forgetting saved keys and signing out of ChatGPT. Environment keys stay set but aren't used until you connect again |
+| `rho auth status` | Shows each connected provider without printing keys; exits 1 if none is connected |
 | `rho mcp add <name> --url <url>` | Adds a server reached at a URL; `--header NAME=VALUE` and `--env-header NAME=VAR` (the value from the environment) for keys, `--eager` to offer its tools directly. When it asks for a sign-in, it signs in |
 | `rho mcp add <name> -- <command> [args]` | Adds a program; `--env KEY=VALUE` for its environment |
 | `rho mcp list` | Probes servers enabled in this workspace and reports why any others are off |

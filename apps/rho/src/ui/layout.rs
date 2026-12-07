@@ -300,42 +300,46 @@ impl App {
             lines.extend(block.lines(width));
             return Some(lines);
         }
-        let (block, keys) =
-            if let Some(super::Modal::Connect(crate::connect::Dialog::Key(key))) = &self.modal {
-                key_block(key, inner)
-            } else if let Some(sign) = &self.mcp_sign {
-                let mut body = vec![
-                    Line::default(),
-                    Line::raw(
-                        "Opened the sign-in in your browser. On another machine, open this there:",
-                    ),
-                    Line::styled(clip(&sign.url, inner), info()),
-                    Line::default(),
-                    Line::raw("then paste the address the browser ends on:"),
-                    Line::from(vec![
-                        Span::styled(clip(&sign.address, inner.saturating_sub(2)), bright()),
-                        Span::styled(" ", Style::new().bg(theme.text)),
-                    ]),
-                ];
-                if let Some(problem) = &sign.problem {
-                    body.push(Line::styled(clip(problem, inner), error()));
-                }
-                let block = super::block::Block::new(
-                    "sign in",
-                    theme.accent,
-                    vec![
-                        Span::styled(sign.name.clone(), bright()),
-                        Span::styled("  ›  waiting for your browser", dim()),
-                    ],
-                )
-                .fill(theme.waiting)
-                .facts(super::tasks::duration(sign.started.elapsed().as_secs()))
-                .status(super::block::Status::Running)
-                .body(body);
-                (block, "Enter use the pasted address · Esc cancel")
-            } else {
-                return None;
-            };
+        let (block, keys) = if let Some(super::Modal::Connect(
+            dialog @ (crate::connect::Dialog::Key { .. }
+            | crate::connect::Dialog::Url(_)
+            | crate::connect::Dialog::ServerKey { .. }),
+        )) = &self.modal
+        {
+            input_block(dialog, inner)
+        } else if let Some(sign) = &self.mcp_sign {
+            let mut body = vec![
+                Line::default(),
+                Line::raw(
+                    "Opened the sign-in in your browser. On another machine, open this there:",
+                ),
+                Line::styled(clip(&sign.url, inner), info()),
+                Line::default(),
+                Line::raw("then paste the address the browser ends on:"),
+                Line::from(vec![
+                    Span::styled(clip(&sign.address, inner.saturating_sub(2)), bright()),
+                    Span::styled(" ", Style::new().bg(theme.text)),
+                ]),
+            ];
+            if let Some(problem) = &sign.problem {
+                body.push(Line::styled(clip(problem, inner), error()));
+            }
+            let block = super::block::Block::new(
+                "sign in",
+                theme.accent,
+                vec![
+                    Span::styled(sign.name.clone(), bright()),
+                    Span::styled("  ›  waiting for your browser", dim()),
+                ],
+            )
+            .fill(theme.waiting)
+            .facts(super::tasks::duration(sign.started.elapsed().as_secs()))
+            .status(super::block::Status::Running)
+            .body(body);
+            (block, "Enter use the pasted address · Esc cancel")
+        } else {
+            return None;
+        };
         let mut lines = vec![Line::default()];
         lines.extend(block.lines(width));
         let mut hint = vec![Span::raw("   ")];
@@ -350,10 +354,14 @@ impl App {
         let (w, h) = (width as u16, height as u16);
         use super::Modal;
         match &self.modal {
-            Some(Modal::Connect(crate::connect::Dialog::Key(_))) => {}
+            Some(Modal::Connect(
+                crate::connect::Dialog::Key { .. }
+                | crate::connect::Dialog::Url(_)
+                | crate::connect::Dialog::ServerKey { .. },
+            )) => {}
             Some(Modal::Connect(dialog)) => {
                 let ready = self.ready.as_ref()?;
-                return Some(connect_list(dialog, &ready.connection, width, height));
+                return Some(connect_list(dialog, &ready.connections, width, height));
             }
             Some(Modal::Sessions(pick)) => {
                 return (!pick.delete).then(|| self.sessions_lines(width, height));
@@ -861,81 +869,119 @@ pub(super) fn hint_spans(hint: &str) -> Vec<Span<'static>> {
     spans
 }
 
-/// `/connect`'s choices, in the command bar: the providers, then how to reach the one chosen.
+/// `/connect`'s choices, in the command bar: the providers, each with how it is connected, then the ways to reach
+/// the one chosen.
 fn connect_list(
     dialog: &crate::connect::Dialog,
-    current: &crate::provider::Connection,
+    now: &crate::provider::Connections,
     width: usize,
     height: usize,
 ) -> Vec<Line<'static>> {
-    use crate::connect::{Dialog, METHODS};
-    let now = current.label();
-    let (scope, rows, selected, detail, keys): (_, Vec<palette::Row>, _, _, &[(&str, &str)]) =
+    use crate::connect::{Dialog, Way, ways};
+    use crate::provider::{Connection, Kind};
+    let (scope, rows, selected, detail, keys): (_, Vec<palette::Row>, _, String, &[(&str, &str)]) =
         match dialog {
-            Dialog::OpenAi(selected) => {
-                let set = std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.is_empty());
-                let rows = METHODS
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (name, about))| {
-                        let current = match i {
-                            0 => now == "ChatGPT plan",
-                            1 => now.contains("saved key"),
-                            _ => now.contains("environment"),
+            Dialog::Ways { kind, at } => {
+                let current = now.get(*kind);
+                let rows = ways(*kind, current.is_some())
+                    .into_iter()
+                    .map(|(way, name, about)| {
+                        let on = match (way, current) {
+                            (Way::ChatGpt, Some(Connection::ChatGpt(_))) => true,
+                            (Way::Key, Some(Connection::Key { environment, .. })) => !environment,
+                            (Way::Environment, Some(Connection::Key { environment, .. })) => {
+                                *environment
+                            }
+                            (Way::Server, Some(Connection::Server(_))) => true,
+                            _ => false,
                         };
+                        let unset = way == Way::Environment
+                            && kind.env().is_some_and(|var| {
+                                std::env::var(var).map_or(true, |k| k.trim().is_empty())
+                            });
                         palette::Row {
-                            mark: current.then(|| Span::styled("●", ok())),
-                            name: (*name).to_owned(),
-                            rest: vec![Span::raw((*about).to_owned())],
-                            facts: match (current, i, set) {
-                                (true, _, _) => "now".into(),
-                                (false, 2, false) => "not set".into(),
+                            mark: on.then(|| Span::styled("●", ok())),
+                            name,
+                            rest: vec![Span::raw(about)],
+                            facts: match (on, unset) {
+                                (true, _) => "now".into(),
+                                (false, true) => "not set".into(),
                                 _ => String::new(),
                             },
                             ..palette::Row::default()
                         }
                     })
                     .collect();
-                let detail = match selected {
-                    0 => "Signs in in your browser; the session goes on with the new connection.",
-                    1 => "Next: paste the key. rho keeps it in ~/.config/rho, owner-only.",
-                    _ => "Uses OPENAI_API_KEY from rho's environment; nothing is saved.",
+                let detail = match ways(*kind, current.is_some()).get(*at).map(|w| w.0) {
+                    Some(Way::ChatGpt) => {
+                        "Signs in in your browser; the session goes on with the new connection."
+                            .into()
+                    }
+                    Some(Way::Key) => {
+                        "Next: paste the key. rho keeps it in ~/.config/rho, owner-only.".into()
+                    }
+                    Some(Way::Environment) => format!(
+                        "Uses {} from rho's environment; nothing is saved.",
+                        kind.env().unwrap_or_default()
+                    ),
+                    Some(Way::Server) => "Next: its URL, then its key if it takes one.".into(),
+                    _ => "Its models leave /models; the others stay connected.".into(),
                 };
                 (
-                    "connect › OpenAI",
+                    "connect › provider",
                     rows,
-                    *selected,
+                    *at,
                     detail,
                     &[
                         ("↑↓", "move"),
-                        ("Enter", "connect"),
+                        ("Enter", "choose"),
                         ("←", "providers"),
                         ("Esc", "close"),
                     ][..],
                 )
             }
-            _ => (
-                "connect",
-                vec![palette::Row {
-                    name: "OpenAI".into(),
-                    rest: vec![Span::raw("models from your ChatGPT plan or an API key")],
-                    facts: now.to_owned(),
-                    ..palette::Row::default()
-                }],
-                0,
-                "The provider rho sends requests to; only OpenAI so far.",
-                &[("↑↓", "move"), ("Enter", "choose"), ("Esc", "close")][..],
-            ),
+            Dialog::Providers(at) => {
+                let rows = Kind::ALL
+                    .into_iter()
+                    .map(|kind| {
+                        let connection = now.get(kind);
+                        let about = match kind {
+                            Kind::OpenAi => "your ChatGPT plan or an API key",
+                            Kind::Anthropic => "Claude, with an API key",
+                            Kind::OpenRouter => "models from many providers, with one key",
+                            Kind::Server => {
+                                "llama.cpp, vLLM, or any server that speaks Chat Completions"
+                            }
+                        };
+                        palette::Row {
+                            mark: connection.is_some().then(|| Span::styled("●", ok())),
+                            name: kind.title().to_owned(),
+                            rest: vec![Span::raw(about)],
+                            facts: connection.map(Connection::how).unwrap_or_default(),
+                            ..palette::Row::default()
+                        }
+                    })
+                    .collect();
+                (
+                    "connect",
+                    rows,
+                    *at,
+                    "Connected providers' models are all in /models, as provider/model.".to_owned(),
+                    &[("↑↓", "move"), ("Enter", "choose"), ("Esc", "close")][..],
+                )
+            }
+            _ => return Vec::new(),
         };
+    let connected = now.iter().count();
     palette::List {
         scope,
         query: "",
         searches: false,
-        reach: format!("now: {now}"),
+        reach: format!("{connected} connected"),
         header: None,
         rows: &rows,
         selected,
-        name_width: 16,
+        name_width: 26,
         detail: vec![Line::styled(detail, dim())],
         keys,
         empty: String::new(),
@@ -943,31 +989,62 @@ fn connect_list(
     .lines(width, height)
 }
 
-/// `/connect`'s last step, the key, as a block that waits for you.
-fn key_block(key: &str, inner: usize) -> (super::block::Block, &'static str) {
+/// `/connect`'s typed steps, a key, a server's URL and the key it takes, as a block that waits for you.
+fn input_block(
+    dialog: &crate::connect::Dialog,
+    inner: usize,
+) -> (super::block::Block, &'static str) {
+    use crate::connect::Dialog;
     let theme = theme();
+    let masked = |text: &str| "•".repeat(text.chars().count().min(inner.saturating_sub(2)));
+    let (title, step, about, shown, note, keys) = match dialog {
+        Dialog::Key { kind, key } => (
+            kind.title().to_owned(),
+            "API key",
+            format!(
+                "Paste a key from {}. rho keeps it, owner-only.",
+                kind.keys_at()
+            ),
+            masked(key),
+            "",
+            "Enter save and connect · ← ways · Esc cancel",
+        ),
+        Dialog::Url(url) => (
+            "OpenAI-compatible server".to_owned(),
+            "URL",
+            "Its base URL, the one /models and /chat/completions are under.".to_owned(),
+            url.clone(),
+            "llama-server listens at http://localhost:8080/v1 unless told otherwise.",
+            "Enter next · ← providers · Esc cancel",
+        ),
+        Dialog::ServerKey { url, key } => (
+            url.clone(),
+            "key",
+            "Its API key, if it takes one.".to_owned(),
+            masked(key),
+            "Enter without one connects as it is.",
+            "Enter connect · ← URL · Esc cancel",
+        ),
+        _ => (String::new(), "", String::new(), String::new(), "", ""),
+    };
     let body = vec![
         Line::default(),
-        Line::raw("Paste a key from platform.openai.com/api-keys. rho keeps it, owner-only."),
+        Line::raw(about),
         Line::from(vec![
-            Span::styled(
-                "•".repeat(key.chars().count().min(inner.saturating_sub(2))),
-                bright(),
-            ),
+            Span::styled(shown, bright()),
             Span::styled(" ", Style::new().bg(theme.text)),
         ]),
-        Line::styled("Blank keeps the key rho already has.", dim()),
+        Line::styled(note, dim()),
     ];
     let block = super::block::Block::new(
         "connect",
         theme.accent,
         vec![
-            Span::styled("OpenAI", bright()),
-            Span::styled("  ›  API key", dim()),
+            Span::styled(title, bright()),
+            Span::styled(format!("  ›  {step}"), dim()),
         ],
     )
     .fill(theme.waiting)
-    .facts("? 3 of 3")
     .body(body);
-    (block, "Enter save and connect · ← methods · Esc cancel")
+    (block, keys)
 }

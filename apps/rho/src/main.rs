@@ -85,9 +85,20 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Models) => runtime.block_on(async {
-            for m in provider::Connection::load()?.models().await? {
-                println!("{:<24}{}", m.slug, m.display_name);
+            let connections = provider::Connections::load()?;
+            let registry = manifatura::providers::Models::new();
+            connections.register(&registry);
+            let (models, problems) = connections.models(&registry).await;
+            for m in &models {
+                println!("{:<40}{}", m.slug, m.display_name);
             }
+            for problem in &problems {
+                eprintln!("could not list models: {problem}");
+            }
+            anyhow::ensure!(
+                !connections.is_empty(),
+                "no provider connected; run rho auth login"
+            );
             Ok(())
         }),
         None => chat(cli, runtime),

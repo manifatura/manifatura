@@ -84,41 +84,51 @@ async fn login() -> Result<()> {
 pub(crate) async fn auth(command: Auth) -> Result<()> {
     use crate::{
         connect,
-        provider::{Connection, Method, choose},
+        provider::{Access, Connection, Connections, Kind},
     };
-    let current = Connection::load()?;
+    let current = Connections::load()?;
     match command {
         Auth::Login => {
             match connect::terminal(&current)? {
-                connect::Action::Choose(method, key) => {
-                    if method == Method::ChatGpt {
+                connect::Action::Connect(kind, access) => {
+                    if access == Access::ChatGpt {
                         login().await?;
                     }
-                    choose(method, key)?;
+                    crate::provider::connect(kind, access)?;
                 }
                 connect::Action::Server { url, key } => {
                     let server = crate::provider::Server::new(&url, key)?;
-                    let models = server.models().await?;
-                    crate::provider::choose_server(server)?;
+                    let models = Connections::probe(&server).await?;
+                    crate::provider::connect(Kind::Server, Access::Server(server))?;
                     let names: Vec<_> = models.iter().map(|m| m.display_name.as_str()).collect();
                     println!("Models: {}", names.join(", "));
                 }
+                connect::Action::Disconnect(kind) => {
+                    if let Some(Connection::ChatGpt(sign_in)) = current.get(kind) {
+                        sign_in.logout(false).await?;
+                    }
+                    crate::provider::disconnect(kind)?;
+                }
                 connect::Action::Cancel => return Ok(()),
             }
-            println!("{}", Connection::load()?.label());
+            println!("{}", Connections::load()?.label());
             Ok(())
         }
         Auth::Logout => {
-            if let Connection::ChatGpt(sign_in) = current {
+            if let Some(Connection::ChatGpt(sign_in)) = current.get(Kind::OpenAi) {
                 sign_in.logout(false).await?;
             }
-            choose(Method::Disconnected, None)?;
-            println!("Disconnected.");
+            for kind in Kind::ALL {
+                crate::provider::disconnect(kind)?;
+            }
+            println!("Disconnected every provider.");
             Ok(())
         }
         Auth::Status => {
-            println!("{}", current.label());
-            if let Connection::ChatGpt(login) = &current
+            for connection in current.iter() {
+                println!("{}", connection.label());
+            }
+            if let Some(Connection::ChatGpt(login)) = current.get(Kind::OpenAi)
                 && let Some(account) = login.account()
             {
                 println!(
@@ -129,7 +139,8 @@ pub(crate) async fn auth(command: Auth) -> Result<()> {
                     println!("Plan usage is not allowed; sign in again and allow it.");
                 }
             }
-            if matches!(current, Connection::Disconnected) {
+            if current.is_empty() {
+                println!("No provider connected.");
                 std::process::exit(1);
             }
             Ok(())

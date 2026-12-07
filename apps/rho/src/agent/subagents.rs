@@ -151,7 +151,11 @@ fn read_agents(dir: &Path, problems: &mut Vec<String>) -> Vec<(PathBuf, Definiti
             .map_err(|e| e.to_string())
             .and_then(|text| Definition::parse(&text))
         {
-            Ok(definition) => found.push((path, definition)),
+            Ok(mut definition) => {
+                // A bare model id is OpenAI's, as the registry names it.
+                definition.model = definition.model.map(|m| crate::provider::qualified(&m));
+                found.push((path, definition))
+            }
             Err(error) => problems.push(format!("{}: {error}; left out", path.display())),
         }
     }
