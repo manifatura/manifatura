@@ -6,6 +6,7 @@ mod cli;
 mod connect;
 mod mcp;
 mod paths;
+mod pricing;
 mod provider;
 mod tools;
 mod trust;

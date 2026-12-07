@@ -687,6 +687,7 @@ mod tests {
             name: "apply_patch".into(),
             output: "done".into(),
             is_error: false,
+            duration_ms: 0,
         });
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         term.draw(|f| app.draw_screen(f)).unwrap();
@@ -790,6 +791,7 @@ mod tests {
             name: "apply_patch".into(),
             output: "done".into(),
             is_error: false,
+            duration_ms: 0,
         });
         for i in 0..40 {
             app.view.push(Item::User(format!("message {i}")));
@@ -1003,7 +1005,7 @@ mod tests {
         app.view.apply(&Event::MessageAppended {
             turn: "t".into(),
             message: Message::assistant(&reply),
-            usage: None,
+            call: None,
         });
         term.draw(|frame| app.draw_screen(frame)).unwrap();
         let body = conversation_area(app.transcript.area);
@@ -1101,6 +1103,7 @@ mod tests {
                 name: "read".into(),
                 output: "line".into(),
                 is_error: false,
+                duration_ms: 0,
             });
             let position = draw(&mut app, &mut term);
             if i < 4 {
@@ -1128,6 +1131,7 @@ mod tests {
             name: "exec_command".into(),
             output: "Process running with session ID 2\nOutput:\n".into(),
             is_error: false,
+            duration_ms: 0,
         });
         for i in 0..8 {
             view.push(Item::answer(&format!("answer {i}")));
@@ -1162,6 +1166,7 @@ mod tests {
             name: "write_stdin".into(),
             output: "Process running with session ID 2\nOutput:\n".into(),
             is_error: false,
+            duration_ms: 0,
         });
         assert_eq!(last_answer_row(&mut view), thinking);
     }
@@ -1185,6 +1190,7 @@ mod tests {
             name: "exec_command".into(),
             output: "Process exited with code 1\nOutput:\nproblem".into(),
             is_error: false,
+            duration_ms: 0,
         });
         transcript.update(&mut view, 60);
         assert_eq!(transcript.items.len(), 1);
@@ -1209,6 +1215,7 @@ mod tests {
                 name: name.into(),
                 output: output.into(),
                 is_error: false,
+                duration_ms: 0,
             });
         };
         call(
@@ -1268,6 +1275,7 @@ mod tests {
                 name: "exec_command".into(),
                 output: format!("Process exited with code {code}\nOutput:\nlog\n"),
                 is_error: false,
+                duration_ms: 0,
             });
         }
         view.apply(&Event::ActionStarted {
@@ -1282,6 +1290,7 @@ mod tests {
             name: "grep".into(),
             output: "match".into(),
             is_error: false,
+            duration_ms: 0,
         });
         view.push(Item::answer("Done."));
         transcript.update(&mut view, 80);
@@ -1369,6 +1378,7 @@ mod tests {
             name: "update_plan".into(),
             output: "Plan updated".into(),
             is_error: false,
+            duration_ms: 0,
         });
         view.take_committed().remove(0)
     }
@@ -1660,7 +1670,7 @@ mod tests {
         app.view.apply(&Event::MessageAppended {
             turn: "t".into(),
             message: Message::assistant(&history),
-            usage: None,
+            call: None,
         });
         app.view.apply(&Event::TextDelta {
             turn: "next".into(),

@@ -73,9 +73,9 @@ For servers that support OAuth Client ID Metadata Documents (CIMD), set `client_
   first): deleting files recursively, throwing away git changes or history, running as another user, writing
   to a disk, changing permissions recursively, running downloaded code (`curl … | sh`), and MCP tools that
   delete or send. They offer no rule to remember. `/rules` lists them.
-- **Auto mode**: `/auto` stops the questions for the session, but for the guards and your own `ask` rules.
-  It is never saved; `/new`, `/sessions` or resuming turns it off, and
-  `/auto off` stops it.
+- **Auto mode**: Shift-Tab stops the questions for the session, but for the guards and your own `ask` rules;
+  Shift-Tab again starts them. The footer shows `AUTO` while it is on. It is never saved; `/new`, `/sessions`
+  or resuming turns it off.
 
 - **Context**: the session keeps every tool result, but the model is sent only the current turn's and the previous
   one's; older ones become a one-line stub it can act on by calling the tool again. A long turn drops its own oldest
@@ -86,8 +86,8 @@ For servers that support OAuth Client ID Metadata Documents (CIMD), set `client_
   are the ones the model takes. `/effort` opens the current model's efforts alone; `/effort <level>` and
   `/effort default` set one from the composer. A choice holds for this session and becomes where new ones start: rho writes it to
   `model` and `effort` in your config. A session keeps the model and effort it last ran on, whatever your defaults
-  become later; `--model` and `--effort` choose for one run without saving. With no `model` in the config, a new
-  ChatGPT session starts on the plan's first model at `default`; API-key mode asks you to choose.
+  become later; `--model` and `--effort` choose for one run without saving. rho never chooses a model for you: with no
+  `model` in the config, none is shown, and sending opens `/models`.
 - **Rewind**: as each turn starts, rho snapshots the workspace (what `.gitignore` leaves out is left out) in a git
   repository of its own, never your `.git`. `/rewind` goes back to before one of your messages: the code, the
   conversation, or both. A conversation that goes back leaves the screen at that message, with the message back in
@@ -245,8 +245,14 @@ is a block of its own. Answers wrap to the available transcript width. The compo
 with its text aligned to the answer. A turn keeps one plan block, brought up to date as the plan moves on; when
 the turn finishes, a step still in progress is ticked. Secondary text is grey, never the terminal's faint mode. There is no header: the sandbox and the session are in
 `/status`, and rho only says at the start when it runs without a sandbox. The footer shows the model in bright, then
-effort and a context meter that turns yellow at 80% and red at 95%, and on the right the keys
-that matter now. An approval is a block that waits for you, each answer led by its letter.
+effort, a context meter that turns yellow at 80% and red at 95%, what the session has spent and the folder, and on the
+right the keys that matter now. A dim line under each turn gives its model, how long it took, how fast the model wrote
+and what it cost (`anthropic/claude-opus-5-5 · 12s · 45.2 tok/s · $0.031`), and a finished call shows how long it ran.
+
+What a call costs is what its provider reports (OpenRouter), or else its price in [models.dev](https://models.dev)'s
+catalog, which rho fetches at each start into `~/.cache/rho` and reads from there when offline. Each call's cost is saved
+in its session. A call rho can't price is counted as unknown, and the total shows `+`; ChatGPT-plan and server calls cost
+nothing. An approval is a block that waits for you, each answer led by its letter.
 
 `/models` lists the models, a row each with its efforts, `default` first, and the session's model marked `●`: ↑↓
 move to a model at `default`, ←→ change the effort, Enter uses them here and for new sessions.

@@ -98,12 +98,6 @@ pub(super) const COMMANDS: &[Command] = &[
         Needs::Workspace,
     ),
     Command::new(
-        "/auto",
-        "[off]",
-        "run without asking for this session, but for the guards",
-        Needs::Workspace,
-    ),
-    Command::new(
         "/trust",
         "[off]",
         "apply this workspace's allow rules, or stop",
@@ -287,7 +281,6 @@ impl App {
             "/models" | "/effort" => self.choose_model(command, argument).await,
             "/tasks" => self.open_tasks(),
             "/kill" => self.kill(argument),
-            "/auto" => self.auto(argument),
             "/trust" => self.trust(argument),
             "/rules" => self.show_rules(),
             "/new" => self.new_session(),
@@ -432,22 +425,18 @@ impl App {
         }
     }
 
-    /// `/auto [off]`: for this session, what would ask runs without asking, but for the guards.
-    fn auto(&mut self, argument: &str) {
+    /// Shift-Tab: auto mode on or off. For this session, what would ask runs without asking, but for the guards.
+    pub(super) fn toggle_auto(&mut self) {
         let Some(ready) = &self.ready else {
             return;
         };
-        let text = match argument {
-            "" => {
-                ready.auto.set(true);
-                "auto mode: what would ask runs without asking, for this session; the guards still ask \
-                 (/rules lists them) (/auto off to stop)"
-            }
-            "off" => {
-                ready.auto.set(false);
-                "auto mode off: calls ask again"
-            }
-            _ => "/auto runs without asking for this session; /auto off stops",
+        let on = !ready.auto.on();
+        ready.auto.set(on);
+        let text = if on {
+            "auto mode: what would ask runs without asking, for this session; the guards still ask \
+             (/rules lists them) (Shift-Tab to stop)"
+        } else {
+            "auto mode off: calls ask again"
         };
         self.view.notice(Level::Info, text);
     }

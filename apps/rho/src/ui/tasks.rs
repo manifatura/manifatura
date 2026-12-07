@@ -107,12 +107,12 @@ pub(crate) enum Action {
     Focus(usize),
 }
 
-/// `secs` as the panel says it: 12s, 4m, 2h.
+/// Seconds as people read them: `42s`, `6m 20s`, `2h 5m`. Every duration rho shows reads this way.
 pub(crate) fn duration(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs}s"),
-        60..3600 => format!("{}m", secs / 60),
-        _ => format!("{}h", secs / 3600),
+        60..3600 => format!("{}m {}s", secs / 60, secs % 60),
+        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
     }
 }
 
@@ -799,10 +799,10 @@ mod tests {
     }
 
     #[test]
-    fn durations_are_short() {
+    fn durations_read_one_way() {
         assert_eq!(duration(12), "12s");
-        assert_eq!(duration(125), "2m");
-        assert_eq!(duration(7300), "2h");
+        assert_eq!(duration(125), "2m 5s");
+        assert_eq!(duration(7300), "2h 1m");
     }
 
     #[test]

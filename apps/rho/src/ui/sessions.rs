@@ -283,11 +283,11 @@ impl App {
         self.events = None;
         self.undo = None;
         self.abort = None;
-        self.context = None;
         self.background.clear();
         if let Some(ready) = &mut self.ready {
             ready.select(id);
         }
+        self.read_context();
         self.subscribe_when_ready();
     }
 }

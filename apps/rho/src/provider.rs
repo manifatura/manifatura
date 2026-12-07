@@ -499,6 +499,11 @@ impl Connections {
                 }
             }
         }
+        // A plan or a server is not billed by the token: its calls cost nothing here.
+        crate::pricing::global().set_unbilled(self.0.iter().filter_map(|(c, _)| match c {
+            Connection::ChatGpt(_) | Connection::Server(_) => Some(c.kind().name().to_owned()),
+            Connection::Key { .. } => None,
+        }));
         // OpenAI's catalog says little of a model's limits; the plan's windows are set as its models load.
         registry.set_override(
             Kind::OpenAi.name(),

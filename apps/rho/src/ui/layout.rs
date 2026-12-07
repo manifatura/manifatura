@@ -733,92 +733,107 @@ impl App {
         } else {
             area
         };
-        let mut parts = Vec::new();
+        let viewing = self.viewing().and_then(|i| self.children.get(i));
+        // Auto mode, first and in the warning colour: it asks less, so it should never go unseen.
+        let auto = self.ready.as_ref().is_some_and(|ready| ready.auto.on());
+        // The badge, then a space.
+        let badge_width = if auto { AUTO_BADGE.len() as u16 + 1 } else { 0 };
+        let mut parts: Vec<(Part, String)> = Vec::new();
         if !self.model.is_empty() {
-            parts.extend([
-                self.model.clone(),
-                format!("{} effort", self.effort_label()),
-            ]);
+            parts.push((Part::Model, self.model.clone()));
+            parts.push((Part::Effort, format!("{} effort", self.effort_label())));
         }
         // The context as a meter, coloured as it fills: from 80% and from 95%.
-        let mut warn = None;
+        let mut fill = None;
         match self.context {
             Some((used, Some(window))) => {
                 let (bar, style) = meter(used, window, 8);
-                parts.push(format!("{bar} context"));
-                warn = Some((parts.len() - 1, style));
+                parts.push((Part::Context, format!("{bar} context")));
+                fill = Some(style);
             }
-            Some((used, None)) => parts.push(format!("{} context", tokens(used))),
+            Some((used, None)) => parts.push((Part::Context, format!("{} context", tokens(used)))),
             None => {}
         }
-        parts.retain(|p| !p.is_empty());
-        if self.ready.as_ref().is_some_and(|ready| ready.auto.on()) {
-            parts.push("auto".into());
+        // What the session and its subagents spent.
+        if let Some(spent) = self
+            .ready
+            .as_ref()
+            .and_then(|ready| crate::pricing::global().spend(&ready.id).label())
+        {
+            parts.push((Part::Cost, spent));
         }
         let running = self.running_tasks();
-        let tasks_at = (running > 0).then(|| {
-            parts.push(format!("{running} in background"));
-            parts.len() - 1
-        });
+        if running > 0 {
+            parts.push((Part::Tasks, format!("{running} in background")));
+        }
+        if !self.place.is_empty() {
+            parts.push((Part::Place, self.place.clone()));
+        }
         // A subagent shown: where you are, and how to get back.
-        let viewing = self.viewing().and_then(|i| self.children.get(i));
         if let Some(child) = viewing {
             parts.clear();
             if let Some(model) = &child.status.model {
-                parts.push(model.clone());
+                parts.push((Part::Model, model.clone()));
             }
             parts.extend([
-                "‹ main".into(),
-                format!("{} subagent", child.agent),
-                child.state(),
+                (Part::Other, "‹ main".into()),
+                (Part::Other, format!("{} subagent", child.agent)),
+                (Part::Other, child.state()),
             ]);
         }
-        let mut left = parts.join(" · ");
-        let at = |parts: &[String], at: usize| {
+        let tasks = (running > 0 && viewing.is_none()) || !self.children.is_empty();
+        let hint = self.footer_hint(viewing.is_some(), tasks, body.width);
+        // What does not fit beside the hint goes, least needed first: the folder shortened, then gone, then the
+        // spend, then the effort, then the context.
+        let room = (body.width.saturating_sub(badge_width) as usize)
+            .saturating_sub(Line::raw(hint).width() + 1);
+        let joined = |parts: &[(Part, String)]| {
+            parts
+                .iter()
+                .map(|(_, p)| p.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        let width = |parts: &[(Part, String)]| Line::raw(joined(parts).as_str()).width();
+        if let Some(i) = parts.iter().position(|(part, _)| *part == Part::Place)
+            && width(&parts) > room
+        {
+            let others = width(&parts) - Line::raw(parts[i].1.as_str()).width();
+            match shorten_place(&self.place, room.saturating_sub(others)) {
+                Some(place) => parts[i].1 = place,
+                None => {
+                    parts.remove(i);
+                }
+            }
+        }
+        for drop in [Part::Cost, Part::Effort, Part::Context] {
+            if width(&parts) > room {
+                parts.retain(|(part, _)| *part != drop);
+            }
+        }
+        let mut left = joined(&parts);
+        let at = |parts: &[(Part, String)], at: usize| {
             let before = parts[..at]
                 .iter()
-                .map(|p| Line::raw(p.as_str()).width() + 3)
+                .map(|(_, p)| Line::raw(p.as_str()).width() + 3)
                 .sum::<usize>();
             Rect {
-                x: body.x + before as u16,
-                width: Line::raw(parts[at].as_str()).width() as u16,
+                x: body.x + badge_width + before as u16,
+                width: Line::raw(parts[at].1.as_str()).width() as u16,
                 ..body
             }
         };
-        let warn = warn
-            .filter(|_| viewing.is_none())
-            .map(|(i, style)| (at(&parts, i), parts[i].clone(), style));
+        let fill = fill.filter(|_| viewing.is_none()).and_then(|style| {
+            let i = parts.iter().position(|(part, _)| *part == Part::Context)?;
+            Some((at(&parts, i), parts[i].1.clone(), style))
+        });
         // The tasks label answers clicks.
-        self.tasks_button = tasks_at
+        self.tasks_button = parts
+            .iter()
+            .position(|(part, _)| *part == Part::Tasks)
             .filter(|_| viewing.is_none())
             .map(|i| at(&parts, i));
-        let tasks = self.tasks_button.is_some() || !self.children.is_empty();
-        let hint = if self.session_pick().is_some_and(|pick| pick.delete) {
-            ""
-        } else if matches!(self.modal, Some(super::Modal::Connect(_))) || self.mcp_sign.is_some() {
-            "Esc cancel"
-        } else if self.transcript.selected.is_some() {
-            "Enter open · c copy · @ attach · Alt-↑↓ next · Esc back"
-        } else if self.strip.is_some() {
-            "↑↓ select · Enter show · t tasks · Esc back"
-        } else if viewing.is_some() {
-            "← → agents · ↓ list · Esc back to main"
-        } else if self.files.active() {
-            "↑↓ select · Tab/Enter insert · Esc close"
-        } else if self.view.is_busy() && body.width < 65 {
-            "Esc interrupt"
-        } else if self.view.is_busy() {
-            "Enter steer · Esc interrupt"
-        } else if !self.completions().is_empty() {
-            "↑↓ select · Tab complete · Esc close"
-        } else if self.has_agents() {
-            "← → agents · ↓ list · / commands"
-        } else if tasks {
-            "Ctrl-K everything · ↓ tasks · @ files · / commands"
-        } else {
-            "Ctrl-K everything · @ files · / commands"
-        };
-        let gap = (body.width as usize)
+        let gap = (body.width.saturating_sub(badge_width) as usize)
             .saturating_sub(Line::raw(&left).width() + Line::raw(hint).width());
         let replaced =
             gap == 0 && viewing.is_none() && (self.view.is_busy() || self.files.active());
@@ -832,6 +847,13 @@ impl App {
         }
         // The model bright, the rest grey; then the keys that matter now, each key bright.
         let mut spans = Vec::new();
+        if auto {
+            spans.push(Span::styled(
+                AUTO_BADGE,
+                warn().add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            ));
+            spans.push(Span::raw(" "));
+        }
         match left.split_once(" · ") {
             Some((model, rest)) if viewing.is_none() && !replaced => {
                 spans.push(Span::styled(model.to_owned(), bright()));
@@ -844,11 +866,75 @@ impl App {
             spans.extend(hint_spans(hint));
         }
         f.render_widget(Line::from(spans), body);
-        if let Some((mut area, text, style)) = warn.filter(|_| !replaced) {
+        if let Some((mut area, text, style)) = fill.filter(|_| !replaced) {
             area.width = area.width.min(body.right().saturating_sub(area.x));
             f.render_widget(Line::styled(text, style), area);
         }
     }
+
+    /// The keys that matter now, for the footer's right.
+    fn footer_hint(&self, viewing: bool, tasks: bool, width: u16) -> &'static str {
+        if self.session_pick().is_some_and(|pick| pick.delete) {
+            ""
+        } else if matches!(self.modal, Some(super::Modal::Connect(_))) || self.mcp_sign.is_some() {
+            "Esc cancel"
+        } else if self.transcript.selected.is_some() {
+            "Enter open · c copy · @ attach · Alt-↑↓ next · Esc back"
+        } else if self.strip.is_some() {
+            "↑↓ select · Enter show · t tasks · Esc back"
+        } else if viewing {
+            "← → agents · ↓ list · Esc back to main"
+        } else if self.files.active() {
+            "↑↓ select · Tab/Enter insert · Esc close"
+        } else if self.view.is_busy() && width < 65 {
+            "Esc interrupt"
+        } else if self.view.is_busy() {
+            "Enter steer · Esc interrupt"
+        } else if !self.completions().is_empty() {
+            "↑↓ select · Tab complete · Esc close"
+        } else if self.has_agents() {
+            "← → agents · ↓ list · / commands"
+        } else if tasks {
+            "Ctrl-K everything · ↓ tasks · @ files · / commands"
+        } else {
+            "Ctrl-K everything · @ files · / commands"
+        }
+    }
+}
+
+/// The footer's first mark while auto mode is on.
+const AUTO_BADGE: &str = " AUTO ";
+
+/// A footer part, for what goes first when the footer is short.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Model,
+    Effort,
+    Context,
+    Cost,
+    Tasks,
+    Place,
+    Other,
+}
+
+/// `place` in at most `width`: whole, else its last folders after `…/`, else its last folder alone; `None` when
+/// not even that fits.
+fn shorten_place(place: &str, width: usize) -> Option<String> {
+    let fits = |text: &str| Line::raw(text).width() <= width;
+    if fits(place) {
+        return Some(place.to_owned());
+    }
+    let folders: Vec<&str> = place.split('/').filter(|f| !f.is_empty()).collect();
+    for from in 1..folders.len() {
+        let tail = format!("…/{}", folders[from..].join("/"));
+        if fits(&tail) {
+            return Some(tail);
+        }
+    }
+    folders
+        .last()
+        .map(|last| last.to_string())
+        .filter(|last| fits(last))
 }
 
 /// A key hint, `↑↓ select · Tab complete`, with each key bright and what it does grey.

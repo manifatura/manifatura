@@ -6,6 +6,7 @@ mod approval;
 mod block;
 mod clipboard;
 mod commands;
+mod facts;
 mod files;
 mod layout;
 mod listing;
@@ -206,10 +207,12 @@ struct App {
     /// The task panel's rows' screen lines, and the footer's tasks label, for clicks.
     task_rows: Vec<(Rect, usize)>,
     tasks_button: Option<Rect>,
-    /// The context the last model call started with, and the window.
+    /// The session's context as its next request would send it, and the window: as its status gives them.
     context: Option<(u64, Option<u32>)>,
     model: String,
     effort: Option<Effort>,
+    /// The working directory for people (`~/…`), for the footer.
+    place: String,
     /// Whether the sidebar shows, and your themes, for `/theme`.
     sidebar: bool,
     sidebar_area: Rect,
@@ -289,6 +292,8 @@ async fn screen(
     } = start;
     let mut app = App::new(cwd.clone(), &options);
     app.start_mcp(&mcp);
+    // models.dev's prices, for what calls cost: the copy rho has, then a fresh one.
+    tokio::spawn(crate::pricing::load(crate::paths::cache_dir()));
     let mut loading = Some(tokio::spawn(crate::agent::prepare(
         cwd,
         store,
@@ -388,13 +393,33 @@ async fn restore_view(
 ) {
     let mut calls = subagent_calls(ready, id).await;
     match entries {
-        Ok(entries) => view.recall_edits(&entries),
+        Ok(entries) => {
+            view.recall_edits(&entries);
+            // The line under each turn, from the branch shown.
+            view.set_turn_facts(facts::turns(&facts::branch(&entries)));
+            recount_spend(ready, id, &entries).await;
+        }
         Err(error) => view.notice(
             Level::Warn,
             format!("could not read this session's edits: {error}"),
         ),
     }
     view.replay_with(history, &mut calls);
+}
+
+/// Counts again what session `id` and its subagents spent, from the costs saved in their records.
+async fn recount_spend(ready: &Prepared, id: &SessionId, entries: &[manifatura::Entry]) {
+    let mut sessions = vec![entries.to_vec()];
+    if let Ok(metas) = ready.runtime.store().list().await {
+        for meta in metas {
+            if meta.lineage.as_ref().is_some_and(|l| &l.root == id)
+                && let Ok(child) = ready.runtime.store().load(&meta.id).await
+            {
+                sessions.push(child);
+            }
+        }
+    }
+    crate::pricing::global().recount(id, &sessions);
 }
 
 /// The calls of each subagent `parent` started, by the id of the task call that started it, read from their
@@ -478,6 +503,7 @@ fn composer() -> TextArea<'static> {
 
 impl App {
     fn new(cwd: PathBuf, options: &ChatOptions) -> Self {
+        let place = crate::paths::tilde(&cwd);
         let mut view = View::new();
         view.verbosity = options.verbosity;
         Self {
@@ -487,6 +513,7 @@ impl App {
             view,
             input: composer(),
             files: files::FilePicker::new(cwd),
+            place,
             history: Vec::new(),
             browsing: None,
             log: VecDeque::new(),
@@ -578,6 +605,7 @@ impl App {
         self.sessions = recent_sessions(prepared.store.as_ref()).await?;
         let entries = std::mem::take(&mut prepared.entries);
         self.ready = Some(prepared);
+        self.read_context();
         self.recall_rewind(&entries).await;
         self.subscribe_when_ready();
         Ok(())
@@ -624,6 +652,14 @@ impl App {
     }
 
     /// What the session's receiver gave: an event, word that some were missed, or its end.
+    /// The session's context, as its status gives it: measured by the last reply, estimated after.
+    pub(super) fn read_context(&mut self) {
+        let Some(ready) = &self.ready else { return };
+        let status = ready.session().status();
+        self.context =
+            Some((status.context_tokens, status.context_window)).filter(|(tokens, _)| *tokens > 0);
+    }
+
     async fn session_event(&mut self, received: Result<Event, broadcast::error::RecvError>) {
         match received {
             Ok(event) => self.event(event).await,
@@ -635,6 +671,7 @@ impl App {
     /// A session event: to the transcript, and the context meter.
     async fn event(&mut self, event: Event) {
         self.main_view().apply(&event);
+        self.read_context();
         match &event {
             // What a task call asks names its subagent in the task list.
             Event::ActionStarted {
@@ -648,13 +685,6 @@ impl App {
                     .find_map(|key| input[key].as_str())
                     .unwrap_or_default();
                 self.asked.insert(call_id.clone(), asked.to_owned());
-            }
-            Event::StepStarted {
-                context_tokens,
-                context_window,
-                ..
-            } => {
-                self.context = Some((*context_tokens, *context_window));
             }
             // A command a call left running is followed until it exits.
             Event::ActionResult { name, output, .. } if name == EXEC_TOOL => {
@@ -1180,6 +1210,13 @@ impl App {
         if self.completion_key(key) {
             return;
         }
+        // Shift-Tab: auto mode on or off; not while a completion list is open, where it would surprise.
+        if key.code == KeyCode::BackTab {
+            if self.completions().is_empty() {
+                self.toggle_auto();
+            }
+            return;
+        }
         if !matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Tab) {
             self.picked = 0;
         }
@@ -1627,11 +1664,11 @@ impl App {
             .iter()
             .filter(|m| m.slug.starts_with(&format!("{}/", Kind::Server.name())))
             .collect();
-        let note = match served.as_slice() {
-            [only] => format!("using {}", only.display_name),
-            served => format!("{} models · /models to choose one", served.len()),
+        // Nothing is chosen for you, even a server's only model: until you choose, no model is shown.
+        let note = match served.len() {
+            1 => "1 model · /models to choose it".to_owned(),
+            n => format!("{n} models · /models to choose one"),
         };
-        let only = (served.len() == 1).then(|| served[0].slug.clone());
         let text = ready
             .connections
             .get(Kind::Server)
@@ -1643,9 +1680,6 @@ impl App {
             note,
         });
         ready.models = models;
-        if let Some(model) = only {
-            self.use_model(model, None).await;
-        }
     }
 
     /// OpenAI through the ChatGPT plan: signs in first unless rho is signed in to a plan that allows it.
@@ -1747,24 +1781,10 @@ impl App {
             return false;
         }
         let ready = self.ready.as_ref().expect("loaded models");
+        // Nothing is chosen for you, on any connection: you choose.
         if self.model.is_empty() {
-            // The plan's first model, on a ChatGPT plan; otherwise you choose.
-            let plan = ready
-                .models
-                .iter()
-                .find(|m| m.slug.starts_with("openai/"))
-                .filter(|_| {
-                    matches!(
-                        ready.connections.get(Kind::OpenAi),
-                        Some(Connection::ChatGpt(_))
-                    )
-                });
-            if let Some(first) = plan {
-                self.model = first.slug.clone();
-            } else {
-                self.modal = Some(Modal::Models(ModelPicker::new(&ready.models, "", None)));
-                return false;
-            }
+            self.modal = Some(Modal::Models(ModelPicker::new(&ready.models, "", None)));
+            return false;
         }
         if !ready.connections.offers(&ready.models, &self.model) {
             self.view.notice(
@@ -1934,6 +1954,7 @@ impl App {
             name: manifatura::kit::task::TASK_TOOL.into(),
             output: report.output.clone(),
             is_error: report.is_error,
+            duration_ms: 0,
         });
         let outcome = if aborted {
             manifatura::Outcome::Aborted
@@ -2113,7 +2134,8 @@ impl App {
         if running {
             view.follow(&history);
         } else {
-            // Its end was among the events missed.
+            // Its end was among the events missed; those still on their way show nothing read again.
+            view.already_shown();
             self.abort = None;
         }
         *shown = view;
@@ -2278,10 +2300,13 @@ impl App {
 
     /// The session's state, a row each: what, and its value.
     fn status(&self) -> Vec<(String, String)> {
-        let mut rows = vec![(
-            "model".to_owned(),
-            format!("{} · {} effort", self.model, self.effort_label()),
-        )];
+        let mut rows = Vec::new();
+        if !self.model.is_empty() {
+            rows.push((
+                "model".to_owned(),
+                format!("{} · {} effort", self.model, self.effort_label()),
+            ));
+        }
         match self.context {
             Some((used, Some(window))) => rows.push((
                 "context".into(),
@@ -2296,6 +2321,15 @@ impl App {
             None => {}
         }
         if let Some(ready) = &self.ready {
+            let spend = crate::pricing::global().spend(&ready.id);
+            if let Some(label) = spend.label() {
+                let unknown = match spend.unknown {
+                    0 => String::new(),
+                    1 => " · 1 call could not be priced".into(),
+                    n => format!(" · {n} calls could not be priced"),
+                };
+                rows.push(("spent".into(), format!("{label}{unknown}")));
+            }
             rows.push(("session".into(), ready.id.to_string()));
             rows.push(("sandbox".into(), ready.sandbox.clone()));
             if let Some(path) = &ready.base.file {
@@ -3058,6 +3092,105 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Replies once, with what the call cost as the provider reports it.
+    struct Billed;
+
+    impl manifatura::Provider for Billed {
+        fn stream(
+            &self,
+            _: manifatura::ModelRequest,
+            _: manifatura::Abort,
+        ) -> manifatura::BoxStream<'static, manifatura::StreamEvent> {
+            use futures_util::StreamExt;
+            use manifatura::{Content, Message, Response, Role, StopReason, StreamEvent, Usage};
+            futures_util::stream::iter([
+                StreamEvent::MessageStarted { phase: None },
+                StreamEvent::TextDelta("done".into()),
+                StreamEvent::Done(Response {
+                    message: Message::new(Role::Assistant, vec![Content::text("done")]),
+                    stop: StopReason::Stop,
+                    usage: Usage {
+                        input: 1_000,
+                        output: 20,
+                        cost: Some(1_200_000_000),
+                        ..Usage::default()
+                    },
+                }),
+            ])
+            .boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_shows_its_model_time_and_cost_under_it_and_its_session_keeps_the_cost() {
+        use manifatura::Runtime;
+        let (dir, store) = temp_workspace("turn-cost");
+        let mut app = App::new(dir.clone(), &test_options());
+        let mut ready = prepare(&dir, store.clone(), test_options(), vec![], unused_key()).await;
+        ready.runtime = Runtime::builder()
+            .store(store.clone())
+            .env(ready.env.clone())
+            .provider(Billed)
+            .build();
+        app.named.insert(ready.id.clone());
+        app.ready(ready).await.unwrap();
+        app.view.take_committed();
+
+        app.send("hello".into(), "hello".into()).await;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), app.events.as_mut().unwrap().recv())
+                .await
+            {
+                Ok(received) => app.session_event(received).await,
+                Err(_) => panic!("the turn did not end"),
+            }
+            if !app.view.is_busy() {
+                break;
+            }
+        }
+        let shown = app.view.take_committed();
+        let line = shown
+            .iter()
+            .find_map(|item| match item {
+                Item::Facts(line) => Some(line.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{shown:?}"));
+        assert!(line.starts_with("openai/gpt-test · "), "{line}");
+        assert!(line.ends_with(" · $0.0012"), "{line}");
+        // What the session spent, in the footer and /status.
+        let screen = rendered(&mut app, 160, 6);
+        assert!(screen.contains("$0.0012"), "{screen}");
+        assert!(
+            app.status()
+                .iter()
+                .any(|(name, value)| name == "spent" && value == "$0.0012"),
+            "{:?}",
+            app.status()
+        );
+
+        // Its cost is in the session, and shows under the turn when it is opened again.
+        let ready = app.ready.as_ref().unwrap();
+        let entries = ready.session().entries().await.unwrap();
+        assert_eq!(crate::pricing::saved(&entries), [Some(1_200_000_000)]);
+        let history = manifatura::Entry::history(&entries);
+        let mut view = View::new();
+        restore_view(
+            &mut view,
+            ready,
+            &ready.id,
+            Ok::<_, String>(entries),
+            &history,
+        )
+        .await;
+        let replayed = view.take_committed();
+        assert!(
+            matches!(replayed.last(), Some(Item::Facts(again)) if again.ends_with("$0.0012")),
+            "{replayed:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_turn_runs_through_an_openai_compatible_server() {
         use crate::provider::{Server, fake};
@@ -3084,13 +3217,18 @@ mod tests {
         .await;
         let server = Server::new(&fake.url, None).unwrap();
         app.use_server(server).await;
-        // Its only model is the one used.
-        assert_eq!(app.model, "server/qwen3.5-9b");
+        // Even its only model is not chosen for you.
+        assert_eq!(app.model, "openai/gpt-test");
         let shown = format!("{:?}", app.view.take_committed());
         assert!(
             shown.contains("OpenAI-compatible server · http://"),
             "{shown}"
         );
+        assert!(shown.contains("1 model · /models to choose it"), "{shown}");
+        let screen = rendered(&mut app, 120, 8);
+        assert!(!screen.contains("qwen"), "{screen}");
+        app.use_model("server/qwen3.5-9b".into(), None).await;
+        let shown = format!("{:?}", app.view.take_committed());
         assert!(
             shown.contains("qwen3.5-9b on the server at default effort"),
             "{shown}"
@@ -3545,6 +3683,7 @@ mod tests {
             name: "task".into(),
             output: "Fourteen services failed against the writer.".into(),
             is_error: false,
+            duration_ms: 0,
         });
         app.children[0].finished =
             Some((std::time::Instant::now(), manifatura::Outcome::Completed));
@@ -3695,6 +3834,7 @@ mod tests {
             name: "update_plan".into(),
             output: "Plan updated".into(),
             is_error: false,
+            duration_ms: 0,
         });
         let draw = |app: &mut App, width: u16| {
             let mut term = Terminal::new(TestBackend::new(width, 20)).unwrap();
@@ -3714,6 +3854,69 @@ mod tests {
                 assert!(screen.contains(text), "{text}: {screen}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn shift_tab_turns_auto_mode_on_and_off_and_the_footer_shows_it_first() {
+        let (mut app, dir) = ready_app("auto-key").await;
+        let footer = |app: &mut App| {
+            let screen = rendered(app, 120, 8);
+            screen.lines().last().unwrap_or_default().to_owned()
+        };
+        assert!(!footer(&mut app).contains("AUTO"));
+        app.key(KeyEvent::from(KeyCode::BackTab)).await;
+        assert!(app.ready.as_ref().unwrap().auto.on());
+        let shown = footer(&mut app);
+        assert!(shown.starts_with("\" AUTO  "), "{shown}");
+        app.key(KeyEvent::from(KeyCode::BackTab)).await;
+        assert!(!app.ready.as_ref().unwrap().auto.on());
+        assert!(!footer(&mut app).contains("AUTO"));
+        // Not while a completion list is open.
+        app.input.insert_str("/se");
+        assert!(!app.completions().is_empty());
+        app.key(KeyEvent::from(KeyCode::BackTab)).await;
+        assert!(!app.ready.as_ref().unwrap().auto.on());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn with_no_model_chosen_none_is_shown() {
+        let mut app = loading_app();
+        app.model.clear();
+        app.sidebar = true;
+        let screen = rendered(&mut app, 120, 8);
+        assert!(
+            !screen.contains("effort") && !screen.contains("· default"),
+            "{screen}"
+        );
+        assert!(app.status().iter().all(|(name, _)| name != "model"));
+    }
+
+    #[test]
+    fn the_footer_shortens_the_folder_then_drops_it_then_the_effort() {
+        let mut app = loading_app();
+        app.place = "~/dev/onatm/manifatura".into();
+        let footer = |app: &mut App, width| {
+            let screen = rendered(app, width, 8);
+            screen.lines().last().unwrap_or_default().to_owned()
+        };
+        let wide = footer(&mut app, 120);
+        assert!(
+            wide.contains("gpt-test · high effort · ~/dev/onatm/manifatura"),
+            "{wide}"
+        );
+        let narrower = footer(&mut app, 82);
+        assert!(narrower.contains("· …/manifatura"), "{narrower}");
+        let narrow = footer(&mut app, 70);
+        assert!(
+            !narrow.contains("manifatura") && narrow.contains("high effort"),
+            "{narrow}"
+        );
+        let narrowest = footer(&mut app, 55);
+        assert!(
+            !narrowest.contains("effort") && narrowest.contains("gpt-test"),
+            "{narrowest}"
+        );
     }
 
     #[test]

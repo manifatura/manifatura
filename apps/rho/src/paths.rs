@@ -49,6 +49,11 @@ fn base(name: &str, fallback: &str) -> PathBuf {
 }
 
 /// rho's config directory.
+/// rho's cache: `$XDG_CACHE_HOME/rho`, or `~/.cache/rho`.
+pub(crate) fn cache_dir() -> PathBuf {
+    base("XDG_CACHE_HOME", ".cache").join("rho")
+}
+
 pub(crate) fn config_dir() -> PathBuf {
     base("XDG_CONFIG_HOME", ".config").join("rho")
 }
@@ -342,6 +347,21 @@ fn fold(old: &Path, config: &Path, key: &str, inner: Option<&str>) -> Result<Opt
         config.display(),
         backup.display()
     )))
+}
+
+/// `path` for people: under the home directory, as `~/…`.
+pub(crate) fn tilde(path: &Path) -> String {
+    match std::env::var_os("HOME").map(PathBuf::from) {
+        Some(home) if !home.as_os_str().is_empty() && path.starts_with(&home) => {
+            let rest = path.strip_prefix(&home).unwrap_or(path);
+            if rest.as_os_str().is_empty() {
+                "~".to_owned()
+            } else {
+                format!("~/{}", rest.display())
+            }
+        }
+        _ => path.display().to_string(),
+    }
 }
 
 /// `path` with a leading `~` as the home directory.

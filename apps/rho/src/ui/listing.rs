@@ -77,7 +77,7 @@ pub(crate) struct Listing {
 }
 
 /// The keys, as `/help` lists them.
-pub(crate) const KEYS: [(&str, &str); 18] = [
+pub(crate) const KEYS: [(&str, &str); 19] = [
     (
         "Alt-↑ Alt-↓",
         "select a block; Enter opens it, c copies it, @ attaches it, Esc lets go",
@@ -100,6 +100,10 @@ pub(crate) const KEYS: [(&str, &str); 18] = [
     ("/", "the commands, as you type"),
     ("@", "pick a file"),
     ("Tab", "complete"),
+    (
+        "Shift-Tab",
+        "auto mode on or off: run without asking for this session, but for the guards",
+    ),
     (
         "← →",
         "on an empty composer: step through the session and its subagents",

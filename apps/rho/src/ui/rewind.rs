@@ -144,7 +144,7 @@ impl App {
         if report.branched {
             // The transcript goes back too: what came after the message is gone from the screen.
             self.redraw().await;
-            self.context = None;
+            self.read_context();
             if let Some(text) = text {
                 self.input = composer();
                 self.input.insert_str(&text);

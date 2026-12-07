@@ -99,11 +99,14 @@ impl App {
             ),
             None => (self.model.as_str(), self.effort, self.context),
         };
-        let effort = format!(" · {}", crate::agent::effort_label(effort));
-        out.push(Line::from(vec![
-            Span::raw(model.to_owned()),
-            Span::styled(effort, dim()),
-        ]));
+        // No model chosen: nothing shown for it.
+        if !model.is_empty() {
+            let effort = format!(" · {}", crate::agent::effort_label(effort));
+            out.push(Line::from(vec![
+                Span::raw(model.to_owned()),
+                Span::styled(effort, dim()),
+            ]));
+        }
         match context {
             Some((used, Some(window))) => {
                 let (bar, style) = meter(used, window, 16);

@@ -25,6 +25,7 @@ use self::exec::{exec_exit, exec_facts, exec_session, exec_tail};
 pub(crate) use self::tool::ToolKind;
 use super::block::{self, Block, Status};
 use super::row::{Fold, Row, Text};
+use super::tasks::duration;
 use super::text::{markdown, markdown_text, plain, plain_text};
 pub(crate) use super::theme::{accent, dim};
 use super::theme::{bright, info, text, theme};
@@ -53,6 +54,8 @@ pub(crate) enum Item {
     /// Reads and searches made back to back.
     Explored(Vec<Arc<ToolOutput>>),
     Notice(Level, String),
+    /// What a turn came to, under it: its model, time, speed and cost.
+    Facts(String),
     /// What an action you took came to: `connect` · `OpenAI · ChatGPT plan`, with a note on the right.
     Record {
         kind: String,
@@ -385,8 +388,21 @@ impl ToolOutput {
         ToolKind::of(&self.name).command() && exec_session(&self.output).is_some()
     }
 
-    /// The facts on the block's first row, and whether they say it failed (a command's exit code).
+    /// The facts on the block's first row, and whether they say it failed (a command's exit code): what it came to,
+    /// then how long it ran when that was a second or more.
     fn facts(&self) -> (String, bool) {
+        let (facts, failed) = self.outcome_facts();
+        let ran = self
+            .seconds
+            .filter(|s| *s >= 1 && !self.subagent && self.command_started.is_none());
+        match ran {
+            Some(seconds) => (join(facts, &duration(seconds)), failed),
+            None => (facts, failed),
+        }
+    }
+
+    /// What the call came to, for its block's first row, and whether that says it failed.
+    fn outcome_facts(&self) -> (String, bool) {
         if self.subagent {
             // A replayed subagent may not know its calls.
             let calls = match self.children.len() {
@@ -763,14 +779,6 @@ fn tool_details(name: &str, input: &Value) -> Details {
     }
 }
 
-/// Seconds as `42s` or `6m 20s`.
-fn duration(seconds: u64) -> String {
-    match seconds {
-        0..60 => format!("{seconds}s"),
-        _ => format!("{}m {}s", seconds / 60, seconds % 60),
-    }
-}
-
 /// An update between calls: `rho` and the text, outside any block.
 fn update(text: &str, opens: bool, width: usize) -> Vec<Row> {
     let lead = " ".repeat(block::INSET);
@@ -987,6 +995,15 @@ impl Item {
                     .rows(width),
             ),
             Item::Notice(Level::Info, text) => out.extend(block::notice_rows(text, width)),
+            Item::Facts(text) => {
+                // Right under the turn's last block, dim.
+                out.clear();
+                out.extend(
+                    plain_text(text, inner, dim())
+                        .into_iter()
+                        .map(|row| Row::from(row.led(Span::raw("  ")))),
+                );
+            }
             Item::Notice(level, text) => {
                 let (word, colour) = match level {
                     Level::Error => ("error", theme.error),
@@ -1313,7 +1330,8 @@ impl CallCard {
             scope: self.scope,
             output: output.to_owned(),
             is_error,
-            seconds: seconds.filter(|_| self.subagent),
+            // Under a second is not shown, live or replayed; a subagent's time always is.
+            seconds: seconds.filter(|s| self.subagent || *s >= 1),
             children,
             subagent: self.subagent,
             details: self.details,
@@ -1350,6 +1368,12 @@ impl Running {
 /// the part still being written is live, so text never moves once it is on the screen.
 pub(crate) struct View {
     committed: Vec<Item>,
+    /// The model calls of the turn under way, for the line under it.
+    turn_calls: Vec<super::facts::Call>,
+    /// The lines of a stored conversation's turns, in order, for its replay.
+    turn_facts: Vec<Option<String>>,
+    /// Read again after its turn ended: that turn's late events are ignored until the next starts.
+    ended: bool,
     /// The reply's text so far, and how much of it is already in the scrollback.
     streaming: String,
     streamed: usize,
@@ -1433,6 +1457,9 @@ impl View {
         Self {
             edits: HashMap::new(),
             committed: Vec::new(),
+            turn_calls: Vec::new(),
+            turn_facts: Vec::new(),
+            ended: false,
             streaming: String::new(),
             streamed: 0,
             reasoning: String::new(),
@@ -1558,6 +1585,10 @@ impl View {
     /// Shows a turn under way, for a conversation joined while it runs (`messages`, as replayed): the calls
     /// without results yet run on, and its events take it from here.
     pub(crate) fn follow(&mut self, messages: &[Message]) {
+        // The turn under way has no line yet: it gets one when it ends.
+        if matches!(self.committed.last(), Some(Item::Facts(_))) {
+            self.committed.pop();
+        }
         let answered: std::collections::HashSet<&str> = messages
             .iter()
             .flat_map(|m| &m.content)
@@ -1581,6 +1612,12 @@ impl View {
         self.since = Some(Instant::now());
         self.joined = true;
         self.replay = Some(Replay::new(messages));
+    }
+
+    /// The conversation was read again after its turn ended: that turn's events still on their way are in it, and
+    /// show nothing more.
+    pub(crate) fn already_shown(&mut self) {
+        self.ended = true;
     }
 
     /// Whether `event` is one the conversation read on joining already showed. Events come in the order their
@@ -1905,7 +1942,19 @@ impl View {
         self.commands.clear();
         self.exploring.clear();
         let mut calls = std::collections::HashMap::new();
+        // Each turn's line goes after it: before the next user message, and after the last turn.
+        let mut facts = std::mem::take(&mut self.turn_facts).into_iter();
+        let mut turns = 0usize;
         for message in messages {
+            if message.role == Role::User {
+                if turns > 0
+                    && let Some(Some(line)) = facts.next()
+                {
+                    self.flush_explored();
+                    self.push(Item::Facts(line));
+                }
+                turns += 1;
+            }
             for content in &message.content {
                 match (message.role, content) {
                     (Role::System, Content::Text { text, .. }) => {
@@ -1969,9 +2018,25 @@ impl View {
             }
         }
         self.flush_explored();
+        if turns > 0
+            && let Some(Some(line)) = facts.next()
+        {
+            self.push(Item::Facts(line));
+        }
+    }
+
+    /// The lines of the turns of the conversation replayed next, in order ([`super::facts::turns`]).
+    pub(crate) fn set_turn_facts(&mut self, facts: Vec<Option<String>>) {
+        self.turn_facts = facts;
     }
 
     pub(crate) fn apply(&mut self, event: &Event) {
+        if self.ended {
+            match event {
+                Event::TurnStarted { .. } => self.ended = false,
+                _ => return,
+            }
+        }
         if self.replayed(event) {
             return;
         }
@@ -1979,6 +2044,7 @@ impl View {
             Event::TurnStarted { .. } => {
                 self.activity = Activity::Thinking;
                 self.since = Some(Instant::now());
+                self.turn_calls.clear();
                 self.planned = false;
             }
             Event::StepStarted { .. } => {
@@ -2006,7 +2072,11 @@ impl View {
                 self.commit_text(false);
                 self.activity = Activity::Generating;
             }
-            Event::MessageAppended { message, .. } if message.role == Role::Assistant => {
+            Event::MessageAppended { message, call, .. } if message.role == Role::Assistant => {
+                if let Some(call) = call {
+                    let cost = crate::pricing::global().cost(call);
+                    self.turn_calls.push(super::facts::Call::new(call, cost));
+                }
                 self.finish_reply();
                 // If nothing streamed, render the stored text with its original boundaries.
                 if !self.streamed_text || std::mem::take(&mut self.joined) {
@@ -2048,6 +2118,7 @@ impl View {
                 name,
                 output,
                 is_error,
+                duration_ms,
                 ..
             } => {
                 let tool = match self.running.iter().position(|r| &r.call_id == call_id) {
@@ -2056,7 +2127,8 @@ impl View {
                         if !*is_error {
                             self.track(&running.card.tool, &running.card.input);
                         }
-                        let seconds = running.started.elapsed().as_secs();
+                        // How long it ran, after any approval.
+                        let seconds = duration_ms / 1000;
                         let exec = running.card.name == "exec_command";
                         let mut tool =
                             running
@@ -2119,7 +2191,11 @@ impl View {
                     }
                 }
                 self.activity = Activity::Idle;
-                self.since = None;
+                let seconds = self.since.take().map(|since| since.elapsed().as_secs());
+                let calls = std::mem::take(&mut self.turn_calls);
+                if let Some(line) = super::facts::line(&calls, seconds) {
+                    self.push(Item::Facts(line));
+                }
                 match outcome {
                     Outcome::Aborted => self.notice(Level::Warn, "interrupted"),
                     Outcome::Failed => self.notice(
@@ -2357,6 +2433,7 @@ mod tests {
             name: "task".into(),
             output: "main is in src/main.rs:1".into(),
             is_error: false,
+            duration_ms: 0,
         });
         let items = view.take_committed();
         let lines = squash(&items[0].lines(60));
@@ -2384,6 +2461,7 @@ mod tests {
             name: name.into(),
             output: output.into(),
             is_error: false,
+            duration_ms: 0,
         });
         squash(&view.take_committed()[0].lines(80))
     }
@@ -2536,6 +2614,7 @@ mod tests {
             name: name.into(),
             output: output.into(),
             is_error,
+            duration_ms: 0,
         });
         live.apply(&Event::TurnCompleted {
             turn: "t".into(),
@@ -2711,6 +2790,7 @@ mod tests {
             name: "apply_patch".into(),
             output: output.into(),
             is_error,
+            duration_ms: 0,
         });
         let live = squash(&view.take_committed()[0].lines(80));
         assert_eq!(live.iter().any(|row| row == "▎ 42 preserved"), !is_error);
@@ -2847,6 +2927,7 @@ mod tests {
             name: "update_plan".into(),
             output: "Plan updated".into(),
             is_error: false,
+            duration_ms: 0,
         });
         view.apply(&Event::TurnCompleted {
             turn,
@@ -2888,7 +2969,7 @@ mod tests {
         view.apply(&Event::MessageAppended {
             turn: turn.clone(),
             message: Message::assistant("Let me look."),
-            usage: None,
+            call: None,
         });
         view.apply(&Event::ActionStarted {
             turn: turn.clone(),
@@ -2903,6 +2984,7 @@ mod tests {
             name: "grep".into(),
             output: "src/main.rs:1: fn main() {\nsrc/bin.rs:3: fn main() {".into(),
             is_error: false,
+            duration_ms: 0,
         });
         view.apply(&Event::TurnCompleted {
             turn,
@@ -2957,7 +3039,7 @@ mod tests {
         let appended = Event::MessageAppended {
             turn: "t".into(),
             message: message.clone(),
-            usage: None,
+            call: None,
         };
         let rows = |view: &mut View| {
             view.take_committed()
@@ -3059,7 +3141,7 @@ mod tests {
         view.apply(&Event::MessageAppended {
             turn: turn.clone(),
             message: Message::assistant("ignored"),
-            usage: None,
+            call: None,
         });
         assert_eq!(
             view.take_committed(),
@@ -3074,7 +3156,7 @@ mod tests {
         view.apply(&Event::MessageAppended {
             turn,
             message: Message::new(Role::Assistant, Vec::new()),
-            usage: None,
+            call: None,
         });
         assert!(
             matches!(&view.take_committed()[..], [Item::Reasoning { text, .. }] if text == "Look at the file.")
@@ -3104,7 +3186,7 @@ mod tests {
         view.apply(&Event::MessageAppended {
             turn: turn.clone(),
             message: Message::assistant("Looking. Done."),
-            usage: None,
+            call: None,
         });
         let items = view.take_committed();
         let lines = |item: &Item| squash(&item.lines(40));
@@ -3169,6 +3251,7 @@ mod tests {
                 name: name.into(),
                 output: output.into(),
                 is_error,
+                duration_ms: 0,
             });
             history.push(Message::new(
                 Role::Assistant,
@@ -3252,6 +3335,7 @@ mod tests {
                 name: name.into(),
                 output: "a\nb".into(),
                 is_error: false,
+                duration_ms: 0,
             });
         }
         assert!(view.running_lines(60).is_empty());
@@ -3267,6 +3351,7 @@ mod tests {
             name: "apply_patch".into(),
             output: "M src/main.rs".into(),
             is_error: false,
+            duration_ms: 0,
         });
         let items = view.take_committed();
         assert!(matches!(&items[..], [Item::Explored(calls), Item::Tool(_)] if calls.len() == 2));
@@ -3304,6 +3389,7 @@ mod tests {
                 name: name.into(),
                 output: output.into(),
                 is_error,
+                duration_ms: 0,
             });
         }
         // A look still going is the block's last row.
@@ -3489,7 +3575,7 @@ mod tests {
         view.apply(&Event::MessageAppended {
             turn: "t".into(),
             message: Message::new(Role::Assistant, vec![text("The start, and the end")]),
-            usage: None,
+            call: None,
         });
         let shown = format!("{:?}", view.take_committed());
         assert!(shown.contains("The start, and the end"), "{shown}");
@@ -3507,7 +3593,7 @@ mod tests {
         view.apply(&Event::MessageAppended {
             turn: "t".into(),
             message: Message::new(Role::Assistant, vec![text("Streamed whole.")]),
-            usage: None,
+            call: None,
         });
         let shown = format!("{:?}", view.take_committed());
         assert_eq!(shown.matches("Streamed whole.").count(), 1, "{shown}");
@@ -3553,7 +3639,7 @@ mod tests {
             Event::MessageAppended {
                 turn: turn(),
                 message: first,
-                usage: None,
+                call: None,
             },
             Event::ActionStarted {
                 turn: turn(),
@@ -3567,6 +3653,7 @@ mod tests {
                 name: "read".into(),
                 output: "contents".into(),
                 is_error: false,
+                duration_ms: 0,
             },
         ] {
             view.apply(&event);
@@ -3586,7 +3673,7 @@ mod tests {
             view.apply(&Event::MessageAppended {
                 turn: turn(),
                 message: Message::new(Role::Assistant, vec![text(reply)]),
-                usage: None,
+                call: None,
             });
         }
         let shown = format!("{:?}", view.take_committed());

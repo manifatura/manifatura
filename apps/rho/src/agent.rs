@@ -4,7 +4,7 @@
 //! Every command runs in the sandbox without asking; the model asks to leave it (`sandbox_permissions:
 //! require_escalated`), and that, typing into a command outside it, and MCP tools ask through the agent's
 //! `Approvals`, unless a rule allows them. Reads, patches inside the workspace, plans and skills never ask.
-//! In auto mode (`/auto`, for the session) those run without asking too. In either mode the guards
+//! In auto mode (Shift-Tab, for the session) those run without asking too. In either mode the guards
 //! ([`guards`]) ask, whatever the rules allow.
 
 mod guards;
@@ -357,7 +357,9 @@ pub(crate) async fn prepare(
         .hooks(kit::compaction::drop_old_results())
         .hooks(kit::compaction::auto(0.85, summarizer.clone()))
         .hooks(kit::compaction::on_overflow(summarizer))
-        .hooks(overflow_seen(&overflowed));
+        .hooks(overflow_seen(&overflowed))
+        // Each call's cost, saved in its session as it lands.
+        .hooks(crate::pricing::global().hooks());
 
     let runtime = Runtime::builder()
         .provider(registry.clone())
