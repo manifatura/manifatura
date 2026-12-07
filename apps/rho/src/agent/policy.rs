@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use manifatura::policy::{Action, Effect, Entry, Policy, Rule, Rules};
+use manifatura::policy::{Effect, Entry, Policy, Rule, Rules};
 use manifatura::tools::exec::{Exec, is_escalation};
 
 use super::guards;
@@ -87,7 +87,7 @@ pub(super) fn policy(
         )
         .when_named(
             "typing into a command outside the sandbox",
-            move |a, cx| typing.types_into_escalated(&as_call(a), cx.session),
+            move |a, cx| typing.types_into_escalated(&a.name, &a.input, cx.session),
             Effect::Ask,
         );
     for tool in ALLOWED {
@@ -114,21 +114,13 @@ pub(super) fn policy(
         }))
 }
 
-/// `action` as the tool call it is, for checks that take one.
-fn as_call(action: &Action) -> manifatura::ToolCall {
-    manifatura::ToolCall {
-        id: action.call_id.clone().unwrap_or_default(),
-        name: action.name.clone(),
-        input: action.input.clone(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use manifatura::kit::Approvals;
     use manifatura::kit::agents::Definition;
     use manifatura::kit::task::{Subagent, Task};
+    use manifatura::policy::Action;
     use manifatura::{Agent, Runtime, SessionId, Tool, ToolCall};
     use serde_json::json;
 
