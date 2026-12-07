@@ -31,9 +31,10 @@ pub(crate) struct Ask {
 
 impl Ask {
     pub(crate) fn new(request: Request) -> Self {
-        let session = match request.call.name.as_str() {
+        let session = match request.action.name.as_str() {
             "exec_command" | "write_stdin" => "Allow this command for the session",
-            _ => "Allow this tool for the session",
+            _ if request.action.is_call() => "Allow this tool for the session",
+            _ => "Allow this for the session",
         };
         let mut choices = vec![
             Choice {
@@ -49,7 +50,8 @@ impl Ask {
                 answer: Answer::AllowAlways,
             },
         ];
-        if let Some(rules) = &request.remember {
+        if !request.grants.is_empty() {
+            let rules = request.grants.join(", ");
             match request.places.as_slice() {
                 [] => choices.push(Choice {
                     label: format!("Always allow {rules}"),
@@ -139,7 +141,13 @@ impl Ask {
     }
 
     fn question(&self) -> String {
-        let call = &self.request.call;
+        let call = &self.request.action;
+        // What the code asking says it is about to do, for an action that is not a tool call.
+        if let (false, Some(summary)) = (call.is_call(), &call.summary) {
+            let mut chars = summary.chars();
+            let first = chars.next().map(|c| c.to_uppercase().collect::<String>());
+            return format!("{}{}?", first.unwrap_or_default(), chars.as_str());
+        }
         let escalated = call.input["sandbox_permissions"] == "require_escalated";
         match call.name.as_str() {
             "exec_command" if escalated => "Run this command outside the sandbox?".into(),
@@ -150,13 +158,14 @@ impl Ask {
             ),
             "apply_patch" => "Apply this patch?".into(),
             "read" => "Read this file?".into(),
-            name => format!("Run {name}?"),
+            name if call.is_call() => format!("Run {name}?"),
+            name => format!("Allow {name}?"),
         }
     }
 
     fn target(&self) -> String {
-        let input = &self.request.call.input;
-        let field = match self.request.call.name.as_str() {
+        let input = &self.request.action.input;
+        let field = match self.request.action.name.as_str() {
             "exec_command" => "cmd",
             "write_stdin" => "chars",
             "apply_patch" => "input",
@@ -294,7 +303,7 @@ mod tests {
         };
         let mut r = Request::new(SessionId::from("s"), call).reason("Installs the dependencies.");
         if let Some(rules) = remember {
-            r = r.remember(rules);
+            r = r.grants([rules]);
         }
         r
     }
@@ -308,7 +317,7 @@ mod tests {
         };
         let r = Request::new(SessionId::from("s.researcher-1"), call)
             .agent("researcher")
-            .remember("mcp__datadog__execute_code")
+            .grants(["mcp__datadog__execute_code"])
             .places(["in this workspace", "everywhere"]);
         let ask = Ask::new(r);
         let text: String = ask

@@ -6,7 +6,7 @@
 //! the question says why it asks. They see inside `$(…)` and `bash -c '…'`, and past `xargs`, `env` and `sudo`;
 //! they are a check, not a boundary: the sandbox is.
 
-use manifatura::ToolCall;
+use manifatura::policy::Action;
 use manifatura::policy::shell::{self, Parsed};
 use manifatura::policy::{Context, Policy};
 
@@ -36,11 +36,13 @@ pub(crate) fn guards(mut policy: Policy) -> Policy {
     for kind in KINDS {
         policy = policy.guard(*kind, move |call, _| danger(call) == Some(*kind));
     }
-    policy.guard(MCP, |_, cx: Context<'_>| cx.alias.is_some_and(mcp_danger))
+    policy.guard(MCP, |a: &Action, _: Context<'_>| {
+        a.alias.as_deref().is_some_and(mcp_danger)
+    })
 }
 
 /// The command line a call runs or types: `exec_command`'s, or what `write_stdin` types into a command.
-fn line(call: &ToolCall) -> Option<&str> {
+fn line(call: &Action) -> Option<&str> {
     match call.name.as_str() {
         "exec_command" => call.input["cmd"].as_str(),
         "write_stdin" => call.input["chars"].as_str(),
@@ -49,7 +51,7 @@ fn line(call: &ToolCall) -> Option<&str> {
 }
 
 /// What makes a call dangerous, if anything does.
-pub(crate) fn danger(call: &ToolCall) -> Option<&'static str> {
+pub(crate) fn danger(call: &Action) -> Option<&'static str> {
     line_danger(line(call)?, DEPTH)
 }
 
@@ -222,12 +224,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn cmd(line: &str) -> ToolCall {
-        ToolCall {
-            id: "c".into(),
-            name: "exec_command".into(),
-            input: json!({ "cmd": line }),
-        }
+    fn cmd(line: &str) -> Action {
+        Action::new("exec_command", json!({ "cmd": line }))
     }
 
     #[test]
@@ -286,11 +284,10 @@ mod tests {
 
     #[test]
     fn typing_into_a_command_is_checked_too() {
-        let typing = ToolCall {
-            id: "c".into(),
-            name: "write_stdin".into(),
-            input: json!({ "session_id": 1, "chars": "rm -rf /\n" }),
-        };
+        let typing = Action::new(
+            "write_stdin",
+            json!({ "session_id": 1, "chars": "rm -rf /\n" }),
+        );
         assert_eq!(danger(&typing), Some(DELETES));
     }
 

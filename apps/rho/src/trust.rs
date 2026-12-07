@@ -40,9 +40,9 @@ impl WorkspaceRules {
     /// trust recorded under `config_dir`.
     pub(crate) fn load(config_dir: &Path, workspace: &Path, project: Rules) -> Result<Self> {
         let local = paths::local_config(workspace)?;
-        // Only grants depend on it, so git runs only when there are some.
+        // Only allow rules depend on it, so git runs only when there are some.
         let local_tracked =
-            !local.rules.grants().is_empty() && tracked(workspace, paths::LOCAL_CONFIG);
+            !local.rules.allows().is_empty() && tracked(workspace, paths::LOCAL_CONFIG);
         let canonical = workspace
             .canonicalize()
             .with_context(|| format!("opening {}", workspace.display()))?;
@@ -57,18 +57,18 @@ impl WorkspaceRules {
         })
     }
 
-    /// The grants that wait for trust, as `file: rule`, whether or not they are trusted.
+    /// The allow rules that wait for trust, as `file: rule`, whether or not they are trusted.
     pub(crate) fn needing_trust(&self) -> Vec<String> {
         let mut out: Vec<String> = self
             .project
-            .grants()
+            .allows()
             .into_iter()
             .map(|g| format!("{}: {g}", paths::PROJECT_CONFIG))
             .collect();
         if self.local_tracked {
             out.extend(
                 self.local
-                    .grants()
+                    .allows()
                     .into_iter()
                     .map(|g| format!("{}: {g}", paths::LOCAL_CONFIG)),
             );
@@ -142,8 +142,8 @@ impl WorkspaceRules {
             policy = policy
                 .rules(source, &rules)
                 .map_err(|e| anyhow::anyhow!("[rules] in {source}: {e}"))?
-                .limit(source, |call, _| {
-                    manifatura::tools::exec::is_escalation(call)
+                .limit(source, |a, _| {
+                    manifatura::tools::exec::is_escalation(&a.name, &a.input)
                 });
         }
         Ok(policy)
@@ -185,7 +185,7 @@ mod tests {
     use super::*;
     use manifatura::SessionId;
     use manifatura::ToolCall;
-    use manifatura::policy::{Context as Cx, Decision};
+    use manifatura::policy::{Action, Context as Cx, Effect};
     use serde_json::json;
 
     fn dir(name: &str) -> PathBuf {
@@ -199,16 +199,16 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
-    fn call(name: &str, input: serde_json::Value) -> ToolCall {
-        ToolCall {
+    fn call(name: &str, input: serde_json::Value) -> Action {
+        Action::from(ToolCall {
             id: "c".into(),
             name: name.into(),
             input,
-        }
+        })
     }
 
-    fn decide(policy: &Policy, c: &ToolCall) -> Decision {
-        policy.decide(c, Cx::new(&SessionId::from("s"))).decision
+    fn decide(policy: &Policy, c: &Action) -> Effect {
+        policy.decide(c, Cx::new(&SessionId::from("s"))).effect
     }
 
     #[test]
@@ -224,17 +224,17 @@ mod tests {
         assert!(!ws.trusted());
         let policy = ws.apply(Policy::new()).unwrap();
         let search = call("mcp__exa__search", json!({}));
-        assert_eq!(decide(&policy, &search), Decision::Ask, "not trusted yet");
+        assert_eq!(decide(&policy, &search), Effect::Ask, "not trusted yet");
         assert_eq!(
             decide(&policy, &call("mcp__exa__crawl", json!({}))),
-            Decision::Deny,
+            Effect::Deny,
             "denies apply without trust"
         );
 
         ws.trust().unwrap();
         assert!(ws.trusted());
         ws.reapply(&policy).unwrap();
-        assert_eq!(decide(&policy, &search), Decision::Allow);
+        assert_eq!(decide(&policy, &search), Effect::Allow);
         assert!(
             WorkspaceRules::load(&root, &workspace, project.clone())
                 .unwrap()
@@ -250,7 +250,7 @@ mod tests {
         ws.untrust().unwrap();
         assert!(!ws.trusted());
         ws.reapply(&policy).unwrap();
-        assert_eq!(decide(&policy, &search), Decision::Ask);
+        assert_eq!(decide(&policy, &search), Effect::Ask);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -271,13 +271,13 @@ mod tests {
             .apply(Policy::new())
             .unwrap()
             .when(
-                |c, _| manifatura::tools::exec::is_escalation(c),
-                Decision::Ask,
+                |c, _| manifatura::tools::exec::is_escalation(&c.name, &c.input),
+                Effect::Ask,
             )
-            .tool_default("exec_command", Decision::Allow);
+            .default_for("exec_command", Effect::Allow);
         assert_eq!(
             decide(&policy, &call("mcp__exa__crawl", json!({}))),
-            Decision::Allow
+            Effect::Allow
         );
         let out = call(
             "exec_command",
@@ -285,7 +285,7 @@ mod tests {
         );
         assert_eq!(
             decide(&policy, &out),
-            Decision::Ask,
+            Effect::Ask,
             "only your config.toml can"
         );
         let _ = std::fs::remove_dir_all(root);
@@ -317,7 +317,7 @@ mod tests {
         let policy = ws.apply(Policy::new()).unwrap();
         assert_eq!(
             decide(&policy, &call("mcp__exa__crawl", json!({}))),
-            Decision::Ask
+            Effect::Ask
         );
         let _ = std::fs::remove_dir_all(root);
     }

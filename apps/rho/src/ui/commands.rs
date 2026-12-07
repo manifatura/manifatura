@@ -487,7 +487,7 @@ impl App {
                 if let Some(source) = &entry.source {
                     text.push_str(&format!(" · {}", source.replace(&yours, "config.toml")));
                 }
-                listing::Entry::new("rules", entry.decision.to_string(), text)
+                listing::Entry::new("rules", entry.effect.to_string(), text)
             })
             .collect();
         // What asks every time, before any rule but a deny.

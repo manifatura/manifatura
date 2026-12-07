@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use manifatura::policy::{Decision, Entry, Policy, Rule, Rules};
+use manifatura::policy::{Action, Effect, Entry, Policy, Rule, Rules};
 use manifatura::tools::exec::{Exec, is_escalation};
 
 use super::guards;
@@ -65,9 +65,9 @@ pub(super) fn policy(
         .map_err(|e| anyhow::anyhow!("[rules] in {user_source}: {e}"))?;
     let mut policy = workspace.apply(policy)?;
     for server in always_ask {
-        let rule = Rule::tool(format!("mcp__{server}__*"));
+        let rule = Rule::action(format!("mcp__{server}__*"));
         let source = format!("{user_source} ([mcp.{server}] approve = true)");
-        policy = policy.entry(Entry::new(rule, Decision::Ask).source(source));
+        policy = policy.entry(Entry::new(rule, Effect::Ask).source(source));
     }
     let waiting = workspace.needing_trust();
     if !waiting.is_empty() && !workspace.trusted() {
@@ -79,31 +79,31 @@ pub(super) fn policy(
     let typing = exec.clone();
     let auto = auto.clone();
     let mut policy = guards::guards(policy)
-        .when_named("auto mode", move |_, _| auto.on(), Decision::Allow)
+        .when_named("auto mode", move |_, _| auto.on(), Effect::Allow)
         .when_named(
             "leaving the sandbox",
-            |call, _| is_escalation(call),
-            Decision::Ask,
+            |a, _| is_escalation(&a.name, &a.input),
+            Effect::Ask,
         )
         .when_named(
             "typing into a command outside the sandbox",
-            move |call, cx| typing.types_into_escalated(call, cx.session),
-            Decision::Ask,
+            move |a, cx| typing.types_into_escalated(&as_call(a), cx.session),
+            Effect::Ask,
         );
     for tool in ALLOWED {
-        policy = policy.tool_default(*tool, Decision::Allow);
+        policy = policy.default_for(*tool, Effect::Allow);
     }
     // A session and its subagents share their "always" answers.
     let policy = policy.session_tree(|cx| cx.root().to_string());
     let (everywhere, here) = (config_path.to_path_buf(), cwd.join(paths::LOCAL_CONFIG));
     Ok(policy
-        .default(Decision::Ask)
+        .default(Effect::Ask)
         // A workspace file cannot let a command out of the sandbox, so such a call offers only your config.toml.
-        .remember_in(REMEMBER_HERE, paths::LOCAL_CONFIG)
-        .remember_in(REMEMBER_EVERYWHERE, user_source.clone())
+        .grant_in(REMEMBER_HERE, paths::LOCAL_CONFIG)
+        .grant_in(REMEMBER_EVERYWHERE, user_source.clone())
         // An MCP tool's approval may be kept as a rule for the tool, whatever its arguments.
-        .remember_tools(|_, cx| cx.alias.is_some_and(|a| a.starts_with("mcp__")))
-        .on_remember(move |rule, place| {
+        .grant_whole(|a, _| a.alias.as_deref().is_some_and(|a| a.starts_with("mcp__")))
+        .on_grant(move |rule, place| {
             let path = match place {
                 Some(REMEMBER_EVERYWHERE) => &everywhere,
                 _ => &here,
@@ -112,6 +112,15 @@ pub(super) fn policy(
                 tracing::warn!("could not save the rule {rule}: {error:#}");
             }
         }))
+}
+
+/// `action` as the tool call it is, for checks that take one.
+fn as_call(action: &Action) -> manifatura::ToolCall {
+    manifatura::ToolCall {
+        id: action.call_id.clone().unwrap_or_default(),
+        name: action.name.clone(),
+        input: action.input.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -125,12 +134,12 @@ mod tests {
 
     use crate::agent::AGENT_NAME;
 
-    fn call(name: &str, input: serde_json::Value) -> ToolCall {
-        ToolCall {
+    fn call(name: &str, input: serde_json::Value) -> Action {
+        Action::from(ToolCall {
             id: "c".into(),
             name: name.into(),
             input,
-        }
+        })
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -187,7 +196,7 @@ mod tests {
             .tool(&delete)
             .tool(subs.tool())
             .hooks(policy.hide_denied())
-            .hooks(policy.hooks(&approvals));
+            .hooks(policy.tool_calls(&approvals));
         let rt = Runtime::builder().provider(provider.clone()).build();
         rt.session(&agent, SessionId::new())
             .prompt("Go")
@@ -220,7 +229,7 @@ mod tests {
             "the main agent asks once; the child is allowed"
         );
         assert_eq!(asked[0].agent.as_deref(), Some(AGENT_NAME));
-        assert_eq!(asked[0].remember.as_deref(), Some("mcp__exa__crawl"));
+        assert_eq!(asked[0].grants, ["mcp__exa__crawl"]);
         let local = std::fs::read_to_string(dir.join(paths::LOCAL_CONFIG)).unwrap();
         assert!(local.contains("allow = [\"mcp__exa__crawl\"]"), "{local}");
         let _ = std::fs::remove_dir_all(dir);
@@ -255,49 +264,45 @@ mod tests {
         let s = SessionId::from("s");
         let mcp = |name: &str, alias: &str| {
             policy.decide(
-                &call(name, json!({})),
-                manifatura::policy::Context::new(&s).alias(alias),
+                &call(name, json!({})).alias(alias),
+                manifatura::policy::Context::new(&s),
             )
         };
         let pay = mcp("bank__pay", "mcp__bank__pay");
-        assert_eq!(
-            pay.decision,
-            Decision::Ask,
-            "approve = true asks over an allow"
-        );
-        assert!(pay.remember.is_empty(), "and offers nothing to remember");
+        assert_eq!(pay.effect, Effect::Ask, "approve = true asks over an allow");
+        assert!(pay.grants.is_empty(), "and offers nothing to remember");
         let issue = mcp("github__create_issue", "mcp__github__create_issue");
-        assert_eq!(issue.decision, Decision::Ask);
-        assert_eq!(issue.remember, [Rule::tool("mcp__github__create_issue")]);
-        let decide = |c: &ToolCall| {
+        assert_eq!(issue.effect, Effect::Ask);
+        assert_eq!(issue.grants, [Rule::action("mcp__github__create_issue")]);
+        let decide = |c: &Action| {
             policy
                 .decide(c, manifatura::policy::Context::new(&s))
-                .decision
+                .effect
         };
         assert_eq!(
             decide(&call("exec_command", json!({"cmd": "npm install"}))),
-            Decision::Allow,
+            Effect::Allow,
             "sandboxed"
         );
         let escalated = json!({"cmd": "npm install", "sandbox_permissions": "require_escalated", "justification": "x"});
-        assert_eq!(decide(&call("exec_command", escalated)), Decision::Ask);
+        assert_eq!(decide(&call("exec_command", escalated)), Effect::Ask);
         assert_eq!(
             decide(&call("apply_patch", json!({"input": "…"}))),
-            Decision::Allow
+            Effect::Allow
         );
         assert_eq!(
             decide(&call("mcp__github__create_issue", json!({}))),
-            Decision::Ask
+            Effect::Ask
         );
         assert_eq!(
             decide(&call("exec_command", json!({"cmd": "git push"}))),
-            Decision::Deny,
+            Effect::Deny,
             "the project denies"
         );
         let curl = json!({"cmd": "curl x", "sandbox_permissions": "require_escalated"});
         assert_eq!(
             decide(&call("exec_command", curl)),
-            Decision::Ask,
+            Effect::Ask,
             "the project cannot allow"
         );
         assert!(problems[0].contains("type /trust"), "{problems:?}");
@@ -306,7 +311,7 @@ mod tests {
         let curl = json!({"cmd": "curl x", "sandbox_permissions": "require_escalated"});
         assert_eq!(
             decide(&call("exec_command", curl)),
-            Decision::Ask,
+            Effect::Ask,
             "trusted, the project still cannot let a command out of the sandbox"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -353,7 +358,7 @@ mod tests {
         let agent = Agent::new("test")
             .name(AGENT_NAME)
             .tool(&tool)
-            .hooks(policy.hooks(&approvals));
+            .hooks(policy.tool_calls(&approvals));
         let rt = Runtime::builder().provider(provider).build();
         rt.session(&agent, SessionId::new())
             .prompt("Go")
@@ -397,12 +402,12 @@ mod tests {
         )
         .unwrap();
         let s = SessionId::from("s");
-        let decide = |c: &ToolCall| {
-            let mut cx = manifatura::policy::Context::new(&s);
+        let decide = |c: &Action| {
+            let mut c = c.clone();
             if let Some(tool) = c.name.strip_prefix("mcp:") {
-                cx = cx.alias(tool);
+                c = c.clone().alias(tool);
             }
-            policy.decide(c, cx)
+            policy.decide(&c, manifatura::policy::Context::new(&s))
         };
         let out = |line: &str| {
             call(
@@ -423,17 +428,17 @@ mod tests {
                 delete.clone(),
             ] {
                 let v = decide(&c);
-                assert_eq!(v.decision, Decision::Ask, "{c:?}");
+                assert_eq!(v.effect, Effect::Ask, "{c:?}");
                 assert!(v.guard.is_some(), "{c:?}");
             }
-            assert_eq!(decide(&inside("cargo test")).decision, Decision::Allow);
+            assert_eq!(decide(&inside("cargo test")).effect, Effect::Allow);
         }
         // What auto mode changes: what would ask, leaving the sandbox or calling a tool.
         for c in [out("npm install"), out("./deploy.sh"), search.clone()] {
             auto.set(false);
-            assert_eq!(decide(&c).decision, Decision::Ask, "{c:?}");
+            assert_eq!(decide(&c).effect, Effect::Ask, "{c:?}");
             auto.set(true);
-            assert_eq!(decide(&c).decision, Decision::Allow, "{c:?}");
+            assert_eq!(decide(&c).effect, Effect::Allow, "{c:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
     }

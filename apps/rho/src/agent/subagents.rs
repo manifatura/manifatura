@@ -115,7 +115,7 @@ fn agent_rules(
         agents: BTreeMap::from([(name.to_owned(), own)]),
         ..Rules::default()
     };
-    let grants = rules.grants();
+    let grants = rules.allows();
     if !grants.is_empty() {
         problems.push(format!(
             "{} allows {}: an agent's own rules may only ask and deny, so these were left out; add them under \

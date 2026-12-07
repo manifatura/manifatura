@@ -3442,7 +3442,7 @@ mod tests {
         let input =
             serde_json::json!({"cmd": "npm install", "sandbox_permissions": "require_escalated"});
         app.approval(ApprovalEvent::Requested(
-            request("exec_command", input).remember("exec_command(npm install)"),
+            request("exec_command", input).grants(["exec_command(npm install)"]),
         ));
         for (width, height) in [(80, 24), (60, 16)] {
             let backend = TestBackend::new(width, height);

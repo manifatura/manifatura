@@ -349,7 +349,7 @@ pub(crate) async fn prepare(
         .hooks(live_skills.hooks())
         // A skill already in the context is not loaded again.
         .hooks(skills.hooks())
-        .hooks(policy.hooks(&approvals))
+        .hooks(policy.tool_calls(&approvals))
         .hooks(exec.hooks())
         .hooks(snapshots.hooks())
         // Older turns' tool results stay in the session but out of the requests; a summary is asked for only past

@@ -42,7 +42,7 @@ impl LiveSkills {
     }
 
     pub(super) fn hooks(&self) -> manifatura::Hooks {
-        use manifatura::hook::{Decision, ToolCall};
+        use manifatura::hook::{ToolCall, ToolDecision};
         let live = self.clone();
         manifatura::Hooks::new().on(move |event: ToolCall, _| {
             let blocked = event.call.name == SKILL_TOOL
@@ -54,11 +54,11 @@ impl LiveSkills {
                     .is_some_and(|name| live.0.lock().unwrap().contains(name));
             async move {
                 if blocked {
-                    Decision::Deny(
+                    ToolDecision::Deny(
                         "This skill is not available to the model in this workspace.".into(),
                     )
                 } else {
-                    Decision::Run(event)
+                    ToolDecision::Run(event)
                 }
             }
         })

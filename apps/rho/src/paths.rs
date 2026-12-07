@@ -398,7 +398,7 @@ mod tests {
         let path = dir.join("config.toml");
         let text = "# mine\nmodel = \"m\"\n\n[rules]\ndeny = [\"exec_command(git push --force)\"] # never\n";
         std::fs::write(&path, text).unwrap();
-        let rule = Rule::command("exec_command", ["git", "commit"]);
+        let rule = Rule::resource("exec_command", "git commit");
         remember(&path, &rule).unwrap();
         remember(&path, &rule).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
