@@ -5,8 +5,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use manifatura::policy::{Effect, Entry, Policy, Rule, Rules};
+use manifatura::Hooks;
+use manifatura::kit::Approvals;
+use manifatura::policy::{Action, Effect, Entry, Policy, Resources, Rule, Rules};
 use manifatura::tools::exec::{Exec, is_escalation};
+use manifatura::tools::fetch::{FETCH_TOOL, Redirect};
 
 use super::guards;
 use crate::paths;
@@ -79,6 +82,8 @@ pub(super) fn policy(
     let typing = exec.clone();
     let auto = auto.clone();
     let mut policy = guards::guards(policy)
+        // A fetch is decided by its host: `web_fetch(docs.rs)`, `web_fetch(*.github.com)`.
+        .resources(FETCH_TOOL, Resources::host("url"))
         .when_named("auto mode", move |_, _| auto.on(), Effect::Allow)
         .when_named(
             "leaving the sandbox",
@@ -112,6 +117,23 @@ pub(super) fn policy(
                 tracing::warn!("could not save the rule {rule}: {error:#}");
             }
         }))
+}
+
+/// A redirect `web_fetch` asks about, decided as a fetch of where it goes: the same rules and "always" answers.
+pub(super) fn redirects(policy: &Policy, approvals: &Approvals) -> Hooks {
+    policy.authorize(approvals, |r: &Redirect| {
+        let host = |url: &str| {
+            reqwest::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_else(|| url.to_owned())
+        };
+        Action::new(FETCH_TOOL, serde_json::json!({ "url": r.to })).summary(format!(
+            "follow a redirect from {} to {}",
+            host(&r.from),
+            r.to
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -224,6 +246,104 @@ mod tests {
         assert_eq!(asked[0].grants, ["mcp__exa__crawl"]);
         let local = std::fs::read_to_string(dir.join(paths::LOCAL_CONFIG)).unwrap();
         assert!(local.contains("allow = [\"mcp__exa__crawl\"]"), "{local}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A server on 127.0.0.1 where `/other` redirects to `localhost` and anything else is a page; its port.
+    async fn redirecting_server() -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let response = if String::from_utf8_lossy(&buf[..n]).starts_with("GET /other ") {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/page\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\npage".into()
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fetch_and_its_redirect_ask_by_host_and_are_remembered() {
+        use manifatura::kit::{Answer, ApprovalEvent};
+        use manifatura::tools::fetch::WebFetch;
+        use manifatura::{Content, testing::ScriptedProvider};
+        let dir = std::env::temp_dir().join(manifatura::new_id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = crate::trust::WorkspaceRules::load(&dir, &dir, Rules::default()).unwrap();
+        let policy = policy(
+            &Rules::default(),
+            &workspace,
+            &[],
+            &dir.join("config.toml"),
+            &dir,
+            &Exec::new(),
+            &AutoMode::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let approvals = Approvals::new();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (a, seen, mut events) = (approvals.clone(), asked.clone(), approvals.subscribe());
+        tokio::spawn(async move {
+            while let Ok(event) = events.recv().await {
+                if let ApprovalEvent::Requested(r) = event {
+                    seen.lock().unwrap().push(r.clone());
+                    a.answer(&r.id, Answer::AllowAndRememberIn(REMEMBER_HERE.into()));
+                }
+            }
+        });
+        let port = redirecting_server().await;
+        let url = format!("http://127.0.0.1:{port}/other");
+        let provider = ScriptedProvider::new()
+            .call(FETCH_TOOL, json!({ "url": url }))
+            .call(FETCH_TOOL, json!({ "url": url }))
+            .text("done");
+        // The local server needs private hosts; rho's own tool refuses them.
+        let agent = Agent::new("test")
+            .tool(WebFetch::new().private_hosts(true).tool())
+            .hooks(policy.tool_calls(&approvals))
+            .hooks(redirects(&policy, &approvals));
+        let rt = Runtime::builder().provider(provider.clone()).build();
+        let session = rt.session(&agent, SessionId::new());
+        session.prompt("Go").await.unwrap().wait().await.unwrap();
+        let results: Vec<String> = session
+            .history()
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|m| m.content.clone())
+            .filter_map(|c| match c {
+                Content::ToolResult { output, .. } => Some(output),
+                _ => None,
+            })
+            .collect();
+        let page = format!("URL: http://localhost:{port}/page\n\npage");
+        assert_eq!(results, [page.clone(), page]);
+        // The fetch asks for its host, the redirect for where it goes; the second time, neither asks.
+        let asked = asked.lock().unwrap();
+        let summaries: Vec<_> = asked.iter().map(|r| r.action.summary.clone()).collect();
+        assert_eq!(
+            summaries,
+            [
+                None,
+                Some(format!(
+                    "follow a redirect from 127.0.0.1 to http://localhost:{port}/page"
+                ))
+            ]
+        );
+        assert_eq!(asked[0].grants, ["web_fetch(127.0.0.1)"]);
+        assert_eq!(asked[1].grants, ["web_fetch(localhost)"]);
+        let local = std::fs::read_to_string(dir.join(paths::LOCAL_CONFIG)).unwrap();
+        assert!(local.contains("web_fetch(localhost)"), "{local}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

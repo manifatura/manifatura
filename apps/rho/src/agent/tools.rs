@@ -9,12 +9,18 @@ use manifatura::{Agent, Tool};
 
 use super::prompt::instructions;
 
-/// The tools every session starts with: reading and searching files, patching them, commands through `exec`, and
-/// the plan.
+/// The tools every session starts with: reading and searching files, patching them, commands through `exec`, web
+/// pages, and the plan.
 pub(super) fn built_in(exec: &Exec) -> Vec<Tool> {
+    use manifatura::tools::fetch::WebFetch;
     use manifatura::tools::{glob, grep, read};
     let mut tools = vec![read(), grep(), glob(), crate::tools::apply_patch()];
     tools.extend(exec.tools());
+    tools.push(
+        WebFetch::new()
+            .user_agent(format!("rho/{}", env!("CARGO_PKG_VERSION")))
+            .tool(),
+    );
     tools.push(crate::tools::update_plan());
     tools
 }

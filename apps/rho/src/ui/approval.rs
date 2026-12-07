@@ -33,6 +33,8 @@ impl Ask {
     pub(crate) fn new(request: Request) -> Self {
         let session = match request.action.name.as_str() {
             "exec_command" | "write_stdin" => "Allow this command for the session",
+            // "Always" holds for the same URL; a redirect asks as a fetch of where it goes.
+            "web_fetch" => "Allow this page for the session",
             _ if request.action.is_call() => "Allow this tool for the session",
             _ => "Allow this for the session",
         };
@@ -158,6 +160,7 @@ impl Ask {
             ),
             "apply_patch" => "Apply this patch?".into(),
             "read" => "Read this file?".into(),
+            "web_fetch" => "Fetch this page?".into(),
             name if call.is_call() => format!("Run {name}?"),
             name => format!("Allow {name}?"),
         }
@@ -171,6 +174,7 @@ impl Ask {
             "apply_patch" => "input",
             "read" => "path",
             "glob" | "grep" => "pattern",
+            "web_fetch" => "url",
             _ => return input.to_string(),
         };
         match input[field].as_str() {
@@ -410,6 +414,52 @@ mod tests {
         assert_eq!(
             ask.key(KeyEvent::from(KeyCode::Esc)),
             Some(Answer::Deny(None))
+        );
+    }
+
+    #[test]
+    fn a_fetch_and_a_redirect_show_the_url_and_offer_its_host() {
+        use manifatura::kit::Action;
+        let call = ToolCall {
+            id: "1".into(),
+            name: "web_fetch".into(),
+            input: serde_json::json!({"url": "https://docs.rs/serde"}),
+        };
+        let fetch =
+            Ask::new(Request::new(SessionId::from("s"), call).grants(["web_fetch(docs.rs)"]));
+        let text = |ask: &Ask| {
+            ask.lines(100, 14)
+                .iter()
+                .map(Line::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let shown = text(&fetch);
+        assert!(shown.contains("Fetch this page?"), "{shown}");
+        assert!(shown.contains("https://docs.rs/serde"), "{shown}");
+        assert!(
+            !shown.contains("{\"url\""),
+            "the URL, not the input: {shown}"
+        );
+        assert!(shown.contains("Allow this page for the session"), "{shown}");
+        assert!(
+            shown.contains("r Always allow web_fetch(docs.rs)"),
+            "{shown}"
+        );
+
+        let action = Action::new("web_fetch", serde_json::json!({"url": "https://serde.rs/"}))
+            .summary("follow a redirect from docs.rs to https://serde.rs/");
+        let redirect =
+            Ask::new(Request::new(SessionId::from("s"), action).grants(["web_fetch(serde.rs)"]));
+        let shown = text(&redirect);
+        assert!(
+            shown.contains("Follow a redirect from docs.rs to https://serde.rs/?"),
+            "{shown}"
+        );
+        assert!(shown.contains("Allow this page for the session"), "{shown}");
+        assert!(
+            shown.contains("r Always allow web_fetch(serde.rs)"),
+            "{shown}"
         );
     }
 
