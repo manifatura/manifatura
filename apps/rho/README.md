@@ -208,6 +208,11 @@ Alt-↑ and Alt-↓ select a block of the conversation, from the latest back: En
 output, a subagent's whole report, reasoning whole) or closes it, `c` copies it (a command, a patch, a report, the text)
 through the terminal's clipboard, `@` puts it in the composer, and Esc lets it go.
 
+In the composer, Alt-← and Alt-→ (or Ctrl) move a word back or on, and Cmd-← and Cmd-→ to the start or end of the
+line, Cmd-↑ and Cmd-↓ of the message; Shift with any of them selects. Alt-Backspace and Alt-Delete (or Ctrl) take a
+word, Cmd-Backspace the line before the cursor. Cmd reaches rho in terminals that report it, such as Ghostty, kitty and
+WezTerm; others turn Cmd-← and Cmd-→ into Home and End, which work too, as do Ctrl-A and Ctrl-E.
+
 With mouse support on, click a transcript block to expand or collapse it. To copy part of the transcript,
 drag over the text and release. Use your terminal’s paste shortcut to insert it into the composer.
 
@@ -254,8 +259,10 @@ catalog, which rho fetches at each start into `~/.cache/rho` and reads from ther
 in its session. A call rho can't price is counted as unknown, and the total shows `+`; ChatGPT-plan and server calls cost
 nothing. An approval is a block that waits for you, each answer led by its letter.
 
-`/models` lists the models, a row each with its efforts, `default` first, and the session's model marked `●`: ↑↓
-move to a model at `default`, ←→ change the effort, Enter uses them here and for new sessions.
+`/models` lists the models under a heading for each connected provider, a row each with its id and efforts, `default`
+first, and the session's model marked `●`. Names show whole; on a terminal too narrow for one, the selected model's full
+name shows under the list. Typing searches every provider, by model or provider name. ↑↓ move to a model at `default`,
+Tab and Shift-Tab to the next or previous provider, ←→ change the effort, Enter uses them here and for new sessions.
 
 Ctrl-B (or `/sidebar`) toggles the full-height sidebar. At 100 columns or wider, it sits beside the transcript and composer.
 On narrower terminals, it overlays their right edge without rewrapping the transcript. Scroll the sidebar with

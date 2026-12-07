@@ -77,7 +77,7 @@ pub(crate) struct Listing {
 }
 
 /// The keys, as `/help` lists them.
-pub(crate) const KEYS: [(&str, &str); 19] = [
+pub(crate) const KEYS: [(&str, &str); 21] = [
     (
         "Alt-↑ Alt-↓",
         "select a block; Enter opens it, c copies it, @ attaches it, Esc lets go",
@@ -92,6 +92,14 @@ pub(crate) const KEYS: [(&str, &str); 19] = [
         "send; while the agent works, steer it before its next step",
     ),
     ("Shift-Enter", "a new line"),
+    (
+        "Alt-← Alt-→",
+        "a word back or on (also Ctrl); Alt-Backspace and Alt-Delete take one; with Shift, select",
+    ),
+    (
+        "Cmd-← Cmd-→",
+        "the line's start or end, Cmd-↑ Cmd-↓ the message's; Cmd-Backspace takes the line before",
+    ),
     (
         "Esc",
         "stop the agent; in a list, clear the search, then close",

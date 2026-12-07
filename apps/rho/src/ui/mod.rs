@@ -6,6 +6,7 @@ mod approval;
 mod block;
 mod clipboard;
 mod commands;
+mod compose;
 mod facts;
 mod files;
 mod layout;
@@ -1219,6 +1220,10 @@ impl App {
         }
         if !matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Tab) {
             self.picked = 0;
+        }
+        // By word and by line: Alt and Cmd with the arrows, Backspace and Delete.
+        if compose::edit(&mut self.input, key) {
+            return;
         }
         match (key.code, ctrl) {
             (KeyCode::Char('c'), true) => {
