@@ -428,34 +428,19 @@ pub(crate) struct Router(Arc<RwLock<Routes>>);
 #[derive(Default)]
 struct Routes {
     models: Models,
-    /// Whether the connection is a server, whose models say nothing of the efforts they take.
-    server: bool,
-    /// Whether an effort was chosen for the server, which is then sent to it.
-    effort_chosen: bool,
 }
 
 impl Router {
     pub fn update(&self, connection: &Connection, catalog: &[Model]) {
         let mut routes = self.0.write().unwrap();
         routes.models = connection.routes(catalog);
-        routes.server = matches!(connection, Connection::Server(_));
-    }
-
-    /// Whether an effort was chosen for a server: until one is, none is sent to it, since a model's template may
-    /// refuse one it does not know.
-    pub fn effort_chosen(&self, chosen: bool) {
-        self.0.write().unwrap().effort_chosen = chosen;
     }
 }
 
 impl Provider for Router {
     fn stream(&self, mut req: ModelRequest, abort: Abort) -> BoxStream<'static, StreamEvent> {
         req.model = qualified(&req.model);
-        let routes = self.0.read().unwrap();
-        if routes.server && !routes.effort_chosen {
-            req.reasoning = None;
-        }
-        routes.models.stream(req, abort)
+        self.0.read().unwrap().models.stream(req, abort)
     }
 
     fn model_info(&self, model: &str) -> Option<ModelInfo> {

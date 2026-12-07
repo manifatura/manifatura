@@ -1,7 +1,8 @@
-//! The `/models` list, in the palette: the plan's models, a row each with its efforts, the session's model marked
-//! `●` and each model's default in bright. Typing searches; ↑↓ move between models, and a model moved to starts at
-//! its default effort (the current one keeps the session's); ←→ change the effort; Enter uses both, for this
-//! session and the ones started after; Esc clears the search, then closes without changing anything.
+//! The `/models` list, in the palette: the connected providers' models, a row each with its efforts, the session's
+//! model marked `●`. Each row's efforts start with `default`, which sends none and leaves the effort to the model.
+//! Typing searches; ↑↓ move between models, and a model moved to starts at `default` (the current one keeps the
+//! session's); ←→ change the effort; Enter uses both, for this session and the ones started after; Esc clears the
+//! search, then closes without changing anything.
 
 use crate::provider::Model;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -74,14 +75,28 @@ impl ModelPicker {
         } else {
             None
         };
-        self.effort = fit_effort(&self.models, &model.slug, &[wanted]);
+        self.effort = fit_effort(&self.models, &model.slug, wanted);
     }
 
-    fn levels(&self) -> Vec<(Effort, String)> {
-        self.models
-            .get(self.selected)
-            .map(|m| efforts(&self.models, &m.slug))
-            .unwrap_or_default()
+    /// The selected model's choices: `default` (none sent), then its levels, from the least.
+    fn levels(&self) -> Vec<(Option<Effort>, String)> {
+        let Some(model) = self.models.get(self.selected) else {
+            return Vec::new();
+        };
+        let default = match model.default_effort {
+            Some(e) => format!(
+                "sends none; the model reasons at its own ({})",
+                effort_label(Some(e))
+            ),
+            None => "sends none; the model reasons at its own".into(),
+        };
+        std::iter::once((None, default))
+            .chain(
+                efforts(&self.models, &model.slug)
+                    .into_iter()
+                    .map(|(e, about)| (Some(e), about)),
+            )
+            .collect()
     }
 
     /// Moves the effort one level down (`-1`) or up (`1`), stopping at the ends.
@@ -90,15 +105,11 @@ impl ModelPicker {
         if levels.is_empty() {
             return;
         }
-        let at = self
-            .effort
-            .and_then(|e| levels.iter().position(|(l, _)| *l == e));
-        let next = match at {
-            Some(at) => at.saturating_add_signed(by).min(levels.len() - 1),
-            None if by < 0 => 0,
-            None => levels.len() - 1,
-        };
-        self.effort = Some(levels[next].0);
+        let at = levels
+            .iter()
+            .position(|(l, _)| *l == self.effort)
+            .unwrap_or(0);
+        self.effort = levels[at.saturating_add_signed(by).min(levels.len() - 1)].0;
     }
 
     /// The models the search matches, best first, with where their names matched.
@@ -150,15 +161,19 @@ impl ModelPicker {
         None
     }
 
-    /// The efforts any model has, from the least: the rows' columns.
-    fn columns(&self) -> Vec<Effort> {
-        Effort::ALL
-            .into_iter()
-            .filter(|e| {
-                self.models
-                    .iter()
-                    .any(|m| efforts(&self.models, &m.slug).iter().any(|(x, _)| x == e))
-            })
+    /// The rows' columns: `default`, then the efforts any model has, from the least.
+    fn columns(&self) -> Vec<Option<Effort>> {
+        std::iter::once(None)
+            .chain(
+                Effort::ALL
+                    .into_iter()
+                    .filter(|e| {
+                        self.models
+                            .iter()
+                            .any(|m| efforts(&self.models, &m.slug).iter().any(|(x, _)| x == e))
+                    })
+                    .map(Some),
+            )
             .collect()
     }
 
@@ -167,7 +182,7 @@ impl ModelPicker {
         let columns = self.columns();
         let cell = columns
             .iter()
-            .map(|e| effort_label(Some(*e)).len() + 2)
+            .map(|e| effort_label(*e).len() + 2)
             .max()
             .unwrap_or(4);
         let name_width = self
@@ -189,21 +204,18 @@ impl ModelPicker {
                 let now = model.slug == self.current.0;
                 let offered = efforts(&self.models, &model.slug);
                 let mut rest = Vec::new();
-                let displayed = if chosen {
-                    self.effort
-                } else {
-                    model.default_effort
-                };
+                let displayed = if chosen { self.effort } else { None };
                 for effort in &columns {
-                    if compact && displayed != Some(*effort) {
+                    if compact && displayed != *effort {
                         continue;
                     }
-                    let label = effort_label(Some(*effort));
-                    let (text, style) = if !offered.iter().any(|(e, _)| e == effort) {
+                    let label = effort_label(*effort);
+                    let takes = effort.is_none_or(|e| offered.iter().any(|(x, _)| *x == e));
+                    let (text, style) = if !takes {
                         (String::new(), Style::new())
-                    } else if chosen && self.effort == Some(*effort) {
+                    } else if chosen && self.effort == *effort {
                         (format!("‹{label}›"), accent())
-                    } else if model.default_effort == Some(*effort) {
+                    } else if effort.is_none() {
                         (label, bright())
                     } else {
                         (label, dim())
@@ -229,18 +241,18 @@ impl ModelPicker {
         let detail = self
             .levels()
             .into_iter()
-            .find(|(e, _)| Some(*e) == self.effort)
+            .find(|(e, _)| *e == self.effort)
             .filter(|(_, about)| !about.is_empty())
             .map(|(e, about)| {
                 Line::from(vec![
-                    Span::styled(format!("{} ", effort_label(Some(e))), bright()),
+                    Span::styled(format!("{} ", effort_label(e)), bright()),
                     Span::styled(about, dim()),
                 ])
             });
         let header = palette::header(
             "MODEL",
             name_width,
-            "EFFORT · bright: the model's default",
+            "EFFORT · default sends none",
             "",
             width,
         );
@@ -301,20 +313,24 @@ mod tests {
     }
 
     #[test]
-    fn another_model_starts_at_its_default_and_arrows_change_the_effort() {
+    fn another_model_starts_at_default_and_arrows_change_the_effort() {
         let key = |code| KeyEvent::from(code);
         let mut picker = ModelPicker::new(&models(), "a", Some(Effort::Low));
         // The current model keeps the session's effort.
         assert_eq!(picker.effort, Some(Effort::Low));
+        // Another starts at default, which sends none.
         picker.key(key(KeyCode::Down));
-        assert_eq!(picker.effort, Some(Effort::High));
+        assert_eq!(picker.effort, None);
+        picker.key(key(KeyCode::Left));
+        assert_eq!(picker.effort, None, "default is the first");
         picker.key(key(KeyCode::Right));
         picker.key(key(KeyCode::Right));
-        assert_eq!(picker.effort, Some(Effort::XHigh));
+        assert_eq!(picker.effort, Some(Effort::Medium));
         picker.key(key(KeyCode::Up));
         assert_eq!(picker.effort, Some(Effort::Low));
         picker.key(key(KeyCode::Down));
-        picker.key(key(KeyCode::Left));
+        picker.key(key(KeyCode::Right));
+        picker.key(key(KeyCode::Right));
         assert_eq!(
             picker.key(key(KeyCode::Enter)),
             Some(Outcome::Choose("b".into(), Some(Effort::Medium)))

@@ -224,10 +224,10 @@ pub(crate) async fn prepare(
         .or(recorded_model.as_ref())
         .or(options.default_model.as_ref())
         .map_or_else(String::new, |m| qualified(m));
+    // A flag, else what the session chose (the model's default included), else the config's.
     let effort = options
         .effort
-        .or(recorded_effort)
-        .or(options.default_effort);
+        .or_else(|| recorded_effort.unwrap_or(options.default_effort));
 
     let local = Local::new(&cwd)?;
     let env = Arc::new(

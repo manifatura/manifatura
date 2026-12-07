@@ -4,8 +4,11 @@ use manifatura::Effort;
 
 use crate::provider::Model;
 
-/// The model and effort a session last recorded, from its entries.
-pub(crate) fn recorded_choice(entries: &[manifatura::Entry]) -> (Option<String>, Option<Effort>) {
+/// The model and effort a session last recorded, from its entries: an effort of `Some(None)` is the model's
+/// default.
+pub(crate) fn recorded_choice(
+    entries: &[manifatura::Entry],
+) -> (Option<String>, Option<Option<Effort>>) {
     let (mut model, mut effort) = (None, None);
     for entry in entries {
         if let manifatura::Record::ModelChange {
@@ -20,25 +23,15 @@ pub(crate) fn recorded_choice(entries: &[manifatura::Entry]) -> (Option<String>,
     (model, effort)
 }
 
-/// The first of `wanted` that `model` offers, else the model's own default.
-pub(crate) fn fit_effort(
-    models: &[Model],
-    model: &str,
-    wanted: &[Option<Effort>],
-) -> Option<Effort> {
+/// `wanted` if `model` takes it, else none: the model's default, which sends no effort.
+pub(crate) fn fit_effort(models: &[Model], model: &str, wanted: Option<Effort>) -> Option<Effort> {
     let listed = models.iter().find(|m| m.slug == model);
-    let offered = |e: &Effort| {
+    wanted.filter(|e| {
         listed.is_none_or(|m| m.efforts.is_empty() || m.efforts.iter().any(|(x, _)| x == e))
-    };
-    wanted
-        .iter()
-        .flatten()
-        .find(|e| offered(e))
-        .copied()
-        .or_else(|| default_effort(models, model))
+    })
 }
 
-/// The effort `model` uses when none is chosen, from the plan's catalog.
+/// The effort the plan's catalog says `model` reasons at when none is sent, where it says.
 pub(crate) fn default_effort(models: &[Model], model: &str) -> Option<Effort> {
     models
         .iter()
@@ -89,25 +82,18 @@ mod tests {
     }
 
     #[test]
-    fn an_effort_the_model_lacks_falls_through_to_the_next_then_its_default() {
+    fn an_effort_the_model_lacks_is_the_models_default() {
         let models = [
             model("a", Some(Effort::Medium), &[Effort::Low, Effort::Medium]),
             model("b", Some(Effort::High), &[Effort::High, Effort::XHigh]),
         ];
-        let fit = |model, wanted: &[Option<Effort>]| fit_effort(&models, model, wanted);
-        // A flag, then what the session recorded, then the config's default.
-        assert_eq!(
-            fit("a", &[Some(Effort::Low), Some(Effort::Medium)]),
-            Some(Effort::Low)
-        );
-        assert_eq!(
-            fit("a", &[None, Some(Effort::XHigh), Some(Effort::Low)]),
-            Some(Effort::Low)
-        );
-        assert_eq!(fit("b", &[Some(Effort::Low), None]), Some(Effort::High));
-        assert_eq!(fit("b", &[]), Some(Effort::High));
+        let fit = |model, wanted| fit_effort(&models, model, wanted);
+        assert_eq!(fit("a", Some(Effort::Low)), Some(Effort::Low));
+        assert_eq!(fit("b", Some(Effort::Low)), None);
+        assert_eq!(fit("b", None), None);
         // A model the catalog does not know takes what is asked.
-        assert_eq!(fit("c", &[Some(Effort::Max)]), Some(Effort::Max));
+        assert_eq!(fit("c", Some(Effort::Max)), Some(Effort::Max));
+        assert_eq!(default_effort(&models, "b"), Some(Effort::High));
         assert_eq!(default_effort(&models, "c"), None);
     }
 
@@ -123,14 +109,20 @@ mod tests {
             )
         };
         let entries = [
-            change(Some("a"), Some(Effort::Low)),
+            change(Some("a"), Some(Some(Effort::Low))),
             change(Some("b"), None),
-            change(None, Some(Effort::High)),
+            change(None, Some(Some(Effort::High))),
         ];
         assert_eq!(
             recorded_choice(&entries),
-            (Some("b".to_string()), Some(Effort::High))
+            (Some("b".to_string()), Some(Some(Effort::High)))
         );
+        // Going back to the default is a choice too.
+        let back = [
+            change(None, Some(Some(Effort::High))),
+            change(None, Some(None)),
+        ];
+        assert_eq!(recorded_choice(&back), (None, Some(None)));
         assert_eq!(recorded_choice(&[]), (None, None));
     }
 

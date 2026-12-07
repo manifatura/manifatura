@@ -1587,8 +1587,6 @@ impl App {
         let Some(ready) = &mut self.ready else { return };
         let connection = Connection::Server(server);
         ready.router.update(&connection, &models);
-        // A server gets an effort only once one is chosen for it.
-        ready.router.effort_chosen(false);
         self.effort = None;
         let note = match models.as_slice() {
             [only] => format!("using {}", only.display_name),
@@ -1731,7 +1729,7 @@ impl App {
             )));
             return false;
         }
-        self.effort = fit_effort(&ready.models, &self.model, &[self.effort]);
+        self.effort = fit_effort(&ready.models, &self.model, self.effort);
         true
     }
 
@@ -1921,32 +1919,26 @@ impl App {
             return;
         }
         self.model = model;
-        if let Some(effort) = effort.filter(|e| Some(*e) != self.effort) {
+        // `None` is the model's default, a choice like any other.
+        if effort != self.effort {
             match started {
                 true => match ready.session().set_reasoning(effort).await {
-                    Ok(()) => self.effort = Some(effort),
+                    Ok(()) => self.effort = effort,
                     Err(error) => self
                         .view
                         .notice(Level::Error, format!("could not set the effort: {error}")),
                 },
-                false => self.effort = Some(effort),
+                false => self.effort = effort,
             }
-        }
-        // An effort chosen is one a server may be sent.
-        if effort.is_some()
-            && let Some(ready) = &self.ready
-        {
-            ready.router.effort_chosen(true);
         }
         self.start_with = (Some(self.model.clone()), self.effort);
         let label = self.effort.map(|e| effort_label(Some(e)));
         let saved = crate::paths::save_choice(&ready.config_path, &self.model, label.as_deref());
-        let default =
-            if self.effort.is_some() && self.effort == default_effort(&ready.models, &self.model) {
-                ", its default"
-            } else {
-                ""
-            };
+        let default = if self.effort.is_none() {
+            ", which sends none"
+        } else {
+            ""
+        };
         // A server's model by its name, not its whole id.
         let name = match ready.models.iter().find(|m| m.slug == self.model) {
             Some(m) if m.slug.starts_with(&format!("{}/", crate::provider::SERVER)) => {
@@ -2129,16 +2121,17 @@ impl App {
         }
     }
 
-    /// What `/effort` completes to: `default` (naming the level it is), then the model's levels.
+    /// What `/effort` completes to: `default`, which sends none (naming the level it is where the catalog says),
+    /// then the model's levels.
     fn effort_choices(&self) -> Vec<(String, String)> {
-        let default = self.default_effort().map(|effort| {
-            (
-                "default".to_owned(),
-                format!("the model's default: {}", effort_label(Some(effort))),
-            )
-        });
-        default
-            .into_iter()
+        let default = match self.default_effort() {
+            Some(effort) => format!(
+                "sends none; the model's own: {}",
+                effort_label(Some(effort))
+            ),
+            None => "sends none; the model reasons at its own".into(),
+        };
+        std::iter::once(("default".to_owned(), default))
             .chain(
                 self.efforts()
                     .into_iter()
@@ -2158,9 +2151,9 @@ impl App {
             self.view
                 .notice(Level::Warn, format!("could not record the model: {error}"));
         }
-        if let Some(effort) = self.effort
-            && status.session_reasoning != Some(effort)
-            && let Err(error) = ready.session().set_reasoning(effort).await
+        // The model's default (`None`) is pinned too, so a later default in the config does not move it.
+        if status.session_reasoning != Some(self.effort)
+            && let Err(error) = ready.session().set_reasoning(self.effort).await
         {
             self.view
                 .notice(Level::Warn, format!("could not record the effort: {error}"));
@@ -3147,7 +3140,7 @@ mod tests {
             entries.iter().any(|e| matches!(
                 &e.record,
                 manifatura::Record::ModelChange {
-                    reasoning: Some(Effort::High),
+                    reasoning: Some(Some(Effort::High)),
                     ..
                 }
             )),

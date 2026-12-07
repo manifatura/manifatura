@@ -371,8 +371,7 @@ impl App {
                 } else {
                     let model = qualified(argument);
                     if ready.connection.offers(&ready.models, &model) {
-                        let effort = default_effort(&ready.models, &model);
-                        self.use_model(model, effort).await;
+                        self.use_model(model, None).await;
                     } else {
                         self.view.notice(
                             Level::Warn,
@@ -388,16 +387,7 @@ impl App {
                     self.effort,
                 )));
             }
-            ("/effort", "default") => match default_effort(&ready.models, &self.model) {
-                None => self.view.notice(
-                    Level::Warn,
-                    format!(
-                        "{} has no default effort in this connection's catalog",
-                        self.model
-                    ),
-                ),
-                Some(effort) => self.use_model(self.model.clone(), Some(effort)).await,
-            },
+            ("/effort", "default") => self.use_model(self.model.clone(), None).await,
             _ => match parse_effort(argument) {
                 Ok(effort)
                     if !efforts(&ready.models, &self.model)

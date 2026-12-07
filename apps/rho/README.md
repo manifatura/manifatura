@@ -12,7 +12,7 @@ cargo run -p rho -- models           # models for the active connection
 
 Use `/connect` → **OpenAI** to sign in with ChatGPT, enter an API key, or use `OPENAI_API_KEY`. The provider and the way to reach it are chosen in the command bar (← goes back a step); the key is typed in a block by the composer, and a record stays in the conversation once connected. Entered keys are masked and saved in `~/.config/rho/openai.json` (under `$XDG_CONFIG_HOME` if set), readable only by your user. Environment keys aren’t saved. An existing ChatGPT login stays active until you switch; `/status` shows which connection pays for requests.
 
-`/connect` → **OpenAI-compatible server** connects to llama.cpp's `llama-server`, vLLM or a hosted API that speaks Chat Completions: enter its base URL (`http://localhost:8080/v1` to start with) and, if it takes one, a key. rho connects once the server lists its models, and keeps the server in the same file. A server with one model, as `llama-server` is, has it chosen; otherwise `/models` lists them as `server/<model id>`. rho takes the context window from llama.cpp's `/props` when the server has it. No reasoning effort is sent to a server until you choose one with `/effort`, since a model's chat template may refuse one it does not know.
+`/connect` → **OpenAI-compatible server** connects to llama.cpp's `llama-server`, vLLM or a hosted API that speaks Chat Completions: enter its base URL (`http://localhost:8080/v1` to start with) and, if it takes one, a key. rho connects once the server lists its models, and keeps the server in the same file. A server with one model, as `llama-server` is, has it chosen; otherwise `/models` lists them as `server/<model id>`. rho takes the context window from llama.cpp's `/props` when the server has it.
 
 Use `/models` to choose a model. ChatGPT lists your plan’s models. With an API key, `/models` and `rho models` list the IDs OpenAI returns for that key, including models for other tasks. Choose a Responses model that supports tool calls. If your key cannot list models, use `/models openai/<model-id>` or `rho --model openai/<model-id>` directly. Older model settings without a provider prefix still refer to OpenAI.
 
@@ -74,12 +74,13 @@ For servers that support OAuth Client ID Metadata Documents (CIMD), set `client_
   one's; older ones become a one-line stub it can act on by calling the tool again. A long turn drops its own oldest
   results in batches past 70% of the window. Only past 85% is a summary written, and when the model still finds the
   request too long, the turn ends with your message back in the composer and the footer's context share in red.
-- **Model and effort**: `/models` opens the active connection's models: ↑↓ choose one, which starts at its default effort, ←→
-  change the effort, Enter uses them. `/effort` opens the current model's efforts alone; `/effort <level>` and
+- **Model and effort**: `/models` opens the active connection's models: ↑↓ choose one, which starts at `default`, ←→
+  change the effort, Enter uses them. `default` sends no effort, so the model reasons at its own; the other levels
+  are the ones the model takes. `/effort` opens the current model's efforts alone; `/effort <level>` and
   `/effort default` set one from the composer. A choice holds for this session and becomes where new ones start: rho writes it to
   `model` and `effort` in your config. A session keeps the model and effort it last ran on, whatever your defaults
   become later; `--model` and `--effort` choose for one run without saving. With no `model` in the config, a new
-  ChatGPT session starts on the plan's first model at its default level; API-key mode asks you to choose.
+  ChatGPT session starts on the plan's first model at `default`; API-key mode asks you to choose.
 - **Rewind**: as each turn starts, rho snapshots the workspace (what `.gitignore` leaves out is left out) in a git
   repository of its own, never your `.git`. `/rewind` goes back to before one of your messages: the code, the
   conversation, or both. A conversation that goes back leaves the screen at that message, with the message back in
@@ -240,8 +241,8 @@ the turn finishes, a step still in progress is ticked. Secondary text is grey, n
 effort and a context meter that turns yellow at 80% and red at 95%, and on the right the keys
 that matter now. An approval is a block that waits for you, each answer led by its letter.
 
-`/models` lists the models, a row each with its efforts, each model's default in bright and the session's model
-marked `●`: ↑↓ move to a model at its default, ←→ change the effort, Enter uses them here and for new sessions.
+`/models` lists the models, a row each with its efforts, `default` first, and the session's model marked `●`: ↑↓
+move to a model at `default`, ←→ change the effort, Enter uses them here and for new sessions.
 
 Ctrl-B (or `/sidebar`) toggles the full-height sidebar. At 100 columns or wider, it sits beside the transcript and composer.
 On narrower terminals, it overlays their right edge without rewrapping the transcript. Scroll the sidebar with
