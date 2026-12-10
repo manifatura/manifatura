@@ -127,6 +127,7 @@ eager = true              # its tools offered directly, not through find_tools
 [mcp.linear]              # a server that asks for OAuth: `rho mcp login linear`
 url = "https://mcp.linear.app/mcp"
 disabled = true           # kept, not started (`rho mcp enable linear`)
+guidance = "subagents"    # its guidance only in subagents given its tools; "all" (default) or "off"
 
 [mcp.fs]                  # a program runs in rho's sandbox, like rho's commands
 command = "npx"

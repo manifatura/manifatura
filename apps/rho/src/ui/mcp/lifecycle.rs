@@ -197,6 +197,7 @@ impl App {
         let entry = crate::mcp::Entry {
             config: server.config.clone(),
             availability: server.availability,
+            guidance: server.guidance,
             jail: server.jail.clone(),
         };
         self.set_status(name, crate::mcp::Status::Starting);

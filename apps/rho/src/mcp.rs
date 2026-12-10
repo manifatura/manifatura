@@ -11,6 +11,7 @@
 //! command = "npx"
 //! args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 //! disabled = true                               # kept, not started
+//! guidance = "subagents"                        # its guidance only for subagents given its tools; "all" (default) or "off"
 //! sandbox = "workspace"                         # "workspace" (default), "read-only" or "off"
 //! network = true                                # default; false keeps it to localhost
 //! writable = ["~/.npm", "~/.cache"]             # where else it may write (the default shown)
@@ -23,7 +24,9 @@
 //!
 //! `rho mcp add`, `remove`, `enable` and `disable` write these; `rho mcp login <name>` signs in to a server that
 //! asks for OAuth, its tokens kept apart from the config. Servers start while rho connects; one that does not is
-//! reported, and `/mcp` can start it again. Guidance from connected servers accompanies their tools.
+//! reported, and `/mcp` can start it again. Guidance from connected servers accompanies their tools: in every session
+//! by default, only in subagents that were given the server's tools with `guidance = "subagents"`, or nowhere with
+//! `guidance = "off"`.
 //! The tools ask before each call unless a rule under `[rules]` allows them (`mcp__exa__*`).
 
 use std::collections::BTreeMap;
@@ -48,6 +51,31 @@ pub(crate) fn tokens() -> Tokens {
 pub(crate) struct Started {
     pub(crate) tools: Vec<Tool>,
     pub(crate) instructions: Option<String>,
+    /// Which sessions see `instructions`.
+    pub(crate) guidance: Guidance,
+}
+
+/// Which sessions see a server's guidance: `guidance` under `[mcp.<name>]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Guidance {
+    /// The main session, and subagents given the server's tools.
+    #[default]
+    All,
+    /// Only subagents given the server's tools, so a server written for research does not steer the main session.
+    Subagents,
+    /// No session; the tools are still offered.
+    Off,
+}
+
+impl Guidance {
+    fn shown(self, child: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Subagents => child,
+            Self::Off => false,
+        }
+    }
 }
 
 /// The connections available to each model step, including in sessions that are already open.
@@ -89,6 +117,7 @@ impl Connections {
                     exposed = true;
                 }
                 if (!child || exposed)
+                    && server.guidance.shown(child)
                     && let Some(text) = &server.instructions
                     && !text.trim().is_empty()
                 {
@@ -123,11 +152,12 @@ pub(crate) enum Status {
 }
 
 /// A server under `[mcp.<name>]`: manifatura's [`ServerConfig`], and rho's own: `disabled`, for a server kept in
-/// the config but not started, and how a program runs.
+/// the config but not started, `guidance`, for which sessions see its guidance, and how a program runs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Entry {
     pub(crate) config: ServerConfig,
     pub(crate) availability: Availability,
+    pub(crate) guidance: Guidance,
     pub(crate) jail: Jail,
 }
 
@@ -240,6 +270,12 @@ impl<'de> serde::Deserialize<'de> for Entry {
                 )));
             }
         };
+        let guidance = match table.remove("guidance") {
+            None => Guidance::default(),
+            Some(value) => value
+                .try_into()
+                .map_err(|_| D::Error::custom("guidance is \"all\", \"subagents\" or \"off\""))?,
+        };
         let config = toml::Value::Table(table)
             .try_into()
             .map_err(D::Error::custom)?;
@@ -249,6 +285,7 @@ impl<'de> serde::Deserialize<'de> for Entry {
                 global_disabled: disabled,
                 workspace_disabled: false,
             },
+            guidance,
             jail,
         })
     }
@@ -269,6 +306,7 @@ pub(crate) struct Server {
     pub(crate) name: String,
     pub(crate) config: ServerConfig,
     pub(crate) availability: Availability,
+    pub(crate) guidance: Guidance,
     pub(crate) jail: Jail,
     pub(crate) status: Status,
 }
@@ -279,6 +317,7 @@ impl Server {
             name,
             config: entry.config,
             availability: entry.availability,
+            guidance: entry.guidance,
             jail: entry.jail,
             status: if entry.availability.enabled() {
                 Status::Starting
@@ -318,12 +357,19 @@ pub(crate) async fn connect(name: &str, entry: &Entry, tokens: &Tokens) -> Statu
     }
     // Bound the whole attempt, including OAuth discovery and tools/list after the handshake.
     let seconds = entry.config.timeout.unwrap_or(120);
-    tokio::time::timeout(
+    let status = tokio::time::timeout(
         std::time::Duration::from_secs(seconds),
         connect_and_list(name, entry, tokens),
     )
     .await
-    .unwrap_or_else(|_| Status::Failed(format!("mcp {name}: startup timed out after {seconds}s")))
+    .unwrap_or_else(|_| Status::Failed(format!("mcp {name}: startup timed out after {seconds}s")));
+    match status {
+        Status::Connected(started) => Status::Connected(Started {
+            guidance: entry.guidance,
+            ..started
+        }),
+        other => other,
+    }
 }
 
 async fn connect_and_list(name: &str, entry: &Entry, tokens: &Tokens) -> Status {
@@ -353,6 +399,7 @@ async fn status(opened: Result<Arc<McpServer>, StartError>) -> Status {
                     .peer()
                     .peer_info()
                     .and_then(|info| info.instructions.clone()),
+                guidance: Guidance::default(),
             }),
             Err(problem) => Status::Failed(problem),
         },
@@ -458,6 +505,7 @@ mod tests {
             &Status::Connected(Started {
                 tools: vec![tool],
                 instructions: Some("Guidance for lookup.".into()),
+                guidance: Guidance::All,
             }),
         );
         let agent = Agent::new("Base instructions.")
@@ -472,6 +520,73 @@ mod tests {
         let requests = provider.requests();
         assert!(requests[0].tools.is_empty());
         assert_eq!(requests[0].system, "Base instructions.");
+    }
+
+    /// Whether the main session and a subagent given the server's tool each see its guidance.
+    async fn guidance_seen(guidance: Guidance) -> (bool, bool) {
+        use manifatura::{Agent, Runtime, SessionId, testing::ScriptedProvider};
+
+        let connections = Connections::default();
+        let tool = Tool::new("lookup__search", "Search lookup")
+            .run_json(serde_json::json!({"type": "object"}), |_, _| async {
+                Ok("found")
+            })
+            .with_remote_origin("lookup", "search");
+        connections.update(
+            "lookup",
+            &Status::Connected(Started {
+                tools: vec![tool.clone()],
+                instructions: Some("Guidance for lookup.".into()),
+                guidance,
+            }),
+        );
+        let agent = Agent::new("Base instructions.")
+            .model("test")
+            .hooks(connections.hooks());
+        let researcher = Agent::new("Research.")
+            .model("test")
+            .tool(&tool)
+            .hooks(connections.hooks());
+        let provider = ScriptedProvider::new().text("done").text("done");
+        let runtime = Runtime::builder().provider(provider.clone()).build();
+        let top = runtime.session(&agent, SessionId::from("top"));
+        top.prompt("Plan").await.unwrap().wait().await.unwrap();
+        let child = top.child(&researcher).await.unwrap();
+        child
+            .prompt("Research")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let requests = provider.requests();
+        let seen = |i: usize| requests[i].system.contains("Guidance for lookup.");
+        (seen(0), seen(1))
+    }
+
+    #[tokio::test]
+    async fn guidance_reaches_the_sessions_its_setting_names() {
+        assert_eq!(guidance_seen(Guidance::All).await, (true, true));
+        assert_eq!(guidance_seen(Guidance::Subagents).await, (false, true));
+        assert_eq!(guidance_seen(Guidance::Off).await, (false, false));
+    }
+
+    #[test]
+    fn guidance_comes_out_of_a_servers_table() {
+        let entry: Entry =
+            toml::from_str("url = \"https://mcp.example.com\"\nguidance = \"subagents\"").unwrap();
+        assert_eq!(entry.guidance, Guidance::Subagents);
+        assert_eq!(entry.config.url.as_deref(), Some("https://mcp.example.com"));
+        let entry: Entry = toml::from_str("url = \"https://mcp.example.com\"").unwrap();
+        assert_eq!(entry.guidance, Guidance::All);
+        let error =
+            toml::from_str::<Entry>("url = \"https://mcp.example.com\"\nguidance = \"main\"")
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains("guidance is \"all\", \"subagents\" or \"off\""),
+            "{error}"
+        );
     }
 
     #[test]

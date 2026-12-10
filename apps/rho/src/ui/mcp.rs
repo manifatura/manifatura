@@ -354,6 +354,7 @@ mod tests {
                 global_disabled: matches!(status, Status::Disabled),
                 ..Availability::default()
             },
+            guidance: crate::mcp::Guidance::All,
             jail: crate::mcp::Jail::default(),
             status,
         }
@@ -366,6 +367,7 @@ mod tests {
                 Status::Connected(Started {
                     tools: Vec::new(),
                     instructions: None,
+                    guidance: crate::mcp::Guidance::All,
                 }),
             ),
             server("linear", Status::NeedsSignIn),

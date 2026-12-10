@@ -2564,6 +2564,7 @@ mod tests {
                     Status::Connected(Started {
                         tools: vec![tool.clone()],
                         instructions: Some("Search lookup before answering.".into()),
+                        guidance: crate::mcp::Guidance::All,
                     }),
                 );
                 app.send_pending().await;
@@ -2614,6 +2615,7 @@ mod tests {
                     Status::Connected(Started {
                         tools: vec![tool],
                         instructions: Some("Use the new lookup workflow.".into()),
+                        guidance: crate::mcp::Guidance::All,
                     }),
                 );
                 session
