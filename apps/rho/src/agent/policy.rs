@@ -274,7 +274,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_fetch_and_its_redirect_ask_by_host_and_are_remembered() {
         use manifatura::kit::{Answer, ApprovalEvent};
-        use manifatura::tools::fetch::WebFetch;
         use manifatura::{Content, testing::ScriptedProvider};
         let dir = std::env::temp_dir().join(manifatura::new_id());
         std::fs::create_dir_all(&dir).unwrap();
@@ -307,9 +306,8 @@ mod tests {
             .call(FETCH_TOOL, json!({ "url": url }))
             .call(FETCH_TOOL, json!({ "url": url }))
             .text("done");
-        // The local server needs private hosts; rho's own tool refuses them.
         let agent = Agent::new("test")
-            .tool(WebFetch::new().private_hosts(true).tool())
+            .tool(crate::agent::tools::web_fetch())
             .hooks(policy.tool_calls(&approvals))
             .hooks(redirects(&policy, &approvals));
         let rt = Runtime::builder().provider(provider.clone()).build();
