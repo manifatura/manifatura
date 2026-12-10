@@ -355,6 +355,7 @@ mod tests {
                 ..Availability::default()
             },
             guidance: crate::mcp::Guidance::All,
+            description: None,
             jail: crate::mcp::Jail::default(),
             status,
         }
@@ -368,6 +369,7 @@ mod tests {
                     tools: Vec::new(),
                     instructions: None,
                     guidance: crate::mcp::Guidance::All,
+                    description: None,
                 }),
             ),
             server("linear", Status::NeedsSignIn),

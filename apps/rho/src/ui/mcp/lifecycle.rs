@@ -198,6 +198,7 @@ impl App {
             config: server.config.clone(),
             availability: server.availability,
             guidance: server.guidance,
+            description: server.description.clone(),
             jail: server.jail.clone(),
         };
         self.set_status(name, crate::mcp::Status::Starting);

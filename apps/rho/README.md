@@ -128,6 +128,7 @@ eager = true              # its tools offered directly, not through find_tools
 url = "https://mcp.linear.app/mcp"
 disabled = true           # kept, not started (`rho mcp enable linear`)
 guidance = "subagents"    # its guidance only in subagents given its tools; "all" (default) or "off"
+description = "Issues and docs at linear.app" # what it reaches, in find_tools' catalog; else the server's own
 
 [mcp.fs]                  # a program runs in rho's sandbox, like rho's commands
 command = "npx"

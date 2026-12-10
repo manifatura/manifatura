@@ -2565,6 +2565,7 @@ mod tests {
                         tools: vec![tool.clone()],
                         instructions: Some("Search lookup before answering.".into()),
                         guidance: crate::mcp::Guidance::All,
+                        description: None,
                     }),
                 );
                 app.send_pending().await;
@@ -2616,6 +2617,7 @@ mod tests {
                         tools: vec![tool],
                         instructions: Some("Use the new lookup workflow.".into()),
                         guidance: crate::mcp::Guidance::All,
+                        description: None,
                     }),
                 );
                 session

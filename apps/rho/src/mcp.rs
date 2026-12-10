@@ -12,6 +12,7 @@
 //! args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 //! disabled = true                               # kept, not started
 //! guidance = "subagents"                        # its guidance only for subagents given its tools; "all" (default) or "off"
+//! description = "Search and fetch web pages"    # what it reaches, in find_tools' catalog; else the server's own
 //! sandbox = "workspace"                         # "workspace" (default), "read-only" or "off"
 //! network = true                                # default; false keeps it to localhost
 //! writable = ["~/.npm", "~/.cache"]             # where else it may write (the default shown)
@@ -53,6 +54,9 @@ pub(crate) struct Started {
     pub(crate) instructions: Option<String>,
     /// Which sessions see `instructions`.
     pub(crate) guidance: Guidance,
+    /// What it reaches, for the tool catalog: the config's `description`, else the server's own description or
+    /// title.
+    pub(crate) description: Option<String>,
 }
 
 /// Which sessions see a server's guidance: `guidance` under `[mcp.<name>]`.
@@ -83,6 +87,11 @@ impl Guidance {
 pub(crate) struct Connections(Arc<Mutex<BTreeMap<String, Started>>>);
 
 impl Connections {
+    /// What the server `name` reaches, while it is connected.
+    pub(crate) fn description(&self, name: &str) -> Option<String> {
+        self.0.lock().unwrap().get(name)?.description.clone()
+    }
+
     pub(crate) fn update(&self, name: &str, status: &Status) {
         let mut connected = self.0.lock().unwrap();
         if let Status::Connected(started) = status {
@@ -152,12 +161,14 @@ pub(crate) enum Status {
 }
 
 /// A server under `[mcp.<name>]`: manifatura's [`ServerConfig`], and rho's own: `disabled`, for a server kept in
-/// the config but not started, `guidance`, for which sessions see its guidance, and how a program runs.
+/// the config but not started, `guidance`, for which sessions see its guidance, `description`, for what it reaches,
+/// and how a program runs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Entry {
     pub(crate) config: ServerConfig,
     pub(crate) availability: Availability,
     pub(crate) guidance: Guidance,
+    pub(crate) description: Option<String>,
     pub(crate) jail: Jail,
 }
 
@@ -276,6 +287,15 @@ impl<'de> serde::Deserialize<'de> for Entry {
                 .try_into()
                 .map_err(|_| D::Error::custom("guidance is \"all\", \"subagents\" or \"off\""))?,
         };
+        let description = match table.remove("description") {
+            None => None,
+            Some(toml::Value::String(text)) => Some(text),
+            Some(other) => {
+                return Err(D::Error::custom(format!(
+                    "description is text, not {other}"
+                )));
+            }
+        };
         let config = toml::Value::Table(table)
             .try_into()
             .map_err(D::Error::custom)?;
@@ -286,6 +306,7 @@ impl<'de> serde::Deserialize<'de> for Entry {
                 workspace_disabled: false,
             },
             guidance,
+            description,
             jail,
         })
     }
@@ -307,6 +328,7 @@ pub(crate) struct Server {
     pub(crate) config: ServerConfig,
     pub(crate) availability: Availability,
     pub(crate) guidance: Guidance,
+    pub(crate) description: Option<String>,
     pub(crate) jail: Jail,
     pub(crate) status: Status,
 }
@@ -318,6 +340,7 @@ impl Server {
             config: entry.config,
             availability: entry.availability,
             guidance: entry.guidance,
+            description: entry.description,
             jail: entry.jail,
             status: if entry.availability.enabled() {
                 Status::Starting
@@ -366,6 +389,7 @@ pub(crate) async fn connect(name: &str, entry: &Entry, tokens: &Tokens) -> Statu
     match status {
         Status::Connected(started) => Status::Connected(Started {
             guidance: entry.guidance,
+            description: entry.description.clone().or(started.description),
             ..started
         }),
         other => other,
@@ -393,14 +417,18 @@ async fn connect_and_list(name: &str, entry: &Entry, tokens: &Tokens) -> Status 
 async fn status(opened: Result<Arc<McpServer>, StartError>) -> Status {
     match opened {
         Ok(server) => match server.tools().await {
-            Ok(tools) => Status::Connected(Started {
-                tools,
-                instructions: server
-                    .peer()
-                    .peer_info()
-                    .and_then(|info| info.instructions.clone()),
-                guidance: Guidance::default(),
-            }),
+            Ok(tools) => {
+                let info = server.peer().peer_info();
+                Status::Connected(Started {
+                    tools,
+                    instructions: info.as_ref().and_then(|info| info.instructions.clone()),
+                    guidance: Guidance::default(),
+                    description: info
+                        .as_ref()
+                        .and_then(|info| info.server_info.as_ref())
+                        .and_then(|own| own.description.clone().or_else(|| own.title.clone())),
+                })
+            }
             Err(problem) => Status::Failed(problem),
         },
         Err(e) if e.needs_sign_in() => Status::NeedsSignIn,
@@ -463,7 +491,11 @@ mod tests {
                     "initialize" => json!({
                         "protocolVersion": request["params"]["protocolVersion"],
                         "capabilities": { "tools": {} },
-                        "serverInfo": { "name": "lookup", "version": "1" },
+                        "serverInfo": {
+                            "name": "lookup",
+                            "version": "1",
+                            "description": "Orders and invoices"
+                        },
                         "instructions": "Check lookup before answering."
                     }),
                     "notifications/initialized" => continue,
@@ -488,6 +520,7 @@ mod tests {
             started.instructions.as_deref(),
             Some("Check lookup before answering.")
         );
+        assert_eq!(started.description.as_deref(), Some("Orders and invoices"));
     }
 
     #[tokio::test]
@@ -506,6 +539,7 @@ mod tests {
                 tools: vec![tool],
                 instructions: Some("Guidance for lookup.".into()),
                 guidance: Guidance::All,
+                description: None,
             }),
         );
         let agent = Agent::new("Base instructions.")
@@ -538,6 +572,7 @@ mod tests {
                 tools: vec![tool.clone()],
                 instructions: Some("Guidance for lookup.".into()),
                 guidance,
+                description: None,
             }),
         );
         let agent = Agent::new("Base instructions.")
@@ -569,6 +604,22 @@ mod tests {
         assert_eq!(guidance_seen(Guidance::All).await, (true, true));
         assert_eq!(guidance_seen(Guidance::Subagents).await, (false, true));
         assert_eq!(guidance_seen(Guidance::Off).await, (false, false));
+    }
+
+    #[test]
+    fn a_description_comes_out_of_a_servers_table() {
+        let entry: Entry = toml::from_str(
+            "url = \"https://mcp.example.com\"\ndescription = \"Jira and Confluence at example.atlassian.net\"",
+        )
+        .unwrap();
+        assert_eq!(
+            entry.description.as_deref(),
+            Some("Jira and Confluence at example.atlassian.net")
+        );
+        let error = toml::from_str::<Entry>("url = \"https://mcp.example.com\"\ndescription = 3")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("description is text"), "{error}");
     }
 
     #[test]

@@ -356,7 +356,11 @@ pub(crate) async fn prepare(
         .hooks(mcp_connections.hooks())
         .hooks(policy.hide_denied());
     if deferred {
-        agent = agent.hooks(kit::catalog());
+        // The catalog says what each connected server reaches, so the model can tell which tools own a resource.
+        let described = mcp_connections.clone();
+        agent = agent.hooks(kit::catalog_with(move |server| {
+            described.description(server)
+        }));
     }
     let agent = agent
         .hooks(live_skills.hooks())
