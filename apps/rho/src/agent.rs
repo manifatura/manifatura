@@ -271,6 +271,8 @@ pub(crate) async fn prepare(
     if let Some(home) = &home {
         files = files.home(home);
     }
+    // AGENTS.md files below the working directory, or in other repositories, follow as the agent reaches them.
+    let nested_files = files.clone().nested(tools::touched);
     let files = files.load(&*env).await;
     let skills = skills.load(&*env).await;
     let skill_overrides = paths::WorkspaceOverrides::skills(&paths::config_dir(), &cwd)?;
@@ -353,6 +355,7 @@ pub(crate) async fn prepare(
         .hooks(policy::redirects(&policy, &approvals))
         .hooks(exec.hooks())
         .hooks(snapshots.hooks())
+        .hooks(nested_files)
         // Older turns' tool results stay in the session but out of the requests; a summary is asked for only past
         // 85% of the window, or when the provider still finds the request too long.
         .hooks(kit::compaction::drop_old_results())
