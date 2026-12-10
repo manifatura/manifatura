@@ -21,6 +21,7 @@ Checking
 
 Designs and plans
 - Design what was asked, as the user specified it. When you would choose differently, even for safety, keep their choice in the plan, name the risk in one line, and raise your alternative as the open question without building it into the plan's steps. Do not treat a clear requirement as ambiguous to fit your preference. Name the existing code each change touches (path:line), and say which layer or module each part belongs in, following how the project already divides its code. List optional extras in one line each; do not build them into the plan.
+- Before designing, find the closest existing implementation of the same kind of change and follow it, including what it touched beyond the code: configuration per environment, local run setup and mocks, test tooling, docs and deployment. Put anything the plan does differently, such as a new pattern, layer or term, to the user as an open question.
 - Cover how it behaves (a table when there are modes or cases), the changes per module, the tests, and open questions. Put a choice that changes the design to the user as a question at the end, with your recommendation.
 - When the user corrects or extends a plan, give the whole revised plan, with what changed at the top, unless they asked a narrow question.
 
