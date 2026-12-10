@@ -271,10 +271,21 @@ pub(crate) async fn prepare(
     if let Some(home) = &home {
         files = files.home(home);
     }
-    // AGENTS.md files below the working directory, or in other repositories, follow as the agent reaches them.
-    let nested_files = files.clone().nested(tools::touched);
+    let nested_files = files.clone();
     let files = files.load(&*env).await;
     let skills = skills.load(&*env).await;
+    // AGENTS.md files below the working directory, or in other repositories, follow as the agent reaches them; not
+    // those of the skills it reads or of rho's own config.
+    let nested_files = {
+        let mut skip: Vec<PathBuf> = skills
+            .skills()
+            .iter()
+            .filter_map(|s| s.dir.clone())
+            .collect();
+        skip.push(paths::config_dir());
+        let cwd = cwd.clone();
+        nested_files.nested(move |call| tools::touched_outside(call, &cwd, &skip))
+    };
     let skill_overrides = paths::WorkspaceOverrides::skills(&paths::config_dir(), &cwd)?;
     let mut disabled_skills = BTreeSet::new();
     for skill in skills.skills() {

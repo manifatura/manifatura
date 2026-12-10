@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use manifatura::kit::{self, context::ContextFile};
+use manifatura::kit::{self, context::ContextFile, context::Touch};
 use manifatura::skills::{SKILL_TOOL, SkillSet};
 use manifatura::tools::exec::Exec;
 use manifatura::{Agent, Tool, ToolCall};
@@ -26,12 +26,13 @@ pub(super) fn built_in(exec: &Exec) -> Vec<Tool> {
 }
 
 /// The files and directories a built-in tool call reached, for finding the `AGENTS.md` files that apply to them:
-/// what `read`, `grep` and `glob` looked in, the files a patch changed, and where a command ran.
-pub(super) fn touched(call: &ToolCall) -> Vec<PathBuf> {
+/// what `read`, `grep` and `glob` looked in, and the files a patch changed and where a command ran, which count as
+/// changes.
+pub(super) fn touched(call: &ToolCall) -> Vec<Touch> {
     let field = |name: &str| call.input[name].as_str().map(PathBuf::from);
     match call.name.as_str() {
-        "read" | "grep" | "glob" => field("path").into_iter().collect(),
-        "exec_command" => field("workdir").into_iter().collect(),
+        "read" | "grep" | "glob" => field("path").map(Touch::Read).into_iter().collect(),
+        "exec_command" => field("workdir").map(Touch::Change).into_iter().collect(),
         "apply_patch" => call.input["input"]
             .as_str()
             .unwrap_or_default()
@@ -46,10 +47,39 @@ pub(super) fn touched(call: &ToolCall) -> Vec<PathBuf> {
                 .iter()
                 .find_map(|prefix| line.strip_prefix(prefix))
             })
-            .map(|path| PathBuf::from(path.trim()))
+            .map(|path| Touch::Change(PathBuf::from(path.trim())))
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// [`touched`], leaving out paths under `skip`: skill and config directories, whose own `AGENTS.md` files are about
+/// maintaining them, not about the work that reads them. Relative paths are taken from `cwd`.
+pub(super) fn touched_outside(call: &ToolCall, cwd: &Path, skip: &[PathBuf]) -> Vec<Touch> {
+    touched(call)
+        .into_iter()
+        .filter(|touch| {
+            let (Touch::Read(path) | Touch::Change(path)) = touch;
+            let path = lexical(&cwd.join(path));
+            !skip.iter().any(|dir| path.starts_with(dir))
+        })
+        .collect()
+}
+
+/// `path` without `.` and `..` components.
+fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Every tool rho has when a subagent is built: `tools`, the task tool, and the skill and catalog tools.
@@ -99,7 +129,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn touched_by(name: &str, input: serde_json::Value) -> Vec<PathBuf> {
+    fn touched_by(name: &str, input: serde_json::Value) -> Vec<Touch> {
         touched(&ToolCall {
             id: "1".into(),
             name: name.into(),
@@ -111,26 +141,51 @@ mod tests {
     fn touched_paths_come_from_each_built_in_tools_input() {
         assert_eq!(
             touched_by("read", json!({"path": "shop/src/main.rs"})),
-            [PathBuf::from("shop/src/main.rs")]
+            [Touch::Read("shop/src/main.rs".into())]
         );
         assert_eq!(
             touched_by("grep", json!({"pattern": "x"})),
-            Vec::<PathBuf>::new()
+            Vec::<Touch>::new()
         );
         assert_eq!(
             touched_by("exec_command", json!({"cmd": "ls", "workdir": "/w/shop"})),
-            [PathBuf::from("/w/shop")]
+            [Touch::Change("/w/shop".into())]
         );
         assert_eq!(
             touched_by(
                 "apply_patch",
                 json!({"input": "*** Begin Patch\n*** Update File: a/x.rs\n*** Move to: b/x.rs\n@@\n-old\n+new\n*** Add File: c/y.md\n+# Y\n*** Delete File: d/z.txt\n*** End Patch"})
             ),
-            ["a/x.rs", "b/x.rs", "c/y.md", "d/z.txt"].map(PathBuf::from)
+            ["a/x.rs", "b/x.rs", "c/y.md", "d/z.txt"].map(|p| Touch::Change(p.into()))
         );
         assert_eq!(
             touched_by("update_plan", json!({"plan": []})),
-            Vec::<PathBuf>::new()
+            Vec::<Touch>::new()
+        );
+    }
+
+    #[test]
+    fn skill_and_config_directories_are_left_out() {
+        let skip = [
+            PathBuf::from("/skills/docs"),
+            PathBuf::from("/home/me/.config/rho"),
+        ];
+        let call = |path: &str| ToolCall {
+            id: "1".into(),
+            name: "read".into(),
+            input: json!({"path": path}),
+        };
+        let kept = |path: &str| touched_outside(&call(path), Path::new("/w/shop"), &skip);
+        assert_eq!(
+            kept("/skills/docs/references/style.md"),
+            Vec::<Touch>::new()
+        );
+        assert_eq!(kept("../../skills/docs/SKILL.md"), Vec::<Touch>::new());
+        assert_eq!(kept("/home/me/.config/rho/AGENTS.md"), Vec::<Touch>::new());
+        assert_eq!(kept("src/main.rs"), [Touch::Read("src/main.rs".into())]);
+        assert_eq!(
+            kept("/skills/docsite/a.md"),
+            [Touch::Read("/skills/docsite/a.md".into())]
         );
     }
 }
