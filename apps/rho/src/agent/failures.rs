@@ -1,55 +1,41 @@
-//! What the model reads for a tool call that failed: manifatura writes none of it, so rho does.
+//! What the model reads for a tool call that failed: kit words it, with rho's own word for a denial and the
+//! error mark OpenAI's APIs lack.
 
-use manifatura::{Hooks, ToolFailure, ToolResult, hook};
+use manifatura::{Hooks, ToolFailure, ToolResult, hook, kit};
 
 /// Words each call that has no result of its tool's own, and starts every error result with `Error: ` on any
 /// provider but Anthropic's. OpenAI's APIs have no error mark, so without it the model reads a failure as output.
 pub(crate) fn tool_results() -> Hooks {
-    Hooks::new().on(|mut e: hook::ToolResult, cx| {
-        let marked = !cx
-            .status()
-            .model
-            .as_deref()
-            .is_some_and(|model| model.starts_with("anthropic/"));
-        async move {
-            let mut result = match e.result {
-                Ok(result) => result,
-                Err(failure) => ToolResult::error(say(&e.call.name, &failure)),
-            };
-            if marked && result.is_error && !result.output.starts_with(ERROR) {
-                result.output = format!("{ERROR}{}", result.output);
+    Hooks::new()
+        // rho's approvals give no reason of their own: a denial without one is the user's.
+        .on(|mut e: hook::ToolResult, _cx| async move {
+            if matches!(&e.result, Err(ToolFailure::Denied { reason }) if reason.trim().is_empty())
+            {
+                e.result = Ok(ToolResult::error("the user denied this call"));
             }
-            e.result = Ok(result);
             e
-        }
-    })
+        })
+        .and(kit::tool_failures())
+        .on(|mut e: hook::ToolResult, cx| {
+            let marked = !cx
+                .status()
+                .model
+                .as_deref()
+                .is_some_and(|model| model.starts_with("anthropic/"));
+            async move {
+                if let Ok(result) = &mut e.result
+                    && marked
+                    && result.is_error
+                    && !result.output.starts_with(ERROR)
+                {
+                    result.output = format!("{ERROR}{}", result.output);
+                }
+                e
+            }
+        })
 }
 
 const ERROR: &str = "Error: ";
-
-/// What the model reads for `failure` of a call to `tool`.
-fn say(tool: &str, failure: &ToolFailure) -> String {
-    match failure {
-        ToolFailure::Unknown { known } => {
-            format!("unknown tool `{tool}`; the tools are: {}", known.join(", "))
-        }
-        ToolFailure::InvalidInput { error: Some(error) } => {
-            format!("invalid input for `{tool}`: {error}")
-        }
-        ToolFailure::InvalidInput { error: None } => format!("invalid input for `{tool}`"),
-        // rho's approvals give no reason of their own; a rule's denial says which rule.
-        ToolFailure::Denied { reason } if reason.trim().is_empty() => {
-            "the user denied this call".into()
-        }
-        ToolFailure::Denied { reason } => reason.clone(),
-        ToolFailure::Panicked { .. } => "the tool panicked".into(),
-        ToolFailure::Output { error } => format!("the tool's output could not be read: {error}"),
-        ToolFailure::Interrupted => {
-            "interrupted before it finished; check what it did before trying again".into()
-        }
-        other => other.to_string(),
-    }
-}
 
 #[cfg(test)]
 mod tests {
