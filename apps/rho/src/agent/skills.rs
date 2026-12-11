@@ -153,7 +153,10 @@ mod tests {
         .with_visibility(project.clone());
         let live = LiveSkills::default();
         live.update(&skills);
-        let agent = Agent::new("test").tools(skills.tool()).hooks(live.hooks());
+        let agent = Agent::new("test")
+            .tools(skills.tool())
+            .hooks(live.hooks())
+            .hooks(super::super::failures::tool_results());
         let provider = ScriptedProvider::new()
             .call(SKILL_TOOL, json!({"name": name}))
             .text("done")

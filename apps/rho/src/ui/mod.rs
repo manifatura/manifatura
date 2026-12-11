@@ -45,7 +45,7 @@ use crossterm::{SynchronizedUpdate, execute, terminal};
 use manifatura::kit::task::Progress;
 use manifatura::kit::{Answer, ApprovalEvent};
 use manifatura::skills::Skill;
-use manifatura::tools::exec::{EXEC_TOOL, ExecEvent, STDIN_TOOL};
+use manifatura::tools::exec::{ExecEvent, STDIN_TOOL};
 use manifatura::{Abort, Effort, Event, Session, SessionId, SessionMeta};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
@@ -442,14 +442,10 @@ async fn subagent_calls(ready: &Prepared, parent: &SessionId) -> HashMap<String,
         let Ok(entries) = child.entries().await else {
             continue;
         };
-        let call_id = entries.iter().find_map(|e| match &e.record {
-            manifatura::Record::Custom { kind, data }
-                if kind == manifatura::kit::task::CUSTOM_KIND =>
-            {
-                data["call_id"].as_str().map(str::to_owned)
-            }
+        let call_id = match manifatura::lineage(&entries).map(|l| &l.origin) {
+            Some(manifatura::Origin::Tool { call }) => Some(call.clone()),
             _ => None,
-        });
+        };
         if let (Some(call_id), Ok(history)) = (call_id, child.history_so_far().await) {
             calls.insert(call_id, view::subagent_calls(history.as_ref()));
         }
@@ -687,28 +683,11 @@ impl App {
                     .unwrap_or_default();
                 self.asked.insert(call_id.clone(), asked.to_owned());
             }
-            // A command a call left running is followed until it exits.
-            Event::ActionResult { name, output, .. } if name == EXEC_TOOL => {
-                if let Some(id) = output
-                    .lines()
-                    .find_map(|l| l.strip_prefix("Process running with session ID "))
-                    .and_then(|id| id.trim().parse().ok())
-                {
-                    self.background.insert(id);
-                }
-            }
-            Event::ActionResult { name, output, .. } if name == STDIN_TOOL => {
-                // A command whose exit the model read is done with.
-                if output
-                    .lines()
-                    .any(|l| l.starts_with("Process exited with code "))
-                {
-                    self.forget_finished();
-                }
-            }
-            Event::TurnCompleted { outcome, .. } => {
+            // A command whose exit the model read is done with.
+            Event::ActionResult { name, .. } if name == STDIN_TOOL => self.forget_finished(),
+            Event::TurnCompleted { result, .. } => {
                 self.abort = None;
-                if *outcome == manifatura::Outcome::Failed {
+                if matches!(result, Err(e) if !matches!(e, manifatura::Error::Aborted)) {
                     self.overflowed().await;
                 }
                 // A first turn is what puts a new session in the store.
@@ -791,9 +770,9 @@ impl App {
             }
         };
         match &progress.event {
-            Event::TurnCompleted { outcome, .. } => {
+            Event::TurnCompleted { result, .. } => {
                 let child = &mut self.children[at];
-                child.finished = Some((std::time::Instant::now(), *outcome));
+                child.finished = Some((std::time::Instant::now(), tasks::Ended::of(result)));
                 child.doing.clear();
             }
             // What it is doing now, for the agents strip.
@@ -1821,7 +1800,7 @@ impl App {
         if let Some(child) = self.viewing().and_then(|i| self.children.get(i)) {
             let session = ready.runtime.session(&ready.agent, child.id.clone());
             let agent = child.agent.clone();
-            match child.finished.is_none() && session.steer(text) {
+            match child.finished.is_none() && session.steer(text).is_some() {
                 true => self
                     .view
                     .push(Item::User(format!("{shown}  (sent to {agent})"))),
@@ -1850,7 +1829,7 @@ impl App {
         }
         if self.view.is_busy() {
             // Sent while the agent works: it reads it before its next step.
-            match ready.session().steer(text) {
+            match ready.session().steer(text).is_some() {
                 true => {
                     // A message sent after a rewind is where its undo ends.
                     self.undo = None;
@@ -1957,19 +1936,17 @@ impl App {
             turn: DELEGATED.into(),
             call_id: DELEGATED.into(),
             name: manifatura::kit::task::TASK_TOOL.into(),
-            output: report.output.clone(),
-            is_error: report.is_error,
+            outcome: Ok(report.clone()),
+            sent: report.clone(),
             duration_ms: 0,
         });
-        let outcome = if aborted {
-            manifatura::Outcome::Aborted
-        } else {
-            manifatura::Outcome::Completed
-        };
         self.main_view().apply(&Event::TurnCompleted {
             turn: DELEGATED.into(),
-            outcome,
-            error: None,
+            result: if aborted {
+                Err(manifatura::Error::Aborted)
+            } else {
+                Ok(())
+            },
             usage: Default::default(),
         });
         if !aborted {
@@ -2358,6 +2335,15 @@ impl App {
             }
         }
         rows
+    }
+}
+
+/// A tool's result, as a test's events carry it.
+#[cfg(test)]
+pub(crate) fn tool_result(output: impl Into<String>, is_error: bool) -> manifatura::ToolResult {
+    match is_error {
+        true => manifatura::ToolResult::error(output),
+        false => manifatura::ToolResult::ok(output),
     }
 }
 
@@ -3147,6 +3133,8 @@ mod tests {
         app.view.take_committed();
 
         app.send("hello".into(), "hello".into()).await;
+        // The prompt is queued before its turn starts: wait for the turn to start, then end.
+        let mut started = false;
         loop {
             match tokio::time::timeout(Duration::from_secs(10), app.events.as_mut().unwrap().recv())
                 .await
@@ -3154,7 +3142,9 @@ mod tests {
                 Ok(received) => app.session_event(received).await,
                 Err(_) => panic!("the turn did not end"),
             }
-            if !app.view.is_busy() {
+            if app.view.is_busy() {
+                started = true;
+            } else if started {
                 break;
             }
         }
@@ -3641,7 +3631,7 @@ mod tests {
         assert_eq!(app.task_rows.len(), 1);
         app.children[0].finished = Some((
             app.children[0].started + std::time::Duration::from_secs(40),
-            manifatura::Outcome::Completed,
+            tasks::Ended::Completed,
         ));
         term.draw(|f| app.draw_screen(f)).unwrap();
         assert!(term.backend().to_string().contains("done in 40s"));
@@ -3691,12 +3681,14 @@ mod tests {
             turn: turn.clone(),
             call_id: "c1".into(),
             name: "task".into(),
-            output: "Fourteen services failed against the writer.".into(),
-            is_error: false,
+            outcome: Ok(crate::ui::tool_result(
+                "Fourteen services failed against the writer.",
+                false,
+            )),
+            sent: crate::ui::tool_result("Fourteen services failed against the writer.", false),
             duration_ms: 0,
         });
-        app.children[0].finished =
-            Some((std::time::Instant::now(), manifatura::Outcome::Completed));
+        app.children[0].finished = Some((std::time::Instant::now(), tasks::Ended::Completed));
         let shown = |app: &mut App, width| rendered(app, width, 30);
         // The finished one is out of the agents strip, so only the transcript can show it.
         let finished = "blast radius of the writer";
@@ -3842,8 +3834,8 @@ mod tests {
             turn: "t".into(),
             call_id: "1".into(),
             name: "update_plan".into(),
-            output: "Plan updated".into(),
-            is_error: false,
+            outcome: Ok(crate::ui::tool_result("Plan updated", false)),
+            sent: crate::ui::tool_result("Plan updated", false),
             duration_ms: 0,
         });
         let draw = |app: &mut App, width: u16| {
@@ -4019,8 +4011,7 @@ mod tests {
                 agent: format!("a{i}"),
                 label: String::new(),
                 started,
-                finished: (i % 2 == 0)
-                    .then(|| (now - secs(10 + i * 10), manifatura::Outcome::Completed)),
+                finished: (i % 2 == 0).then(|| (now - secs(10 + i * 10), tasks::Ended::Completed)),
             });
         }
         app.children.push(Child {
@@ -4030,7 +4021,7 @@ mod tests {
             agent: "a8".into(),
             label: String::new(),
             started: now - secs(700),
-            finished: Some((now - secs(1), manifatura::Outcome::Aborted)),
+            finished: Some((now - secs(1), tasks::Ended::Aborted)),
         });
         // Running, newest first: 7 5 3 1; finished, the last to end first: 8 0 2 4 6.
         assert_eq!(app.subagent_order(), [7, 5, 3, 1, 8, 0, 2, 4, 6]);
@@ -4045,7 +4036,7 @@ mod tests {
                 agent: format!("a{i}"),
                 label: String::new(),
                 started: now,
-                finished: Some((now, manifatura::Outcome::Completed)),
+                finished: Some((now, tasks::Ended::Completed)),
             });
         }
         let shown = app.panel_list(false);

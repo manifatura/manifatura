@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
-use manifatura::{Content, Event, Message, Outcome, Phase, Role};
+use manifatura::{Content, Error, Event, Message, Phase, Role};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -2116,11 +2116,12 @@ impl View {
             Event::ActionResult {
                 call_id,
                 name,
-                output,
-                is_error,
+                sent,
                 duration_ms,
                 ..
             } => {
+                // What the model got: the tool's result, or what rho's hooks say in place of one.
+                let (output, is_error) = (&sent.output, &sent.is_error);
                 let tool = match self.running.iter().position(|r| &r.call_id == call_id) {
                     Some(i) => {
                         let running = self.running.remove(i);
@@ -2169,11 +2170,11 @@ impl View {
                     ),
                 );
             }
-            Event::TurnCompleted { outcome, error, .. } => {
+            Event::TurnCompleted { result, .. } => {
                 // What an interrupted reply got to stays on the screen.
                 self.finish_reply();
                 self.flush_explored();
-                if *outcome == Outcome::Completed {
+                if result.is_ok() {
                     self.finish_plan();
                 }
                 for call in std::mem::take(&mut self.running) {
@@ -2196,13 +2197,10 @@ impl View {
                 if let Some(line) = super::facts::line(&calls, seconds) {
                     self.push(Item::Facts(line));
                 }
-                match outcome {
-                    Outcome::Aborted => self.notice(Level::Warn, "interrupted"),
-                    Outcome::Failed => self.notice(
-                        Level::Error,
-                        format!("error: {}", error.as_deref().unwrap_or("the turn failed")),
-                    ),
-                    _ => {}
+                match result {
+                    Ok(()) => {}
+                    Err(Error::Aborted) => self.notice(Level::Warn, "interrupted"),
+                    Err(error) => self.notice(Level::Error, format!("error: {error}")),
                 }
             }
             _ => {}
@@ -2431,8 +2429,8 @@ mod tests {
             turn,
             call_id: "1".into(),
             name: "task".into(),
-            output: "main is in src/main.rs:1".into(),
-            is_error: false,
+            outcome: Ok(crate::ui::tool_result("main is in src/main.rs:1", false)),
+            sent: crate::ui::tool_result("main is in src/main.rs:1", false),
             duration_ms: 0,
         });
         let items = view.take_committed();
@@ -2459,8 +2457,8 @@ mod tests {
             turn,
             call_id: "1".into(),
             name: name.into(),
-            output: output.into(),
-            is_error: false,
+            outcome: Ok(crate::ui::tool_result(output, false)),
+            sent: crate::ui::tool_result(output, false),
             duration_ms: 0,
         });
         squash(&view.take_committed()[0].lines(80))
@@ -2612,14 +2610,13 @@ mod tests {
             turn: "t".into(),
             call_id: "c".into(),
             name: name.into(),
-            output: output.into(),
-            is_error,
+            outcome: Ok(crate::ui::tool_result(output, is_error)),
+            sent: crate::ui::tool_result(output, is_error),
             duration_ms: 0,
         });
         live.apply(&Event::TurnCompleted {
             turn: "t".into(),
-            outcome: Outcome::Aborted,
-            error: None,
+            result: Err(manifatura::Error::Aborted),
             usage: Default::default(),
         });
         let mut replayed = View::new();
@@ -2779,6 +2776,8 @@ mod tests {
         // The wrapper records a diff only when the patch applied; it comes before the result.
         if !is_error {
             view.apply(&Event::Custom {
+                entry: "e".into(),
+                call_id: None,
                 turn: "t".into(),
                 kind: crate::tools::patch::KIND.into(),
                 data: record.clone(),
@@ -2788,8 +2787,8 @@ mod tests {
             turn: "t".into(),
             call_id: "p".into(),
             name: "apply_patch".into(),
-            output: output.into(),
-            is_error,
+            outcome: Ok(crate::ui::tool_result(output, is_error)),
+            sent: crate::ui::tool_result(output, is_error),
             duration_ms: 0,
         });
         let live = squash(&view.take_committed()[0].lines(80));
@@ -2925,14 +2924,13 @@ mod tests {
             turn: turn.clone(),
             call_id: "1".into(),
             name: "update_plan".into(),
-            output: "Plan updated".into(),
-            is_error: false,
+            outcome: Ok(crate::ui::tool_result("Plan updated", false)),
+            sent: crate::ui::tool_result("Plan updated", false),
             duration_ms: 0,
         });
         view.apply(&Event::TurnCompleted {
             turn,
-            outcome: Outcome::Completed,
-            error: None,
+            result: Ok(()),
             usage: Usage::default(),
         });
         let items = view.take_committed();
@@ -2967,6 +2965,7 @@ mod tests {
             ["▎", "▎ Let me look.", "▎"]
         );
         view.apply(&Event::MessageAppended {
+            entry: "e".into(),
             turn: turn.clone(),
             message: Message::assistant("Let me look."),
             call: None,
@@ -2982,21 +2981,32 @@ mod tests {
             turn: turn.clone(),
             call_id: "1".into(),
             name: "grep".into(),
-            output: "src/main.rs:1: fn main() {\nsrc/bin.rs:3: fn main() {".into(),
-            is_error: false,
+            outcome: Ok(crate::ui::tool_result(
+                "src/main.rs:1: fn main() {\nsrc/bin.rs:3: fn main() {",
+                false,
+            )),
+            sent: crate::ui::tool_result(
+                "src/main.rs:1: fn main() {\nsrc/bin.rs:3: fn main() {",
+                false,
+            ),
             duration_ms: 0,
         });
         view.apply(&Event::TurnCompleted {
             turn,
-            outcome: Outcome::Failed,
-            error: Some("boom".into()),
+            result: Err(manifatura::Error::Model(manifatura::ProviderError::new(
+                manifatura::ErrorKind::Server,
+                "boom",
+            ))),
             usage: Usage::default(),
         });
         let items = view.take_committed();
         assert_eq!(items[0], Item::answer("Let me look."));
         // A search, with the reads and searches after it, is one item once something else comes.
         assert!(matches!(&items[1], Item::Explored(calls) if calls[0].summary == "fn main"));
-        assert_eq!(items[2], Item::Notice(Level::Error, "error: boom".into()));
+        assert_eq!(
+            items[2],
+            Item::Notice(Level::Error, "error: model call failed: boom".into())
+        );
         assert!(!view.is_busy());
         assert_eq!(squash(&items[1].lines(60)), ["", "explored 1 search ✓"]);
         assert_eq!(
@@ -3037,6 +3047,7 @@ mod tests {
                 .collect(),
         );
         let appended = Event::MessageAppended {
+            entry: "e".into(),
             turn: "t".into(),
             message: message.clone(),
             call: None,
@@ -3139,6 +3150,7 @@ mod tests {
             }]
         );
         view.apply(&Event::MessageAppended {
+            entry: "e".into(),
             turn: turn.clone(),
             message: Message::assistant("ignored"),
             call: None,
@@ -3154,6 +3166,7 @@ mod tests {
         // Reasoning that ends in a tool call, with no answer, collapses as well.
         delta(&mut view, "Look at the file.", true);
         view.apply(&Event::MessageAppended {
+            entry: "e".into(),
             turn,
             message: Message::new(Role::Assistant, Vec::new()),
             call: None,
@@ -3184,6 +3197,7 @@ mod tests {
         start(&mut view, Some(Phase::FinalAnswer));
         text(&mut view, "Done.");
         view.apply(&Event::MessageAppended {
+            entry: "e".into(),
             turn: turn.clone(),
             message: Message::assistant("Looking. Done."),
             call: None,
@@ -3249,8 +3263,8 @@ mod tests {
                 turn: "t".into(),
                 call_id: id.clone(),
                 name: name.into(),
-                output: output.into(),
-                is_error,
+                outcome: Ok(crate::ui::tool_result(output, is_error)),
+                sent: crate::ui::tool_result(output, is_error),
                 duration_ms: 0,
             });
             history.push(Message::new(
@@ -3333,8 +3347,8 @@ mod tests {
                 turn: turn.clone(),
                 call_id: id.into(),
                 name: name.into(),
-                output: "a\nb".into(),
-                is_error: false,
+                outcome: Ok(crate::ui::tool_result("a\nb", false)),
+                sent: crate::ui::tool_result("a\nb", false),
                 duration_ms: 0,
             });
         }
@@ -3349,8 +3363,8 @@ mod tests {
             turn,
             call_id: "3".into(),
             name: "apply_patch".into(),
-            output: "M src/main.rs".into(),
-            is_error: false,
+            outcome: Ok(crate::ui::tool_result("M src/main.rs", false)),
+            sent: crate::ui::tool_result("M src/main.rs", false),
             duration_ms: 0,
         });
         let items = view.take_committed();
@@ -3387,8 +3401,8 @@ mod tests {
                 turn: turn.clone(),
                 call_id: id.into(),
                 name: name.into(),
-                output: output.into(),
-                is_error,
+                outcome: Ok(crate::ui::tool_result(output, is_error)),
+                sent: crate::ui::tool_result(output, is_error),
                 duration_ms: 0,
             });
         }
@@ -3573,6 +3587,7 @@ mod tests {
         });
         assert!(view.is_busy());
         view.apply(&Event::MessageAppended {
+            entry: "e".into(),
             turn: "t".into(),
             message: Message::new(Role::Assistant, vec![text("The start, and the end")]),
             call: None,
@@ -3591,6 +3606,7 @@ mod tests {
             text: "Streamed whole.".into(),
         });
         view.apply(&Event::MessageAppended {
+            entry: "e".into(),
             turn: "t".into(),
             message: Message::new(Role::Assistant, vec![text("Streamed whole.")]),
             call: None,
@@ -3637,6 +3653,7 @@ mod tests {
                 text: "Reading it.".into(),
             },
             Event::MessageAppended {
+                entry: "e".into(),
                 turn: turn(),
                 message: first,
                 call: None,
@@ -3651,8 +3668,8 @@ mod tests {
                 turn: turn(),
                 call_id: "c1".into(),
                 name: "read".into(),
-                output: "contents".into(),
-                is_error: false,
+                outcome: Ok(crate::ui::tool_result("contents", false)),
+                sent: crate::ui::tool_result("contents", false),
                 duration_ms: 0,
             },
         ] {
@@ -3671,6 +3688,7 @@ mod tests {
                 text: reply.into(),
             });
             view.apply(&Event::MessageAppended {
+                entry: "e".into(),
                 turn: turn(),
                 message: Message::new(Role::Assistant, vec![text(reply)]),
                 call: None,

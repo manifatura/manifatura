@@ -54,23 +54,25 @@ pub(crate) fn update_plan() -> Tool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     #[tokio::test]
     async fn a_plan_has_at_most_one_step_in_progress() {
         let tool = update_plan();
-        let call = |plan| tool.call(json!({ "plan": plan }), ToolCx::detached("c"));
+        let call = |plan: Value| tool.call(json!({ "plan": plan }), ToolCx::detached("c"));
         let r = call(
             json!([{"step": "a", "status": "completed"}, {"step": "b", "status": "in_progress"}]),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(!r.is_error, "{}", r.output);
         let r = call(
             json!([{"step": "a", "status": "in_progress"}, {"step": "b", "status": "in_progress"}]),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(r.is_error);
         let r = call(json!([{"step": "a", "status": "doing"}])).await;
-        assert!(r.is_error, "an unknown status");
+        assert!(r.is_err(), "an unknown status is not the tool's input");
     }
 }

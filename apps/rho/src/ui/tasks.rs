@@ -12,7 +12,7 @@ use std::time::{Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use manifatura::tools::exec::{ExecEvent, ProcessInfo};
-use manifatura::{Outcome, SessionId};
+use manifatura::{Error, SessionId};
 use ratatui::text::{Line, Span};
 
 use super::theme::agent;
@@ -33,20 +33,39 @@ pub(crate) struct Child {
     /// What it is doing now, in a line: its latest call.
     pub(crate) doing: String,
     /// When it ended and how, once it has.
-    pub(crate) finished: Option<(Instant, Outcome)>,
+    pub(crate) finished: Option<(Instant, Ended)>,
+}
+
+/// How a child's turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ended {
+    Completed,
+    Failed,
+    Aborted,
+}
+
+impl Ended {
+    /// How a turn with this result ended.
+    pub(crate) fn of(result: &Result<(), Error>) -> Self {
+        match result {
+            Ok(()) => Self::Completed,
+            Err(Error::Aborted) => Self::Aborted,
+            Err(_) => Self::Failed,
+        }
+    }
 }
 
 impl Child {
     pub(crate) fn state(&self) -> String {
         match self.finished {
             None => format!("running {}", duration(self.started.elapsed().as_secs())),
-            Some((ended, Outcome::Completed)) => {
+            Some((ended, Ended::Completed)) => {
                 format!(
                     "done in {}",
                     duration(ended.duration_since(self.started).as_secs())
                 )
             }
-            Some((_, Outcome::Aborted)) => "stopped".into(),
+            Some((_, Ended::Aborted)) => "stopped".into(),
             Some(_) => "failed".into(),
         }
     }
@@ -162,11 +181,18 @@ impl App {
     /// (the exec hook's note); while it is idle, it is woken to carry on.
     pub(super) async fn command_event(&mut self, event: ExecEvent) {
         let Some(ready) = &self.ready else { return };
-        let ExecEvent::Exited {
-            session, id, code, ..
-        } = event
-        else {
-            return;
+        let (session, id, code) = match event {
+            // A command a call left running is followed until it exits.
+            ExecEvent::Backgrounded { session, id, .. } => {
+                if session == ready.id {
+                    self.background.insert(id);
+                }
+                return;
+            }
+            ExecEvent::Exited {
+                session, id, code, ..
+            } => (session, id, code),
+            _ => return,
         };
         if session != ready.id || !self.background.remove(&id) {
             return;
@@ -539,8 +565,8 @@ impl App {
                         let child = &self.children[*i];
                         let mark = match child.finished {
                             None => Span::styled("⠋", running),
-                            Some((_, Outcome::Completed)) => Span::styled("✓", running),
-                            Some((_, Outcome::Aborted)) => Span::styled("○", dim()),
+                            Some((_, Ended::Completed)) => Span::styled("✓", running),
+                            Some((_, Ended::Aborted)) => Span::styled("○", dim()),
                             Some(_) => Span::styled("✗", super::theme::error()),
                         };
                         super::palette::Row {
@@ -738,8 +764,8 @@ impl App {
                     let child = &self.children[*c];
                     let mark = match child.finished {
                         None => Span::styled("⠋", super::theme::ok()),
-                        Some((_, Outcome::Completed)) => Span::styled("✓", super::theme::ok()),
-                        Some((_, Outcome::Aborted)) => Span::styled("○", dim()),
+                        Some((_, Ended::Completed)) => Span::styled("✓", super::theme::ok()),
+                        Some((_, Ended::Aborted)) => Span::styled("○", dim()),
                         Some(_) => Span::styled("✗", super::theme::error()),
                     };
                     let words = match (&child.finished, child.doing.is_empty()) {

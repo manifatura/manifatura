@@ -20,6 +20,10 @@ pub(crate) const PROJECT_AGENTS: &str = ".rho/agents";
 /// What every subagent you define is told before its own instructions.
 const AGENT_PREAMBLE: &str = include_str!("preamble.md");
 
+/// The most model calls of a subagent whose definition sets no `max_steps`: enough for a thorough search or a
+/// focused change, and a bound on one that loses its way.
+const DEFAULT_MAX_STEPS: usize = 50;
+
 /// What a subagent's own prompt holds besides its body and its tools' guidelines.
 #[derive(Clone)]
 pub(crate) struct PromptParts {
@@ -84,16 +88,18 @@ pub(super) fn subagents(
                 ));
             }
         }
+        let mut definition = definition;
+        definition.max_steps = definition.max_steps.or(Some(DEFAULT_MAX_STEPS));
         let subagent = match definition.fork {
             true => {
-                let mut definition = definition;
                 definition.body = format!("{AGENT_PREAMBLE}\n\n{}", definition.body.trim());
                 Subagent::from_definition(definition)
             }
             false => {
-                let (definition, parts) = (definition.clone(), parts.clone());
-                Subagent::from_definition(definition.clone())
-                    .shape(move |parent| Ok(subagent_agent(parent, &definition, &parts)))
+                let parts = parts.clone();
+                Subagent::from_definition(definition.clone()).agent(move |parent| {
+                    subagent_agent(definition.agent(parent), &definition, &parts)
+                })
             }
         };
         list.push(subagent);

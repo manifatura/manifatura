@@ -10,12 +10,19 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use manifatura::auth::openai::{API_BASE, SignIn};
-use manifatura::providers::{Anthropic, ModelOverride, Models, OpenAi, responses::Responses};
+use manifatura::providers::responses::{ReasoningSummary, Responses};
+use manifatura::providers::{Anthropic, ModelOverride, Models, OpenAi};
 use manifatura::{Effort, ModelInfo, Provider};
 use serde::{Deserialize, Serialize};
+
+/// How long to wait for a provider's connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long to wait between parts of a reply: a model can think for minutes before it writes.
+const READ_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub(crate) fn chatgpt() -> SignIn {
     let name = crate::agent::AGENT_NAME;
@@ -68,7 +75,7 @@ impl Model {
     fn listed(kind: Kind, info: ModelInfo) -> Self {
         let mut model = Self::new(format!("{}/{}", kind.name(), info.id));
         model.display_name = info.name.clone();
-        model.context_window = Some(info.context_window);
+        model.context_window = info.context_window;
         model.efforts = info
             .reasoning
             .levels()
@@ -325,28 +332,46 @@ impl Connection {
         format!("{} · {}", self.kind().title(), self.how())
     }
 
+    /// The provider, with rho's choices: summaries of OpenAI's reasoning to show, Anthropic's
+    /// prompt cache, and how long to wait for a connection and between parts of a reply.
     fn provider(&self) -> Arc<dyn Provider> {
+        let responses = |provider: Responses| {
+            provider
+                .reasoning_summary(ReasoningSummary::Auto)
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+        };
+        let chat = |provider: OpenAi| {
+            provider
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+        };
         match self {
-            Self::ChatGpt(login) => Arc::new(login.provider()),
+            Self::ChatGpt(login) => Arc::new(responses(login.provider())),
             Self::Key {
                 kind: Kind::OpenAi,
                 key,
                 ..
-            } => Arc::new(Responses::new(API_BASE).key(key)),
+            } => Arc::new(responses(Responses::new(API_BASE).key(key))),
             Self::Key {
                 kind: Kind::Anthropic,
                 key,
                 ..
-            } => Arc::new(Anthropic::new(key)),
-            Self::Key { key, .. } => {
-                Arc::new(OpenAi::openrouter(key).header("X-OpenRouter-Title", "rho"))
-            }
+            } => Arc::new(
+                Anthropic::new(key)
+                    .cache(true)
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .read_timeout(READ_TIMEOUT),
+            ),
+            Self::Key { key, .. } => Arc::new(chat(
+                OpenAi::openrouter(key).header("X-OpenRouter-Title", "rho"),
+            )),
             Self::Server(server) => {
                 let mut provider = OpenAi::compatible(&server.url);
                 if let Some(key) = &server.key {
                     provider = provider.key(key);
                 }
-                Arc::new(provider)
+                Arc::new(chat(provider))
             }
         }
     }
@@ -681,7 +706,7 @@ mod tests {
         assert!(connections.offers(&models, "server/qwen3.5-9b"));
         assert!(!connections.offers(&models, "openai/gpt-5.2"));
         let info = registry.model_info("server/qwen3.5-9b").unwrap();
-        assert_eq!(info.context_window, 16_384);
+        assert_eq!(info.context_window, Some(16_384));
 
         // llama-server names a model by its file unless started with --alias.
         let fake = fake::serve("/models/Qwen3.5-9B-Q4_K_M.gguf", 8_192, vec![]).await;

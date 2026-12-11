@@ -234,7 +234,7 @@ impl App {
                 self.forget_children();
                 self.view.clear();
                 let entries = session.entries().await;
-                let recalled = entries.as_ref().map(Vec::clone).unwrap_or_default();
+                let recalled = entries.clone().unwrap_or_default();
                 let Some(ready) = &self.ready else {
                     return false;
                 };

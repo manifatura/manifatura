@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use manifatura::tools::PATCH_GRAMMAR;
-use manifatura::{Env, Grammar, Tool, ToolCx, ToolError, ToolResult};
+use manifatura::{
+    Env, Grammar, TEXT_INPUT, Tool, ToolCx, ToolHandler, ToolOutcome, ToolSpec, async_trait,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use similar::{Algorithm, ChangeTag, capture_diff_deadline, group_diff_ops};
@@ -45,24 +47,44 @@ pub(crate) struct PatchHunk {
 /// manifatura's `apply_patch`, recording each edited file's diff as a [`KIND`] record when it succeeds.
 pub(crate) fn apply_patch() -> Tool {
     let inner = manifatura::tools::apply_patch();
-    let mut tool = Tool::new(inner.name(), inner.spec().description.clone())
-        .sequential()
-        .grammar(Grammar::lark(PATCH_GRAMMAR));
-    if let Some(guideline) = inner.guideline() {
-        tool = tool.guideline(guideline);
+    let spec = ToolSpec::text(
+        inner.name(),
+        inner.spec().description.clone(),
+        Some(Grammar::lark(PATCH_GRAMMAR)),
+    );
+    let guideline = inner.guideline().map(str::to_owned);
+    let tool = Tool::from_handler(spec, Patch(inner)).with_sequential(true);
+    match guideline {
+        Some(guideline) => tool.with_guideline(guideline),
+        None => tool,
     }
-    tool.run_text(move |text: String, cx: ToolCx| {
-        let inner = inner.clone();
-        async move { Ok::<_, ToolError>(run(&inner, text, cx).await) }
-    })
 }
 
-async fn run(inner: &Tool, text: String, cx: ToolCx) -> ToolResult {
-    let targets = targets(&text);
+/// Runs manifatura's `apply_patch`, passing on what it did, failures included.
+struct Patch(Tool);
+
+#[async_trait]
+impl ToolHandler for Patch {
+    async fn call(&self, input: Value, cx: ToolCx) -> ToolOutcome {
+        let text = match &input {
+            Value::String(text) => text.clone(),
+            Value::Object(o) => o
+                .get(TEXT_INPUT)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            _ => String::new(),
+        };
+        run(&self.0, &text, input, cx).await
+    }
+}
+
+async fn run(inner: &Tool, text: &str, input: Value, cx: ToolCx) -> ToolOutcome {
+    let targets = targets(text);
     let env = cx.env().clone();
     let before = read_all(env.as_ref(), targets.iter().map(|t| t.path.as_str())).await;
-    let result = inner.call(Value::String(text), cx.clone()).await;
-    if result.is_error {
+    let result = inner.call(input, cx.clone()).await;
+    if !matches!(&result, Ok(r) if !r.is_error) {
         return result;
     }
     let after = read_all(
@@ -290,6 +312,7 @@ mod tests {
                 ToolCx::detached("p").with_env(env),
             )
             .await;
+        let result = result.unwrap();
         assert!(!result.is_error, "{}", result.output);
         assert_eq!(
             std::fs::read_to_string(dir.join("f.txt")).unwrap(),

@@ -7,6 +7,7 @@
 //! In auto mode (Shift-Tab, for the session) those run without asking too. In either mode the guards
 //! ([`guards`]) ask, whatever the rules allow.
 
+mod failures;
 mod guards;
 mod model_choice;
 mod policy;
@@ -342,8 +343,11 @@ pub(crate) async fn prepare(
     let mut agent = Agent::new(instructions)
         .name(AGENT_NAME)
         .model(model.clone())
-        .max_steps(200)
-        .tools(tools);
+        .tools(tools)
+        // Context use between the provider's reports, for compaction and the status line.
+        .estimator(kit::tokens::Chars)
+        // An aborted turn waits this long for a tool that ignores its abort.
+        .abort_grace(std::time::Duration::from_secs(5));
     if let Some(tokens) = options.context_window {
         agent = agent.context_window(tokens);
     }
@@ -354,6 +358,9 @@ pub(crate) async fn prepare(
     // unwraps run_tool before the approval hooks see the call.
     // Tools a rule denies as a whole are left out once the MCP tools are in and before the catalog indexes them.
     agent = agent
+        // A runaway turn stops; rate limits and the provider's own failures are tried again.
+        .hooks(kit::max_steps(200))
+        .hooks(kit::retry())
         .hooks(kit::system_delta())
         .hooks(mcp_connections.hooks())
         .hooks(policy.hide_denied());
@@ -378,6 +385,8 @@ pub(crate) async fn prepare(
         .hooks(kit::compaction::drop_old_results())
         .hooks(kit::compaction::auto(0.85, summarizer.clone()))
         .hooks(kit::compaction::on_overflow(summarizer))
+        // Last of the result hooks: what the model reads for a failed call, marked as an error.
+        .hooks(failures::tool_results())
         .hooks(overflow_seen(&overflowed))
         // Each call's cost, saved in its session as it lands.
         .hooks(crate::pricing::global().hooks());

@@ -685,8 +685,8 @@ mod tests {
             turn: "t".into(),
             call_id: "p".into(),
             name: "apply_patch".into(),
-            output: "done".into(),
-            is_error: false,
+            outcome: Ok(crate::ui::tool_result("done", false)),
+            sent: crate::ui::tool_result("done", false),
             duration_ms: 0,
         });
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -789,8 +789,8 @@ mod tests {
             turn: "t".into(),
             call_id: "p".into(),
             name: "apply_patch".into(),
-            output: "done".into(),
-            is_error: false,
+            outcome: Ok(crate::ui::tool_result("done", false)),
+            sent: crate::ui::tool_result("done", false),
             duration_ms: 0,
         });
         for i in 0..40 {
@@ -1003,6 +1003,7 @@ mod tests {
         });
         let reply = format!("{first}{table}{last}");
         app.view.apply(&Event::MessageAppended {
+            entry: "e".into(),
             turn: "t".into(),
             message: Message::assistant(&reply),
             call: None,
@@ -1101,8 +1102,8 @@ mod tests {
                 turn: "t".into(),
                 call_id: i.to_string(),
                 name: "read".into(),
-                output: "line".into(),
-                is_error: false,
+                outcome: Ok(crate::ui::tool_result("line", false)),
+                sent: crate::ui::tool_result("line", false),
                 duration_ms: 0,
             });
             let position = draw(&mut app, &mut term);
@@ -1129,8 +1130,11 @@ mod tests {
             turn: "t".into(),
             call_id: "c".into(),
             name: "exec_command".into(),
-            output: "Process running with session ID 2\nOutput:\n".into(),
-            is_error: false,
+            outcome: Ok(crate::ui::tool_result(
+                "Process running with session ID 2\nOutput:\n",
+                false,
+            )),
+            sent: crate::ui::tool_result("Process running with session ID 2\nOutput:\n", false),
             duration_ms: 0,
         });
         for i in 0..8 {
@@ -1164,8 +1168,11 @@ mod tests {
             turn: "t".into(),
             call_id: "poll".into(),
             name: "write_stdin".into(),
-            output: "Process running with session ID 2\nOutput:\n".into(),
-            is_error: false,
+            outcome: Ok(crate::ui::tool_result(
+                "Process running with session ID 2\nOutput:\n",
+                false,
+            )),
+            sent: crate::ui::tool_result("Process running with session ID 2\nOutput:\n", false),
             duration_ms: 0,
         });
         assert_eq!(last_answer_row(&mut view), thinking);
@@ -1188,8 +1195,11 @@ mod tests {
             turn: "t".into(),
             call_id: "c".into(),
             name: "exec_command".into(),
-            output: "Process exited with code 1\nOutput:\nproblem".into(),
-            is_error: false,
+            outcome: Ok(crate::ui::tool_result(
+                "Process exited with code 1\nOutput:\nproblem",
+                false,
+            )),
+            sent: crate::ui::tool_result("Process exited with code 1\nOutput:\nproblem", false),
             duration_ms: 0,
         });
         transcript.update(&mut view, 60);
@@ -1213,8 +1223,8 @@ mod tests {
                 turn: "t".into(),
                 call_id: id.into(),
                 name: name.into(),
-                output: output.into(),
-                is_error: false,
+                outcome: Ok(crate::ui::tool_result(output, false)),
+                sent: crate::ui::tool_result(output, false),
                 duration_ms: 0,
             });
         };
@@ -1273,8 +1283,14 @@ mod tests {
                 turn: "t".into(),
                 call_id: id.into(),
                 name: "exec_command".into(),
-                output: format!("Process exited with code {code}\nOutput:\nlog\n"),
-                is_error: false,
+                outcome: Ok(crate::ui::tool_result(
+                    format!("Process exited with code {code}\nOutput:\nlog\n"),
+                    false,
+                )),
+                sent: crate::ui::tool_result(
+                    format!("Process exited with code {code}\nOutput:\nlog\n"),
+                    false,
+                ),
                 duration_ms: 0,
             });
         }
@@ -1288,8 +1304,8 @@ mod tests {
             turn: "t".into(),
             call_id: "search".into(),
             name: "grep".into(),
-            output: "match".into(),
-            is_error: false,
+            outcome: Ok(crate::ui::tool_result("match", false)),
+            sent: crate::ui::tool_result("match", false),
             duration_ms: 0,
         });
         view.push(Item::answer("Done."));
@@ -1376,8 +1392,8 @@ mod tests {
             turn: "t".into(),
             call_id: "p".into(),
             name: "update_plan".into(),
-            output: "Plan updated".into(),
-            is_error: false,
+            outcome: Ok(crate::ui::tool_result("Plan updated", false)),
+            sent: crate::ui::tool_result("Plan updated", false),
             duration_ms: 0,
         });
         view.take_committed().remove(0)
@@ -1668,6 +1684,7 @@ mod tests {
         assert!(reading.contains("draft text") && !reading.contains("Paragraph 23"));
 
         app.view.apply(&Event::MessageAppended {
+            entry: "e".into(),
             turn: "t".into(),
             message: Message::assistant(&history),
             call: None,
