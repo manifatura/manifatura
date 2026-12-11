@@ -138,6 +138,11 @@ network = true            # default; false keeps it to localhost
 writable = ["~/.npm", "~/.cache"]  # default: where else it may write
 pass_env = ["GITHUB_TOKEN"]        # your variables it may see, beyond `env`
 
+[commands.env]            # which of your variables the agent's commands get, in or out of the sandbox
+inherit = "all"           # default: your whole environment; "core" (PATH HOME USER LANG LC_ALL TERM) or "none"
+pass = ["UV_INDEX_*"]     # more, beyond what is inherited: names or patterns
+exclude = ["*_API_KEY"]   # never these, by name or pattern
+
 ```
 
 The `rules.toml` and `mcp.toml` of earlier versions are moved into it on first start, and kept as `.bak`.

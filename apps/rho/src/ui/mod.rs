@@ -2480,6 +2480,7 @@ mod tests {
             rules: Default::default(),
             compat: Vec::new(),
             skill_dirs: Vec::new(),
+            command_env: Default::default(),
             notices: Vec::new(),
             logs: false,
             mouse: false,

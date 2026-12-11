@@ -80,6 +80,8 @@ pub(crate) struct ChatOptions {
     pub(crate) rules: Rules,
     pub(crate) compat: Vec<paths::Compat>,
     pub(crate) skill_dirs: Vec<PathBuf>,
+    /// Which of your variables commands get, from `[commands.env]`.
+    pub(crate) command_env: paths::CommandEnv,
     /// What starting up changed, such as old config files folded into `config.toml`, for the screen.
     pub(crate) notices: Vec<String>,
 }
@@ -232,7 +234,7 @@ pub(crate) async fn prepare(
         .effort
         .or_else(|| recorded_effort.unwrap_or(options.default_effort));
 
-    let local = Local::new(&cwd)?;
+    let local = options.command_env.apply(Local::new(&cwd)?);
     let env = Arc::new(
         Sandbox::new(local)
             .context("starting the sandbox")?

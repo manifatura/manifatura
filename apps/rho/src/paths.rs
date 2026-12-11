@@ -120,6 +120,58 @@ pub(crate) struct Config {
     /// MCP servers, by name.
     #[serde(default)]
     pub(crate) mcp: BTreeMap<String, crate::mcp::Entry>,
+    /// How the agent's commands run.
+    #[serde(default)]
+    pub(crate) commands: Commands,
+}
+
+/// `[commands]`: how the agent's commands run.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Commands {
+    #[serde(default)]
+    pub(crate) env: CommandEnv,
+}
+
+/// `[commands.env]`: which of your variables the agent's commands get, in or out of the sandbox. They are yours
+/// to share: the model can read any variable a command gets.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CommandEnv {
+    /// `all` (the default), `core` (`PATH HOME USER LANG LC_ALL TERM`) or `none`.
+    #[serde(default = "inherit_all")]
+    pub(crate) inherit: manifatura::tools::Inherit,
+    /// More variables, beyond what is inherited: names, or patterns with `*` (`UV_INDEX_*`).
+    #[serde(default)]
+    pub(crate) pass: Vec<String>,
+    /// Variables commands never get, by name or pattern (`*_API_KEY`).
+    #[serde(default)]
+    pub(crate) exclude: Vec<String>,
+}
+
+fn inherit_all() -> manifatura::tools::Inherit {
+    manifatura::tools::Inherit::All
+}
+
+impl Default for CommandEnv {
+    fn default() -> Self {
+        Self {
+            inherit: inherit_all(),
+            pass: Vec::new(),
+            exclude: Vec::new(),
+        }
+    }
+}
+
+impl CommandEnv {
+    /// `local`, passing commands what this asks for.
+    pub(crate) fn apply(&self, local: manifatura::tools::Local) -> manifatura::tools::Local {
+        let local = local.inherit_env(self.inherit);
+        let local = self.pass.iter().fold(local, |l, p| l.pass_env(p.clone()));
+        self.exclude
+            .iter()
+            .fold(local, |l, p| l.exclude_env(p.clone()))
+    }
 }
 
 /// Another agent whose folders rho also reads.
@@ -502,6 +554,23 @@ args = ["-y", "server-filesystem"]
             "{text}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn commands_get_the_whole_environment_unless_the_config_narrows_it() {
+        use manifatura::tools::Inherit;
+        let none: Config = toml::from_str("").unwrap();
+        assert_eq!(none.commands.env.inherit, Inherit::All);
+        assert!(none.commands.env.exclude.is_empty());
+        let set: Config = toml::from_str(
+            "[commands.env]\ninherit = \"core\"\npass = [\"UV_INDEX_*\"]\nexclude = [\"*_API_KEY\"]\n",
+        )
+        .unwrap();
+        assert_eq!(set.commands.env.inherit, Inherit::Core);
+        assert_eq!(set.commands.env.pass, ["UV_INDEX_*"]);
+        assert_eq!(set.commands.env.exclude, ["*_API_KEY"]);
+        assert!(toml::from_str::<Config>("[commands.env]\ninherit = \"some\"\n").is_err());
+        assert!(toml::from_str::<Config>("[commands.env]\nbogus = 1\n").is_err());
     }
 
     #[test]

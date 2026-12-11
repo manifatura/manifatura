@@ -153,6 +153,7 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
         rules: config.rules,
         compat: config.compat,
         skill_dirs: config.skill_dirs,
+        command_env: config.commands.env,
         notices,
     };
     let mut mcp: Vec<_> = config.mcp.into_iter().collect();
