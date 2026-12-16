@@ -76,7 +76,7 @@ impl App {
         self.named.remove(&id);
         if matches!(&self.pending_message, Some(PendingMessage::ForSession { id: target, .. }) if target == &id)
         {
-            self.pending_message = None;
+            self.restore_pending();
         }
         self.sessions.remove(at);
         if current {

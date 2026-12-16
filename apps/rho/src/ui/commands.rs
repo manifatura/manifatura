@@ -336,6 +336,7 @@ impl App {
         }
         if let Some(login) = self.login.take() {
             login.abort();
+            self.restore_pending();
         }
         self.modal = Some(Modal::Connect(Dialog::new()));
     }
@@ -629,8 +630,8 @@ impl App {
         };
         if let Some(name) = command.strip_prefix("/skill:") {
             let known = ready.skills.for_user().any(|s| s.name == name);
-            if known && !self.can_send().await {
-                self.input.insert_str(line);
+            if known && !self.can_send() {
+                self.restore_unsent(line.to_owned());
                 return;
             }
             return match known {
@@ -644,8 +645,8 @@ impl App {
             !is_command(command) && ready.subagents.list().iter().any(|s| s.name() == *name)
         });
         if let Some(agent) = agent {
-            if !argument.is_empty() && !self.can_send().await {
-                self.input.insert_str(line);
+            if !argument.is_empty() && !self.can_send() {
+                self.restore_unsent(line.to_owned());
                 return;
             }
             if !argument.is_empty() {

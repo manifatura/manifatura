@@ -102,12 +102,45 @@ enum StartupReadiness {
     Ready,
 }
 
-/// A message held until workspace startup finishes.
+enum PromptReadiness {
+    Ready,
+    Waiting(WaitReason),
+    RequiresAction(RequiredAction),
+}
+
+enum WaitReason {
+    Workspace,
+    Mcp,
+    Models,
+    SignIn,
+}
+
+impl WaitReason {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Workspace => "Opening workspace",
+            Self::Mcp => "Waiting for MCP servers",
+            Self::Models => "Loading models",
+            Self::SignIn => "Waiting for ChatGPT sign-in",
+        }
+    }
+}
+
+enum RequiredAction {
+    Connect,
+    SelectModel,
+    RetryDiscovery,
+    RetryAfterRewind,
+    RetryAfterExploration,
+    ReturnToSession,
+}
+
+/// One message held until its prerequisites are ready, never a queue of future turns.
 #[derive(Debug, PartialEq, Eq)]
 enum PendingMessage {
     /// The initial session is not known yet.
     AwaitingWorkspace(String),
-    /// Send to this session even if the user switches before startup finishes.
+    /// Send to this session even if the user switches while waiting.
     ForSession { id: SessionId, text: String },
 }
 
@@ -173,7 +206,7 @@ struct App {
     opening_mcp: JoinSet<crate::mcp::Status>,
     opening_servers: HashMap<Id, (String, AbortHandle)>,
     reconnecting_servers: HashMap<String, AbortHandle>,
-    /// Enter during startup submits once, to the conversation selected at the time.
+    /// Enter while waiting submits once, to the conversation selected at the time.
     pending_message: Option<PendingMessage>,
     discovering: Option<futures_util::future::BoxFuture<'static, (Vec<Model>, Vec<String>)>>,
     events: Option<broadcast::Receiver<Event>>,
@@ -331,7 +364,10 @@ async fn screen(
                     app.login = None;
                     match result.map_err(anyhow::Error::from).and_then(|v| v) {
                         Ok(()) => app.activate(Kind::OpenAi, Access::ChatGpt),
-                        Err(e) => app.view.notice(Level::Error, format!("ChatGPT sign-in: {e}")),
+                        Err(e) => {
+                            app.view.notice(Level::Error, format!("ChatGPT sign-in: {e}"));
+                            app.restore_pending();
+                        }
                     }
                 }
                 input = keys.recv() => match input {
@@ -1505,11 +1541,7 @@ impl App {
             return;
         };
         // Built-in commands such as /sessions and /mcp stay interactive during startup.
-        let command = is_command(first);
-        if !command {
-            self.discover_models();
-        }
-        if !command && (!self.startup_complete() || self.discovering.is_some()) {
+        if !is_command(first) {
             if self.pending_message.is_some() {
                 self.view.notice(
                     Level::Info,
@@ -1517,36 +1549,35 @@ impl App {
                 );
                 return;
             }
-            let (pending, notice) = match &self.ready {
-                Some(ready) => (
-                    PendingMessage::ForSession {
-                        id: ready.id.clone(),
-                        text,
-                    },
-                    if self.startup_complete() {
-                        "Loading models; your message will send when ready"
-                    } else {
-                        "Waiting for MCP servers; your message will send when ready"
-                    },
-                ),
-                None => (
-                    PendingMessage::AwaitingWorkspace(text),
-                    "Opening workspace; your message will send when ready",
-                ),
-            };
-            self.pending_message = Some(pending);
-            self.view.notice(Level::Info, notice);
-        } else {
-            if !text.starts_with('/') && !self.can_send().await {
-                return;
+            self.discover_models();
+            match self.prompt_readiness() {
+                PromptReadiness::Waiting(reason) => {
+                    self.pending_message = Some(match &self.ready {
+                        Some(ready) => PendingMessage::ForSession {
+                            id: ready.id.clone(),
+                            text,
+                        },
+                        None => PendingMessage::AwaitingWorkspace(text),
+                    });
+                    let why = reason.description();
+                    self.view.notice(
+                        Level::Info,
+                        format!("{why}; your message will send when ready"),
+                    );
+                    self.input = composer();
+                    self.browsing = None;
+                    return;
+                }
+                PromptReadiness::RequiresAction(action) if !text.starts_with('/') => {
+                    return self.request_action(action);
+                }
+                PromptReadiness::Ready => self.prepare_prompt(),
+                PromptReadiness::RequiresAction(_) => {}
             }
-            self.input = composer();
-            self.browsing = None;
-            self.submit(text).await;
-            return;
         }
         self.input = composer();
         self.browsing = None;
+        self.submit(text).await;
     }
 
     async fn submit(&mut self, text: String) {
@@ -1560,7 +1591,8 @@ impl App {
     }
 
     async fn send_pending(&mut self) {
-        if self.pending_message.is_none() || !self.startup_complete() || self.discovering.is_some()
+        if self.pending_message.is_none()
+            || matches!(self.prompt_readiness(), PromptReadiness::Waiting(_))
         {
             return;
         }
@@ -1577,9 +1609,23 @@ impl App {
                 return;
             }
         }
-        if self.can_send().await {
+        // A newly focused child is not the session that accepted this message.
+        if self.viewing().is_some() {
+            self.history.push(text);
+            self.view
+                .notice(Level::Info, "Message not sent; press Up to recall it");
+        } else if self.can_send() {
             self.submit(text).await;
         } else {
+            self.restore_unsent(text);
+        }
+    }
+
+    fn restore_pending(&mut self) {
+        if let Some(
+            PendingMessage::ForSession { text, .. } | PendingMessage::AwaitingWorkspace(text),
+        ) = self.pending_message.take()
+        {
             self.restore_unsent(text);
         }
     }
@@ -1598,7 +1644,10 @@ impl App {
     fn activate(&mut self, kind: Kind, access: Access) {
         match crate::provider::connect(kind, access) {
             Ok(()) => self.reconnect_provider(kind),
-            Err(e) => self.view.notice(Level::Error, format!("{e:#}")),
+            Err(e) => {
+                self.view.notice(Level::Error, format!("{e:#}"));
+                self.restore_pending();
+            }
         }
     }
 
@@ -1616,7 +1665,10 @@ impl App {
         let Some(ready) = &mut self.ready else { return };
         let connections = match Connections::load() {
             Ok(connections) => connections,
-            Err(e) => return self.view.notice(Level::Error, format!("{e:#}")),
+            Err(e) => {
+                self.view.notice(Level::Error, format!("{e:#}"));
+                return self.restore_pending();
+            }
         };
         connections.register(&ready.registry);
         ready.models.clear();
@@ -1755,9 +1807,6 @@ impl App {
         if ready.models.is_empty() {
             self.view
                 .notice(Level::Warn, "No connected provider lists models · /connect");
-            if let Some(PendingMessage::ForSession { text, .. }) = self.pending_message.take() {
-                self.restore_unsent(text);
-            }
         }
     }
 
@@ -1804,50 +1853,126 @@ impl App {
         true
     }
 
-    async fn can_send(&mut self) -> bool {
-        let notice = match self.startup_readiness() {
-            StartupReadiness::LoadingWorkspace => Some("Still opening workspace; message not sent"),
-            StartupReadiness::WaitingForMcp => Some("Waiting for MCP servers; message not sent"),
-            StartupReadiness::Ready => None,
+    fn prompt_readiness(&self) -> PromptReadiness {
+        use PromptReadiness::*;
+        use RequiredAction::*;
+        let Some(ready) = &self.ready else {
+            return Waiting(WaitReason::Workspace);
         };
-        if let Some(notice) = notice {
-            self.view.notice(Level::Info, notice);
-            return false;
+        // Steering an existing turn does not need a provider or a new model.
+        if let Some(child) = self.viewing().and_then(|i| self.children.get(i)) {
+            return if child.finished.is_some() {
+                RequiresAction(ReturnToSession)
+            } else {
+                Ready
+            };
+        }
+        if self.rewinding.is_some() {
+            return RequiresAction(RetryAfterRewind);
+        }
+        if self.exploring.is_some() {
+            return RequiresAction(RetryAfterExploration);
+        }
+        if self.view.is_busy() {
+            return Ready;
+        }
+        if !self.startup_complete() {
+            return Waiting(WaitReason::Mcp);
         }
         if self.login.is_some() {
-            self.view.notice(
-                Level::Info,
-                "Waiting for ChatGPT sign-in · /connect to choose again",
-            );
-            return false;
+            return Waiting(WaitReason::SignIn);
         }
-        if !self.load_models(&self.model.clone()).await {
-            return false;
+        if self.discovering.is_some() {
+            return Waiting(WaitReason::Models);
         }
-        let ready = self.ready.as_ref().expect("loaded models");
-        // Nothing is chosen for you, on any connection: you choose.
-        if self.model.is_empty() {
-            self.modal = Some(Modal::Models(ModelPicker::new(&ready.models, "", None)));
-            return false;
+        if ready.connections.is_empty() {
+            return RequiresAction(Connect);
         }
         if !ready.connections.offers(&ready.models, &self.model) {
-            self.view.notice(
-                Level::Warn,
-                format!(
-                    "{} is not offered by a connected provider ({}) · choose a model",
-                    self.model,
-                    ready.connections.label()
-                ),
-            );
-            self.modal = Some(Modal::Models(ModelPicker::new(
-                &ready.models,
-                &self.model,
-                self.effort,
-            )));
-            return false;
+            return RequiresAction(if ready.models.is_empty() {
+                RetryDiscovery
+            } else {
+                SelectModel
+            });
+        }
+        Ready
+    }
+
+    fn request_action(&mut self, action: RequiredAction) {
+        use RequiredAction::*;
+        match action {
+            Connect => {
+                self.view
+                    .notice(Level::Info, "No provider connected · /connect");
+                self.modal = Some(Modal::Connect(Dialog::new()));
+            }
+            SelectModel => {
+                let ready = self.ready.as_ref().expect("loaded models");
+                if !self.model.is_empty() {
+                    self.view.notice(
+                        Level::Warn,
+                        format!(
+                            "{} is not offered by a connected provider ({}) · choose a model",
+                            self.model,
+                            ready.connections.label()
+                        ),
+                    );
+                }
+                self.modal = Some(Modal::Models(ModelPicker::new(
+                    &ready.models,
+                    &self.model,
+                    self.effort,
+                )));
+            }
+            RetryDiscovery => self
+                .view
+                .notice(Level::Warn, "No models available · /models to retry"),
+            ReturnToSession => self.view.notice(
+                Level::Info,
+                "Subagent finished · Esc returns to the session",
+            ),
+            RetryAfterRewind => self.view.notice(
+                Level::Info,
+                "a rewind is under way; send this once it reports",
+            ),
+            RetryAfterExploration => self.view.notice(
+                Level::Info,
+                "Exploration is still running; send this once it reports, or press Esc to stop it",
+            ),
+        }
+    }
+
+    fn prepare_prompt(&mut self) {
+        if self.viewing().is_some() || self.view.is_busy() {
+            return;
+        }
+        let ready = self.ready.as_mut().expect("ready to send");
+        if let Some(id) = self.model.strip_prefix("openai/")
+            && !ready.models.iter().any(|m| m.slug == self.model)
+        {
+            ready.models.push(Model::api(id));
         }
         self.effort = fit_effort(&ready.models, &self.model, self.effort);
-        true
+    }
+
+    fn can_send(&mut self) -> bool {
+        match self.prompt_readiness() {
+            PromptReadiness::Ready => {
+                self.prepare_prompt();
+                true
+            }
+            PromptReadiness::RequiresAction(action) => {
+                self.request_action(action);
+                false
+            }
+            PromptReadiness::Waiting(reason) => {
+                self.view.notice(
+                    Level::Info,
+                    format!("{}; message not sent", reason.description()),
+                );
+                false
+            }
+        }
     }
 
     /// Sends `text` to the agent, shown as `shown`: as a new turn, or while it works, before its next step.
@@ -1869,22 +1994,6 @@ impl App {
                     format!("{agent} has finished; Esc goes back to the session to carry on there"),
                 ),
             }
-            return;
-        }
-        if self.rewinding.is_some() {
-            self.view.notice(
-                Level::Info,
-                "a rewind is under way; send this once it reports",
-            );
-            return;
-        }
-        if let Some((agent, _, _)) = &self.exploring {
-            self.view.notice(
-                Level::Info,
-                format!(
-                    "{agent} is still working; send this once it reports, or press Esc to stop it"
-                ),
-            );
             return;
         }
         if self.view.is_busy() {
@@ -2815,7 +2924,7 @@ mod tests {
         let done = app.opening_mcp.join_next_with_id().await.unwrap();
         app.initial_mcp_finished(done);
         assert_eq!(app.startup_readiness(), StartupReadiness::Ready);
-        assert!(app.can_send().await);
+        assert!(app.can_send());
         assert_eq!(app.ready.as_ref().unwrap().id, from_palette);
         assert!(app.abort.is_none());
         let after = screen(&mut term, &mut app);
@@ -2907,6 +3016,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn readiness_rechecks_overlapping_operations_and_recovers_the_prompt() {
+        let (dir, store) = temp_workspace("readiness");
+        let mut options = test_options();
+        options.model = Some("openai/custom-model".into());
+        let mut app = App::new(dir.clone(), &options);
+        let prepared = prepare(&dir, store, options, vec![], unused_key()).await;
+        app.ready(prepared).await.unwrap();
+        app.login = Some(tokio::spawn(std::future::pending()));
+        app.input.insert_str("first");
+        app.submit_input().await;
+        assert!(app.text().is_empty());
+        assert!(app.pending_message.is_some());
+
+        app.discovering = Some(Box::pin(std::future::pending()));
+        app.login.take().unwrap().abort();
+        app.send_pending().await;
+        assert!(app.pending_message.is_some());
+        app.input.insert_str("new draft");
+        app.model.clear();
+        app.discovered((vec![], vec!["offline".into()]));
+        app.send_pending().await;
+        assert!(app.pending_message.is_none());
+        assert_eq!(app.text(), "new draft");
+        assert_eq!(app.history.last().unwrap(), "first");
+        assert!(app.abort.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_sign_in_recovers_the_waiting_prompt() {
+        let (dir, store) = temp_workspace("cancel-login");
+        let mut options = test_options();
+        options.model = Some("openai/custom-model".into());
+        let mut app = App::new(dir.clone(), &options);
+        let prepared = prepare(&dir, store, options, vec![], unused_key()).await;
+        app.ready(prepared).await.unwrap();
+        app.login = Some(tokio::spawn(std::future::pending()));
+        app.input.insert_str("keep this");
+        app.submit_input().await;
+        assert!(app.pending_message.is_some());
+        app.command("/connect").await;
+        app.send_pending().await;
+        assert!(app.pending_message.is_none());
+        assert!(app.login.is_none());
+        assert_eq!(app.text(), "keep this");
+        assert!(app.abort.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn explicit_api_model_works_without_loading_the_inventory() {
         let (dir, store) = temp_workspace("explicit");
         let mut options = test_options();
@@ -2915,7 +3074,7 @@ mod tests {
         let prepared = prepare(&dir, store, options, vec![], unused_key()).await;
         app.ready(prepared).await.unwrap();
         assert!(app.discovering.is_none());
-        assert!(app.can_send().await);
+        assert!(app.can_send());
         assert_eq!(app.model, "openai/custom-model");
         std::fs::remove_dir_all(dir).unwrap();
     }
