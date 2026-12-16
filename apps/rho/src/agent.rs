@@ -302,7 +302,7 @@ pub(crate) async fn prepare(
     ));
     let live_skills = skills::LiveSkills::default();
     live_skills.update(&skills);
-    problems.extend(skills.warnings().iter().cloned());
+    problems.extend(skills::problems(&skills).cloned());
     let parts = PromptParts {
         files: files.clone(),
         skills: skills.clone(),

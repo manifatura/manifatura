@@ -13,6 +13,14 @@ use super::Prepared;
 use super::prompt::instructions;
 use crate::paths;
 
+/// A local override is normal in rho. Keep the loader's other diagnostics.
+pub(super) fn problems(skills: &SkillSet) -> impl Iterator<Item = &String> {
+    skills
+        .warnings()
+        .iter()
+        .filter(|w| !(w.starts_with("skill ") && w.contains(" hides ")))
+}
+
 pub(super) fn effective_visibility(
     project: &BTreeMap<String, Visibility>,
     disabled: &BTreeSet<String>,
@@ -259,6 +267,7 @@ mod tests {
             ]
         );
         assert!(found.warnings().iter().any(|w| w.contains("hides")));
+        assert!(!problems(&found).any(|w| w.contains("hides")));
 
         let found = skill_sources(
             Some(&home),

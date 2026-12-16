@@ -4,7 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::task::{AbortHandle, Id, JoinError};
 
 use super::{Outcome, Scope};
-use crate::ui::view::{Item, Level};
+use crate::ui::view::Level;
 use crate::ui::{App, listing};
 
 /// What a server started or signed in to from `/mcp` reports.
@@ -107,15 +107,7 @@ impl App {
         } else if !before.enabled() && after.enabled() {
             self.reconnect(name);
         }
-        self.view.push(Item::Record {
-            kind: "mcp".into(),
-            text: format!("{name} · {}", after.label()),
-            note: match scope {
-                Scope::Workspace => "workspace setting",
-                Scope::Global => "global setting",
-            }
-            .into(),
-        });
+        self.toast(format!("{name} · {}", after.label()));
     }
 
     pub(in crate::ui) fn server(&self, name: &str) -> Option<&crate::mcp::Server> {
@@ -176,10 +168,7 @@ impl App {
             Err(error) => crate::mcp::Status::Failed(format!("mcp {name}: {error}")),
         };
         match &status {
-            crate::mcp::Status::NeedsSignIn => self.view.notice(
-                Level::Warn,
-                format!("mcp {name} asks you to sign in: /mcp, or `rho mcp login {name}`"),
-            ),
+            crate::mcp::Status::NeedsSignIn => self.toast(format!("{name} · /mcp to sign in")),
             crate::mcp::Status::Failed(problem) => self.view.notice(Level::Warn, problem.clone()),
             _ => {}
         }
@@ -263,8 +252,7 @@ impl App {
                 sign.task.abort();
                 let name = sign.name.clone();
                 self.mcp_sign = None;
-                self.view
-                    .notice(Level::Info, format!("stopped signing in to {name}"));
+                self.toast(format!("Stopped signing in to {name}"));
             }
             KeyCode::Char('c') if ctrl => {
                 sign.task.abort();
@@ -325,29 +313,17 @@ impl App {
                     return;
                 }
                 self.reconnecting_servers.remove(&name);
-                let record = |text: &str, note: String| Item::Record {
-                    kind: "mcp".into(),
-                    text: format!("{name} · {text}"),
-                    note,
-                };
-                let item = match &status {
-                    crate::mcp::Status::Connected(started) => {
-                        let n = started.tools.len();
-                        record(
-                            "connected",
-                            format!("{n} tool{}", if n == 1 { "" } else { "s" }),
-                        )
-                    }
+                match &status {
+                    crate::mcp::Status::Connected(_) => self.toast(format!("{name} connected")),
                     crate::mcp::Status::NeedsSignIn => {
-                        record("needs sign-in", "/mcp to sign in".into())
+                        self.toast(format!("{name} · /mcp to sign in"));
                     }
                     crate::mcp::Status::Failed(problem) => {
-                        Item::Notice(Level::Error, problem.clone())
+                        self.view.notice(Level::Error, problem.clone());
                     }
                     _ => return,
-                };
+                }
                 self.set_status(&name, status);
-                self.view.push(item);
             }
             McpEvent::SignedIn(name, done) => {
                 if self.mcp_sign.as_ref().is_some_and(|s| s.name == name) {
@@ -355,11 +331,6 @@ impl App {
                 }
                 match done {
                     Ok(()) => {
-                        self.view.push(Item::Record {
-                            kind: "sign in".into(),
-                            text: name.clone(),
-                            note: "connecting".into(),
-                        });
                         self.reconnect(&name);
                     }
                     Err(problem) => self.view.notice(Level::Error, problem),

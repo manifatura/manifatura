@@ -2,10 +2,7 @@
 
 use manifatura::{Session, SessionId};
 
-use super::{
-    App, PendingMessage, StartupReadiness, palette,
-    view::{Item, Level},
-};
+use super::{App, PendingMessage, StartupReadiness, palette, view::Level};
 use crate::agent::{fit_effort, recent_sessions, recorded_choice};
 use crate::provider::qualified;
 
@@ -44,10 +41,7 @@ impl App {
                 || self.abort.is_some()
                 || self.children.iter().any(|child| child.finished.is_none()))
         {
-            self.view.notice(
-                Level::Info,
-                "Wait for the agent and its subagents before deleting the current session",
-            );
+            self.toast("Wait for agents before deleting this session");
             return;
         }
         let name = session
@@ -83,11 +77,7 @@ impl App {
             self.modal = None;
             self.new_session();
         }
-        self.view.push(Item::Record {
-            kind: "delete".into(),
-            text: name,
-            note: "with its subagents' sessions".into(),
-        });
+        self.toast(format!("Deleted {name} and its subagents"));
         let left = self.resume_found().len();
         if self.sessions.is_empty() {
             if self.session_pick().is_some() {
@@ -152,7 +142,7 @@ impl App {
                 self.view.notice(Level::Warn, problem);
             }
             if let Some(changed) = changed {
-                self.view.notice(Level::Info, changed);
+                self.toast(changed);
             }
         }
         let Some(ready) = &self.ready else { return };
@@ -167,7 +157,6 @@ impl App {
         self.effort = fit_effort(&ready.models, &self.model, self.start_with.1);
         self.forget_children();
         self.view.clear();
-        self.view.notice(Level::Info, format!("new session {id}"));
         self.switch(id);
     }
 
@@ -239,14 +228,6 @@ impl App {
                     return false;
                 };
                 super::restore_view(&mut self.view, ready, &id, entries, &history).await;
-                let name = session
-                    .status()
-                    .label
-                    .unwrap_or_else(|| session.id().as_str().to_owned());
-                self.view.notice(
-                    Level::Info,
-                    format!("Resumed {name} ({} messages)", history.len()),
-                );
                 self.adopt_choice(&session);
                 self.switch(id);
                 self.recall_rewind(&recalled).await;

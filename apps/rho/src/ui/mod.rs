@@ -108,6 +108,11 @@ enum PromptReadiness {
     RequiresAction(RequiredAction),
 }
 
+struct Toast {
+    text: String,
+    expires: std::time::Instant,
+}
+
 enum WaitReason {
     Workspace,
     Mcp,
@@ -121,7 +126,7 @@ impl WaitReason {
             Self::Workspace => "Opening workspace",
             Self::Mcp => "Waiting for MCP servers",
             Self::Models => "Loading models",
-            Self::SignIn => "Waiting for ChatGPT sign-in",
+            Self::SignIn => "Finish ChatGPT sign-in in your browser",
         }
     }
 }
@@ -198,6 +203,7 @@ struct App {
     /// Set by a first Ctrl-C with nothing to stop; a second one quits.
     armed: bool,
     tick: usize,
+    toast: Option<Toast>,
     quit: bool,
     abort: Option<Abort>,
     /// The agent, once it is set up.
@@ -566,6 +572,7 @@ impl App {
             asks: VecDeque::new(),
             armed: false,
             tick: 0,
+            toast: None,
             quit: false,
             abort: None,
             ready: None,
@@ -619,8 +626,6 @@ impl App {
         self.model = prepared.model.clone();
         self.effort = prepared.effort;
         if !prepared.history.is_empty() {
-            self.view
-                .notice(Level::Info, format!("Resumed session {}", prepared.id));
             restore_view(
                 &mut self.view,
                 &prepared,
@@ -751,8 +756,19 @@ impl App {
     }
 
     /// Whether anything on the screen moves with time: a spinner, or a task's clock and output.
+    fn toast(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            expires: std::time::Instant::now() + Duration::from_secs(2),
+        });
+    }
+
     fn ticking(&self) -> bool {
         !self.startup_complete()
+            || self.toast.is_some()
+            || self.discovering.is_some()
+            || self.login.is_some()
+            || self.rewinding.is_some()
             || self.view.is_busy()
             || self.main_view_ref().is_busy()
             || matches!(self.modal, Some(Modal::Tasks(_)))
@@ -1318,9 +1334,7 @@ impl App {
 
     async fn copy_text(&mut self, text: &str, kind: &str) {
         match clipboard::copy_to_clipboard(text).await {
-            Ok(destination) => self
-                .view
-                .notice(Level::Info, format!("sent {kind} to {destination}")),
+            Ok(_) => self.toast("Copied to clipboard"),
             Err(error) => self
                 .view
                 .notice(Level::Warn, format!("could not copy {kind}: {error}")),
@@ -1339,6 +1353,11 @@ impl App {
             ready.disabled_skills.remove(&name);
         }
         self.refresh_skills();
+        self.toast(if off {
+            "Skill disabled"
+        } else {
+            "Skill enabled"
+        });
     }
 
     fn change_skill_discovery(&mut self, name: String, visibility: manifatura::skills::Visibility) {
@@ -1352,10 +1371,9 @@ impl App {
             }
         };
         if all.get(&name) == Some(&manifatura::skills::Visibility::Off) {
-            self.view
-                .notice(Level::Warn, format!("{name} is off by project"));
             ready.project_skills = all;
             self.refresh_skills();
+            self.toast(format!("{name} disabled by project"));
             return;
         }
         all.insert(name, visibility);
@@ -1387,8 +1405,7 @@ impl App {
                     .is_some_and(|ready| ready.exec.kill(&ready.id, id));
                 if stopped {
                     self.background.remove(&id);
-                    self.view
-                        .notice(Level::Info, format!("stopped command {id}"));
+                    self.toast(format!("Stopped command {id}"));
                 }
             }
             Action::Focus(i) => {
@@ -1543,15 +1560,12 @@ impl App {
         // Built-in commands such as /sessions and /mcp stay interactive during startup.
         if !is_command(first) {
             if self.pending_message.is_some() {
-                self.view.notice(
-                    Level::Info,
-                    "A message is already waiting; this draft has not been sent",
-                );
+                self.toast("Already queued a message · draft not sent");
                 return;
             }
             self.discover_models();
             match self.prompt_readiness() {
-                PromptReadiness::Waiting(reason) => {
+                PromptReadiness::Waiting(_) => {
                     self.pending_message = Some(match &self.ready {
                         Some(ready) => PendingMessage::ForSession {
                             id: ready.id.clone(),
@@ -1559,11 +1573,6 @@ impl App {
                         },
                         None => PendingMessage::AwaitingWorkspace(text),
                     });
-                    let why = reason.description();
-                    self.view.notice(
-                        Level::Info,
-                        format!("{why}; your message will send when ready"),
-                    );
                     self.input = composer();
                     self.browsing = None;
                     return;
@@ -1604,16 +1613,14 @@ impl App {
             // The destination may be a fresh conversation with no history in the store yet.
             if !self.show_session(id).await {
                 self.history.push(text);
-                self.view
-                    .notice(Level::Warn, "Message not sent; press Up to recall it");
+                self.toast("Not sent · ↑ to recall");
                 return;
             }
         }
         // A newly focused child is not the session that accepted this message.
         if self.viewing().is_some() {
             self.history.push(text);
-            self.view
-                .notice(Level::Info, "Message not sent; press Up to recall it");
+            self.toast("Not sent · ↑ to recall");
         } else if self.can_send() {
             self.submit(text).await;
         } else {
@@ -1635,8 +1642,7 @@ impl App {
             self.input.insert_str(text);
         } else {
             self.history.push(text);
-            self.view
-                .notice(Level::Info, "Message not sent; press Up to recall it");
+            self.toast("Not sent · ↑ to recall");
         }
     }
 
@@ -1672,23 +1678,12 @@ impl App {
         };
         connections.register(&ready.registry);
         ready.models.clear();
-        let (text, note) = match connections.get(changed) {
-            Some(connection) => (connection.label(), "/models to choose a model".to_owned()),
-            None if connections.is_empty() => (
-                format!("{} · disconnected", changed.title()),
-                "/connect to connect a provider".to_owned(),
-            ),
-            None => (
-                format!("{} · disconnected", changed.title()),
-                format!("still connected: {}", connections.label()),
-            ),
+        let text = match connections.get(changed) {
+            Some(_) => format!("Connected to {} · /models", changed.title()),
+            None => format!("Disconnected from {}", changed.title()),
         };
-        self.view.push(Item::Record {
-            kind: "connect".into(),
-            text,
-            note,
-        });
         ready.connections = connections;
+        self.toast(text);
         self.discovering = None;
         self.discover_models();
     }
@@ -1730,17 +1725,8 @@ impl App {
             1 => "1 model · /models to choose it".to_owned(),
             n => format!("{n} models · /models to choose one"),
         };
-        let text = ready
-            .connections
-            .get(Kind::Server)
-            .map(crate::provider::Connection::label)
-            .unwrap_or_default();
-        self.view.push(Item::Record {
-            kind: "connect".into(),
-            text,
-            note,
-        });
         ready.models = models;
+        self.toast(format!("Connected · {note}"));
     }
 
     /// OpenAI through the ChatGPT plan: signs in first unless rho is signed in to a plan that allows it.
@@ -1752,7 +1738,7 @@ impl App {
         match sign_in.login().await {
             Ok(login) => {
                 crate::cli::open_browser(login.url());
-                self.view.notice(Level::Info, "Finish signing in with ChatGPT in the browser. For remote sign-in, use `rho auth login`.");
+                self.toast("Remote sign-in: rho auth login");
                 self.login = Some(tokio::spawn(async move {
                     anyhow::ensure!(
                         login.finish().await?.plan_usage,
@@ -1817,8 +1803,6 @@ impl App {
             return false;
         };
         if ready.connections.is_empty() {
-            self.view
-                .notice(Level::Info, "No provider connected · /connect");
             self.modal = Some(Modal::Connect(Dialog::new()));
             return false;
         }
@@ -1902,8 +1886,6 @@ impl App {
         use RequiredAction::*;
         match action {
             Connect => {
-                self.view
-                    .notice(Level::Info, "No provider connected · /connect");
                 self.modal = Some(Modal::Connect(Dialog::new()));
             }
             SelectModel => {
@@ -1927,18 +1909,9 @@ impl App {
             RetryDiscovery => self
                 .view
                 .notice(Level::Warn, "No models available · /models to retry"),
-            ReturnToSession => self.view.notice(
-                Level::Info,
-                "Subagent finished · Esc returns to the session",
-            ),
-            RetryAfterRewind => self.view.notice(
-                Level::Info,
-                "a rewind is under way; send this once it reports",
-            ),
-            RetryAfterExploration => self.view.notice(
-                Level::Info,
-                "Exploration is still running; send this once it reports, or press Esc to stop it",
-            ),
+            ReturnToSession => self.toast("Subagent finished · Esc to return"),
+            RetryAfterRewind => self.toast("Send again after rewind"),
+            RetryAfterExploration => self.toast("Send after exploration · Esc to stop"),
         }
     }
 
@@ -1966,10 +1939,7 @@ impl App {
                 false
             }
             PromptReadiness::Waiting(reason) => {
-                self.view.notice(
-                    Level::Info,
-                    format!("{}; message not sent", reason.description()),
-                );
+                self.toast(format!("{}; message not sent", reason.description()));
                 false
             }
         }
@@ -1978,7 +1948,7 @@ impl App {
     /// Sends `text` to the agent, shown as `shown`: as a new turn, or while it works, before its next step.
     async fn send(&mut self, shown: String, text: String) {
         let Some(ready) = &self.ready else {
-            self.view.notice(Level::Info, "still connecting");
+            self.toast("Still connecting");
             return;
         };
         // A subagent shown: what is typed steers it while it runs.
@@ -1989,10 +1959,7 @@ impl App {
                 true => self
                     .view
                     .push(Item::User(format!("{shown}  (sent to {agent})"))),
-                false => self.view.notice(
-                    Level::Info,
-                    format!("{agent} has finished; Esc goes back to the session to carry on there"),
-                ),
+                false => self.toast(format!("{agent} finished · Esc to return")),
             }
             return;
         }
@@ -2159,28 +2126,7 @@ impl App {
         self.start_with = (Some(self.model.clone()), self.effort);
         let label = self.effort.map(|e| effort_label(Some(e)));
         let saved = crate::paths::save_choice(&ready.config_path, &self.model, label.as_deref());
-        let default = if self.effort.is_none() {
-            ", which sends none"
-        } else {
-            ""
-        };
-        // A server's model by its name, not its whole id.
-        let name = match ready.models.iter().find(|m| m.slug == self.model) {
-            Some(m)
-                if m.slug
-                    .starts_with(&format!("{}/", crate::provider::Kind::Server.name())) =>
-            {
-                format!("{} on the server", m.display_name)
-            }
-            _ => self.model.clone(),
-        };
-        self.view.notice(
-            Level::Info,
-            format!(
-                "{name} at {} effort{default}; new sessions start on it too",
-                effort_label(self.effort)
-            ),
-        );
+        self.toast = None;
         if let Err(error) = saved {
             self.view.notice(
                 Level::Warn,
@@ -2238,15 +2184,9 @@ impl App {
             .as_ref()
             .map(|ready| crate::paths::save_verbosity(&ready.config_path, level.name()));
         // A turn under way is left as it is drawn; what comes next shows at the new level.
-        let redrawn = self.startup_complete()
-            && self.viewing().is_none()
-            && !self.view.is_busy()
-            && self.redraw().await;
-        let when = if redrawn { "" } else { " from here on" };
-        self.view.notice(
-            Level::Info,
-            format!("verbosity {}{when}, and in new sessions", level.name()),
-        );
+        if self.startup_complete() && self.viewing().is_none() && !self.view.is_busy() {
+            self.redraw().await;
+        }
         if let Some(Err(error)) = saved {
             self.view.notice(
                 Level::Warn,
@@ -2290,10 +2230,7 @@ impl App {
             self.abort = None;
         }
         *shown = view;
-        self.main_view().notice(
-            Level::Info,
-            "the screen fell behind the session: its conversation was read again",
-        );
+        self.toast("Conversation refreshed");
     }
 
     /// Draws this session's conversation again, the scrollback wiped first; `false` when it could not be read.
@@ -2336,10 +2273,6 @@ impl App {
                     .ready
                     .as_ref()
                     .map(|ready| crate::paths::save_theme(&ready.config_path, &name));
-                self.view.notice(
-                    Level::Info,
-                    format!("theme {name}, from here on and in new sessions"),
-                );
                 if let Some(Err(error)) = saved {
                     self.view.notice(
                         Level::Warn,
@@ -2535,7 +2468,8 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(said, ["still connecting"], "{command}");
+            assert!(said.is_empty(), "{command}");
+            assert!(rendered(&mut app, 80, 8).contains("Still connecting"));
         }
     }
 
@@ -2896,10 +2830,7 @@ mod tests {
         app.key(enter).await;
         assert!(app.text().is_empty());
         assert!(app.exploring.is_none());
-        assert!(
-            screen(&mut term, &mut app)
-                .contains("Waiting for MCP servers; your message will send when ready")
-        );
+        assert!(screen(&mut term, &mut app).contains("Queued · Waiting for MCP servers"));
 
         app.input = composer();
         app.input.insert_str("unfinished draft");
@@ -3175,7 +3106,8 @@ mod tests {
             shown.contains("hello") && shown.contains("the whole answer"),
             "{shown}"
         );
-        assert!(shown.contains("read again"), "{shown}");
+        assert!(!shown.contains("Notice"), "{shown}");
+        assert!(rendered(&mut app, 80, 8).contains("Conversation refreshed"));
 
         // The commands' receiver falls behind too: a command exec no longer keeps is dropped, with no notice.
         app.resync_commands().await;
@@ -3483,19 +3415,21 @@ mod tests {
         app.use_server(server).await;
         // Even its only model is not chosen for you.
         assert_eq!(app.model, "openai/gpt-test");
-        let shown = format!("{:?}", app.view.take_committed());
-        assert!(
-            shown.contains("OpenAI-compatible server · http://"),
-            "{shown}"
-        );
-        assert!(shown.contains("1 model · /models to choose it"), "{shown}");
         let screen = rendered(&mut app, 120, 8);
+        assert!(screen.contains("Connected · 1 model · /models"), "{screen}");
         assert!(!screen.contains("qwen"), "{screen}");
         app.use_model("server/qwen3.5-9b".into(), None).await;
-        let shown = format!("{:?}", app.view.take_committed());
+        let changes = app.view.take_committed();
         assert!(
-            shown.contains("qwen3.5-9b on the server at default effort"),
-            "{shown}"
+            !changes
+                .iter()
+                .any(|i| matches!(i, Item::Notice(Level::Info, _))),
+            "{changes:?}"
+        );
+        let screen = rendered(&mut app, 120, 8);
+        assert!(
+            screen.lines().last().unwrap().contains("qwen3.5-9b"),
+            "{screen}"
         );
 
         app.send("what does f.txt say?".into(), "what does f.txt say?".into())
@@ -3691,7 +3625,7 @@ mod tests {
             screen
                 .backend()
                 .to_string()
-                .contains("Opening workspace; your message will send when ready")
+                .contains("Queued · Opening workspace")
         );
         app.input(Input::Paste("another draft".into())).await;
         app.key(KeyEvent::from(KeyCode::Enter)).await;
@@ -4120,6 +4054,29 @@ mod tests {
                 assert!(screen.contains(text), "{text}: {screen}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn footer_feedback_replaces_then_expires_without_a_transcript_entry() {
+        let (mut app, dir) = ready_app("feedback").await;
+        app.toggle_auto();
+        let before = rendered(&mut app, 80, 8);
+        app.command("/unknown").await;
+        assert!(rendered(&mut app, 80, 8).contains("Unknown command"));
+        app.toast("Copied to clipboard");
+        let narrow = rendered(&mut app, 36, 8);
+        let footer = narrow.lines().last().unwrap();
+        assert!(
+            footer.contains("AUTO") && footer.contains("Copied"),
+            "{footer}"
+        );
+        assert!(app.ticking());
+        app.toast.as_mut().unwrap().expires = std::time::Instant::now();
+        assert_eq!(rendered(&mut app, 80, 8), before);
+        assert!(app.toast.is_none());
+        app.view.notice(Level::Error, "Copy failed");
+        assert!(rendered(&mut app, 80, 8).contains("Copy failed"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

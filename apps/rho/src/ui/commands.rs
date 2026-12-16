@@ -260,14 +260,11 @@ impl App {
             .find(|c| c.name == command)
             .map_or(Needs::Idle, |c| c.needs);
         if needs != Needs::Nothing && self.ready.is_none() {
-            self.view.notice(Level::Info, "still connecting");
+            self.toast("Still connecting");
             return;
         }
         if needs == Needs::Idle && (self.view.is_busy() || self.rewinding.is_some()) {
-            self.view.notice(
-                Level::Info,
-                format!("{command} waits until the agent is done"),
-            );
+            self.toast(format!("Retry {command} when idle"));
             return;
         }
         match command {
@@ -328,10 +325,7 @@ impl App {
     /// `/connect`, once the running subagents are done.
     fn open_connect(&mut self) {
         if self.children.iter().any(|child| child.finished.is_none()) {
-            self.view.notice(
-                Level::Info,
-                "Wait for the running subagents before changing connection",
-            );
+            self.toast("Wait for subagents before reconnecting");
             return;
         }
         if let Some(login) = self.login.take() {
@@ -414,15 +408,10 @@ impl App {
         match argument.parse::<u32>() {
             Ok(id) if ready.exec.kill(&ready.id, id) => {
                 self.background.remove(&id);
-                self.view
-                    .notice(Level::Info, format!("stopped command {id}"));
+                self.toast(format!("Stopped command {id}"));
             }
-            Ok(id) => self
-                .view
-                .notice(Level::Warn, format!("no command {id}; /tasks lists them")),
-            Err(_) => self
-                .view
-                .notice(Level::Info, "/kill <id>: /tasks lists the commands"),
+            Ok(id) => self.toast(format!("No command {id} · /tasks")),
+            Err(_) => self.toast("/kill <id> · /tasks lists commands"),
         }
     }
 
@@ -433,13 +422,6 @@ impl App {
         };
         let on = !ready.auto.on();
         ready.auto.set(on);
-        let text = if on {
-            "auto mode: what would ask runs without asking, for this session; the guards still ask \
-             (/rules lists them) (Shift-Tab to stop)"
-        } else {
-            "auto mode off: calls ask again"
-        };
-        self.view.notice(Level::Info, text);
     }
 
     /// `/trust [off]`.
@@ -551,8 +533,7 @@ impl App {
             Ok(sessions) => {
                 self.sessions = sessions;
                 if self.sessions.is_empty() {
-                    self.view
-                        .notice(Level::Info, "No sessions in this directory yet");
+                    self.toast("No sessions in this directory yet");
                 } else {
                     self.modal = Some(Modal::Sessions(Default::default()));
                 }
@@ -570,7 +551,7 @@ impl App {
                 .view
                 .notice(Level::Error, format!("could not read the session: {error}")),
             Ok(points) if points.is_empty() && self.undo.is_none() => {
-                self.view.notice(Level::Info, "nothing to go back to yet")
+                self.toast("Nothing to rewind")
             }
             Ok(points) => {
                 self.modal = Some(Modal::Rewind(Rewind::new(points).undo(self.undo.is_some())))
@@ -636,9 +617,7 @@ impl App {
             }
             return match known {
                 true => self.start_skill(name, argument, line).await,
-                false => self
-                    .view
-                    .notice(Level::Warn, format!("no skill {name}; /skills lists them")),
+                false => self.toast(format!("No skill {name} · /skills")),
             };
         }
         let agent = command.strip_prefix('/').filter(|name| {
@@ -653,16 +632,10 @@ impl App {
                 self.pin().await;
             }
             return match argument {
-                "" => self.view.notice(
-                    Level::Info,
-                    format!("/{agent} <task>: what to hand to the {agent} subagent"),
-                ),
+                "" => self.toast(format!("/{agent} <task>")),
                 task => self.delegate(agent, task, line),
             };
         }
-        self.view.notice(
-            Level::Warn,
-            format!("unknown command {command}; /help lists them"),
-        );
+        self.toast(format!("Unknown command {command} · /help"));
     }
 }

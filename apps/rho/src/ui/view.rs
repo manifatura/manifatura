@@ -56,12 +56,6 @@ pub(crate) enum Item {
     Notice(Level, String),
     /// What a turn came to, under it: its model, time, speed and cost.
     Facts(String),
-    /// What an action you took came to: `connect` · `OpenAI · ChatGPT plan`, with a note on the right.
-    Record {
-        kind: String,
-        text: String,
-        note: String,
-    },
 }
 
 impl Item {
@@ -988,12 +982,6 @@ impl Item {
             }
             Item::Tool(tool) => out.extend(tool.rows(width)),
             Item::Explored(calls) => out.extend(explored(calls, &[], width, false, false)),
-            Item::Record { kind, text, note } => out.extend(
-                Block::new(kind, grey(), vec![Span::raw(text.clone())])
-                    .facts(note.clone())
-                    .status(Status::Done)
-                    .rows(width),
-            ),
             Item::Notice(Level::Info, text) => out.extend(block::notice_rows(text, width)),
             Item::Facts(text) => {
                 // Right under the turn's last block, dim.

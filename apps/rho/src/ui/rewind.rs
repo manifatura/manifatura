@@ -84,7 +84,7 @@ impl App {
     pub(super) fn undo_rewind(&mut self) {
         match self.undo.clone() {
             Some(target) => self.start_rewind(target, "last rewind undone".into(), None),
-            None => self.view.notice(Level::Info, "no rewind to undo"),
+            None => self.toast("No rewind to undo"),
         }
     }
 
@@ -93,9 +93,7 @@ impl App {
     fn start_rewind(&mut self, target: ops::Target, what: String, text: Option<String>) {
         let Some(ready) = &self.ready else { return };
         if self.rewinding.is_some() {
-            return self
-                .view
-                .notice(Level::Info, "a rewind is already under way");
+            return self.toast("Already rewinding");
         }
         let mut running: Vec<String> = self
             .children

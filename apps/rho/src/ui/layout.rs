@@ -13,7 +13,7 @@ use super::palette;
 use super::sidebar::meter;
 use super::theme::{bright, error, info, ok, theme, warn};
 use super::view::{accent, clip, dim, prompt_text_width, tokens, user_message_style};
-use super::{Activity, App, LOG_BUTTON, LOG_PANEL, SPINNER, StartupReadiness, ago};
+use super::{Activity, App, LOG_BUTTON, LOG_PANEL, PromptReadiness, SPINNER, ago};
 
 pub(super) fn conversation_area(area: Rect) -> Rect {
     let margin = match area.width {
@@ -675,17 +675,15 @@ impl App {
         if focused && self.armed {
             return Line::styled("Press Ctrl-C again to quit", warn());
         }
-        let startup_label = if focused {
-            match self.startup_readiness() {
-                StartupReadiness::LoadingWorkspace => Some("Opening workspace…"),
-                StartupReadiness::WaitingForMcp => Some("Waiting for MCP servers…"),
-                StartupReadiness::Ready => None,
-            }
-        } else {
-            None
-        };
-        let label = if let Some(label) = startup_label {
-            label.into()
+        let label = if focused && self.rewinding.is_some() {
+            "Rewinding…".into()
+        } else if focused && let PromptReadiness::Waiting(reason) = self.prompt_readiness() {
+            let prefix = if self.pending_message.is_some() {
+                "Queued · "
+            } else {
+                ""
+            };
+            format!("{prefix}{}…", reason.description())
         } else {
             match view.activity {
                 Activity::Idle => return Line::default(),
@@ -782,7 +780,11 @@ impl App {
             ]);
         }
         let tasks = (running > 0 && viewing.is_none()) || !self.children.is_empty();
-        let hint = self.footer_hint(viewing.is_some(), tasks, body.width);
+        let feedback = self.toast.as_ref().filter(|_| self.asks.is_empty());
+        let hint = match feedback {
+            Some(toast) => toast.text.as_str(),
+            None => self.footer_hint(viewing.is_some(), tasks, body.width),
+        };
         // What does not fit beside the hint goes, least needed first: the folder shortened, then gone, then the
         // spend, then the effort, then the context.
         let room = (body.width.saturating_sub(badge_width) as usize)
@@ -835,8 +837,9 @@ impl App {
             .map(|i| at(&parts, i));
         let gap = (body.width.saturating_sub(badge_width) as usize)
             .saturating_sub(Line::raw(&left).width() + Line::raw(hint).width());
-        let replaced =
-            gap == 0 && viewing.is_none() && (self.view.is_busy() || self.files.active());
+        let replaced = gap == 0
+            && (feedback.is_some()
+                || viewing.is_none() && (self.view.is_busy() || self.files.active()));
         if replaced {
             left.clear();
             self.tasks_button = None;
@@ -863,7 +866,11 @@ impl App {
         }
         if gap > 0 || replaced {
             spans.push(Span::raw(" ".repeat(gap)));
-            spans.extend(hint_spans(hint));
+            if feedback.is_some() {
+                spans.push(Span::styled(hint, accent()));
+            } else {
+                spans.extend(hint_spans(hint));
+            }
         }
         f.render_widget(Line::from(spans), body);
         if let Some((mut area, text, style)) = fill.filter(|_| !replaced) {
