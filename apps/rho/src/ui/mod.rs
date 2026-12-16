@@ -1251,7 +1251,7 @@ impl App {
         }
         // Shift-Tab: auto mode on or off; not while a completion list is open, where it would surprise.
         if key.code == KeyCode::BackTab {
-            if self.completions().is_empty() {
+            if !self.commanding() && self.completions().is_empty() {
                 self.toggle_auto();
             }
             return;
@@ -1424,7 +1424,8 @@ impl App {
     fn completion_key(&mut self, key: KeyEvent) -> bool {
         let files = self.files.active();
         let options = self.completions();
-        if key.code == KeyCode::Esc && (files || !options.is_empty() && !self.view.is_busy()) {
+        let commanding = self.commanding();
+        if key.code == KeyCode::Esc && (files || commanding) {
             self.completions_hidden = true;
             return true;
         }
@@ -1439,11 +1440,12 @@ impl App {
         };
         let picked = self.picked.min(options.len().saturating_sub(1));
         let Some(option) = options.get(picked) else {
-            return files
-                && (matches!(code, KeyCode::Up | KeyCode::Down | KeyCode::Tab)
-                    || code == KeyCode::Enter
-                        && key.modifiers.is_empty()
-                        && self.files.searching());
+            return (files || commanding)
+                && matches!(code, KeyCode::Up | KeyCode::Down | KeyCode::Tab)
+                || files
+                    && code == KeyCode::Enter
+                    && key.modifiers.is_empty()
+                    && self.files.searching();
         };
         match code {
             KeyCode::Up => self.picked = picked.checked_sub(1).unwrap_or(options.len() - 1),
@@ -2577,6 +2579,25 @@ mod tests {
             sidebar: false,
             context_window: None,
         }
+    }
+
+    #[tokio::test]
+    async fn command_bar_stays_open_without_matches_until_escape() {
+        let mut app = loading_app();
+        app.history.push("previous message".into());
+        app.input(Input::Paste("/help".into())).await;
+        assert!(app.commanding());
+        app.key(KeyEvent::from(KeyCode::Char('z'))).await;
+        assert!(rendered(&mut app, 100, 24).contains("No matching suggestions"));
+        app.key(KeyEvent::from(KeyCode::Up)).await;
+        assert_eq!(app.text(), "/helpz");
+        app.key(KeyEvent::from(KeyCode::Backspace)).await;
+        assert!(app.commanding());
+        assert!(!app.completions().is_empty());
+        app.key(KeyEvent::from(KeyCode::Char('z'))).await;
+        app.key(KeyEvent::from(KeyCode::Esc)).await;
+        assert!(!app.commanding());
+        assert_eq!(app.text(), "/helpz");
     }
 
     #[tokio::test]

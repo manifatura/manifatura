@@ -395,8 +395,9 @@ impl App {
     pub(super) fn commanding(&self) -> bool {
         self.asks.is_empty()
             && !self.files.active()
+            && self.browsing.is_none()
+            && !self.completions_hidden
             && matches!(self.input.lines(), [line] if line.starts_with('/'))
-            && !self.completions().is_empty()
     }
 
     /// The commands matching what is typed after `/`, under the line as typed.
@@ -410,6 +411,9 @@ impl App {
             Span::styled(" ", Style::new().bg(theme.text)),
         ])];
         out.push(Line::default());
+        if completions.is_empty() {
+            out.push(Line::styled("   No matching suggestions", dim()));
+        }
         let menu = self.completion_lines(&completions, picked, width);
         let room = height.saturating_sub(4).max(1);
         let at = menu
@@ -421,10 +425,15 @@ impl App {
         // Filled to the bar's height, the keys at its bottom.
         let pad = height.saturating_sub(out.len() + 1);
         out.extend(std::iter::repeat_n(Line::default(), pad));
+        let hint = if completions.is_empty() {
+            "Esc close"
+        } else {
+            "↑↓ move · Tab complete · Enter run · Esc close"
+        };
         out.push(Line::from(
             [Span::raw("   ")]
                 .into_iter()
-                .chain(hint_spans("↑↓ move · Tab complete · Enter run · Esc close"))
+                .chain(hint_spans(hint))
                 .collect::<Vec<_>>(),
         ));
         out
