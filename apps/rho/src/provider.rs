@@ -295,6 +295,7 @@ fn save(change: impl FnOnce(&mut Saved) -> Result<()>) -> Result<()> {
 }
 
 /// A connected provider.
+#[derive(Clone)]
 pub(crate) enum Connection {
     ChatGpt(SignIn),
     Key {
@@ -416,7 +417,7 @@ impl Connection {
 }
 
 /// The providers connected, each with what talks to it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Connections(Vec<(Connection, Arc<dyn Provider>)>);
 
 impl Connections {
@@ -541,8 +542,10 @@ impl Connections {
     /// Every connected provider's models, and what kept any from listing them.
     pub async fn models(&self, registry: &Models) -> (Vec<Model>, Vec<String>) {
         let (mut models, mut problems) = (Vec::new(), Vec::new());
-        for (connection, provider) in &self.0 {
-            match connection.models(provider.as_ref()).await {
+        let requests = self.0.iter().map(|(c, p)| c.models(p.as_ref()));
+        let results = futures_util::future::join_all(requests).await;
+        for ((connection, _), result) in self.0.iter().zip(results) {
+            match result {
                 Ok(listed) => models.extend(listed),
                 Err(e) => problems.push(format!("{}: {e:#}", connection.kind().title())),
             }

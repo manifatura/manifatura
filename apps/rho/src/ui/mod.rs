@@ -175,6 +175,7 @@ struct App {
     reconnecting_servers: HashMap<String, AbortHandle>,
     /// Enter during startup submits once, to the conversation selected at the time.
     pending_message: Option<PendingMessage>,
+    discovering: Option<futures_util::future::BoxFuture<'static, (Vec<Model>, Vec<String>)>>,
     events: Option<broadcast::Receiver<Event>>,
     approvals: Option<broadcast::Receiver<ApprovalEvent>>,
     commands: Option<broadcast::Receiver<ExecEvent>>,
@@ -321,6 +322,7 @@ async fn screen(
                 return Ok(());
             }
             let preparing = loading.is_some();
+            let discovering = app.discovering.is_some();
             let signing_in = app.login.is_some();
             let rewinding = app.rewinding.is_some();
             tokio::select! {
@@ -357,6 +359,9 @@ async fn screen(
                 // Label writes queue behind the turn. Keep drawing its events until it finishes.
                 Some((session, title)) = app.titles.1.recv(), if app.abort.is_none() => app.apply_title(session, title).await,
                 () = app.files.receive() => {}
+                result = async { app.discovering.as_mut().expect("checked").await }, if discovering => {
+                    app.discovered(result);
+                }
                 Some(line) = logs.0.recv() => app.log_line(line),
                 loaded = async { loading.as_mut().expect("checked").await }, if preparing => {
                     loading = None;
@@ -537,6 +542,7 @@ impl App {
             opening_servers: HashMap::new(),
             reconnecting_servers: HashMap::new(),
             pending_message: None,
+            discovering: None,
             mcp_sign: None,
             start_with: (
                 options
@@ -602,6 +608,7 @@ impl App {
         self.sessions = recent_sessions(prepared.store.as_ref()).await?;
         let entries = std::mem::take(&mut prepared.entries);
         self.ready = Some(prepared);
+        self.discover_models();
         self.read_context();
         self.recall_rewind(&entries).await;
         self.subscribe_when_ready();
@@ -1498,7 +1505,11 @@ impl App {
             return;
         };
         // Built-in commands such as /sessions and /mcp stay interactive during startup.
-        if !self.startup_complete() && !is_command(first) {
+        let command = is_command(first);
+        if !command {
+            self.discover_models();
+        }
+        if !command && (!self.startup_complete() || self.discovering.is_some()) {
             if self.pending_message.is_some() {
                 self.view.notice(
                     Level::Info,
@@ -1512,7 +1523,11 @@ impl App {
                         id: ready.id.clone(),
                         text,
                     },
-                    "Waiting for MCP servers; your message will send when ready",
+                    if self.startup_complete() {
+                        "Loading models; your message will send when ready"
+                    } else {
+                        "Waiting for MCP servers; your message will send when ready"
+                    },
                 ),
                 None => (
                     PendingMessage::AwaitingWorkspace(text),
@@ -1545,7 +1560,8 @@ impl App {
     }
 
     async fn send_pending(&mut self) {
-        if self.pending_message.is_none() || !self.startup_complete() {
+        if self.pending_message.is_none() || !self.startup_complete() || self.discovering.is_some()
+        {
             return;
         }
         let Some(PendingMessage::ForSession { id, text }) = self.pending_message.take() else {
@@ -1563,7 +1579,13 @@ impl App {
         }
         if self.can_send().await {
             self.submit(text).await;
-        } else if self.text().is_empty() {
+        } else {
+            self.restore_unsent(text);
+        }
+    }
+
+    fn restore_unsent(&mut self, text: String) {
+        if self.text().is_empty() {
             self.input.insert_str(text);
         } else {
             self.history.push(text);
@@ -1615,6 +1637,8 @@ impl App {
             note,
         });
         ready.connections = connections;
+        self.discovering = None;
+        self.discover_models();
     }
 
     /// Connects to the OpenAI-compatible server at `url` once it answers with its models, and keeps it for next
@@ -1635,6 +1659,7 @@ impl App {
 
     /// Talks to `server` from now on, beside the other providers, and lists every provider's models again.
     async fn use_server(&mut self, server: Server) {
+        self.discovering = None;
         let Some(ready) = &mut self.ready else { return };
         ready.connections.set_server(server);
         ready.connections.register(&ready.registry);
@@ -1688,6 +1713,54 @@ impl App {
         }
     }
 
+    // Poll alongside input, not inside the Enter handler. Dropping the future on reconnect
+    // also prevents an old provider's response from updating the registry.
+    fn discover_models(&mut self) {
+        let Some(ready) = &self.ready else { return };
+        if self.discovering.is_some() || !ready.models.is_empty() || ready.connections.is_empty() {
+            return;
+        }
+        if self.model.starts_with("openai/")
+            && matches!(
+                ready.connections.get(Kind::OpenAi),
+                Some(crate::provider::Connection::Key { .. })
+            )
+        {
+            return;
+        }
+        let connections = ready.connections.clone();
+        let registry = ready.registry.clone();
+        self.discovering = Some(Box::pin(async move { connections.models(&registry).await }));
+    }
+
+    fn discovered(&mut self, (models, problems): (Vec<Model>, Vec<String>)) {
+        self.discovering = None;
+        let Some(ready) = &mut self.ready else { return };
+        let openai_key = matches!(
+            ready.connections.get(Kind::OpenAi),
+            Some(crate::provider::Connection::Key { .. })
+        );
+        for problem in problems {
+            let hint = if problem.starts_with("OpenAI:") && openai_key {
+                "; select a known model with /models openai/<model-id>"
+            } else {
+                ""
+            };
+            self.view.notice(
+                Level::Warn,
+                format!("Could not list models: {problem}{hint}"),
+            );
+        }
+        ready.models = models;
+        if ready.models.is_empty() {
+            self.view
+                .notice(Level::Warn, "No connected provider lists models · /connect");
+            if let Some(PendingMessage::ForSession { text, .. }) = self.pending_message.take() {
+                self.restore_unsent(text);
+            }
+        }
+    }
+
     /// Lists the connected providers' models unless they are listed. An OpenAI model named outright works even
     /// when the key may not list models.
     async fn load_models(&mut self, requested: &str) -> bool {
@@ -1716,30 +1789,17 @@ impl App {
                 return false;
             }
             ready.models.push(Model::api(id));
+            self.discovering = None;
             return true;
         }
         if ready.models.is_empty() {
-            let (models, problems) = ready.connections.models(&ready.registry).await;
-            for problem in problems {
-                let hint = if problem.starts_with("OpenAI:") && openai_key {
-                    "; select a known model with /models openai/<model-id>"
-                } else {
-                    ""
-                };
-                self.view.notice(
-                    Level::Warn,
-                    format!("Could not list models: {problem}{hint}"),
-                );
-            }
-            if models.is_empty() {
-                self.view
-                    .notice(Level::Warn, "No connected provider lists models · /connect");
-                return false;
-            }
-            let Some(ready) = &mut self.ready else {
-                return false;
+            let result = match self.discovering.take() {
+                Some(request) => request.await,
+                None => ready.connections.models(&ready.registry).await,
             };
-            ready.models = models;
+            let found = !result.0.is_empty();
+            self.discovered(result);
+            return found;
         }
         true
     }
@@ -2803,6 +2863,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_enter_queues_without_waiting_for_model_discovery() {
+        use crate::provider::fake;
+        let fake = fake::serve(
+            "test",
+            16_384,
+            vec![(vec![serde_json::json!({"content":"ok"})], "stop")],
+        )
+        .await;
+        let server = Server::new(&fake.url, None).unwrap();
+        let connections = Connections::of(vec![Connection::Server(server)]);
+        let (dir, store) = temp_workspace("model-discovery");
+        let mut options = test_options();
+        options.model = Some("server/test".into());
+        let mut app = App::new(dir.clone(), &options);
+        let prepared = prepare(&dir, store, options, vec![], connections).await;
+        app.named.insert(prepared.id.clone());
+        app.ready(prepared).await.unwrap();
+
+        let request = app.discovering.replace(Box::pin(std::future::pending()));
+        app.input.insert_str("hello");
+        let enter = KeyEvent::from(KeyCode::Enter);
+        tokio::time::timeout(Duration::from_secs(1), app.key(enter))
+            .await
+            .unwrap();
+        assert!(app.text().is_empty());
+        app.send_pending().await;
+        assert!(app.pending_message.is_some());
+        app.key(KeyEvent::from(KeyCode::Char('x'))).await;
+        app.key(enter).await;
+        assert_eq!(app.text(), "x");
+
+        app.discovered(request.unwrap().await);
+        app.send_pending().await;
+        app.send_pending().await;
+        assert!(app.pending_message.is_none());
+        assert_eq!(app.text(), "x");
+        let session = app.ready.as_ref().unwrap().session();
+        let history = session.history().await.unwrap();
+        assert_eq!(history.first().unwrap().text(), "hello");
+        assert_eq!(fake.requests.lock().unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn explicit_api_model_works_without_loading_the_inventory() {
         let (dir, store) = temp_workspace("explicit");
         let mut options = test_options();
@@ -2810,6 +2914,7 @@ mod tests {
         let mut app = App::new(dir.clone(), &options);
         let prepared = prepare(&dir, store, options, vec![], unused_key()).await;
         app.ready(prepared).await.unwrap();
+        assert!(app.discovering.is_none());
         assert!(app.can_send().await);
         assert_eq!(app.model, "openai/custom-model");
         std::fs::remove_dir_all(dir).unwrap();
