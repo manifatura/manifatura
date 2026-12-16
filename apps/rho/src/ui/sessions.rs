@@ -6,48 +6,66 @@ use super::{App, PendingMessage, StartupReadiness, palette, view::Level};
 use crate::agent::{fit_effort, recent_sessions, recorded_choice};
 use crate::provider::qualified;
 
-/// The `/sessions` picker: the row selected among those its search finds, and whether it asks to delete that one.
+/// The `/sessions` picker: the row selected among those its search finds.
 #[derive(Default)]
 pub(super) struct SessionPicker {
     pub(super) search: palette::Search,
-    pub(super) delete: bool,
 }
 
 impl App {
     /// The sessions the picker's search matches, best first: each one's index and where its title matched.
     pub(super) fn resume_found(&self) -> Vec<(usize, Vec<u32>)> {
+        let query = self
+            .session_pick()
+            .map_or("", |pick| pick.search.query.as_str());
+        self.resume_found_for(query)
+    }
+
+    /// The sessions `query` matches, best first: each one's index and where its title matched.
+    pub(super) fn resume_found_for(&self, query: &str) -> Vec<(usize, Vec<u32>)> {
         let texts: Vec<String> = self
             .sessions
             .iter()
             .map(|s| format!("{}\t{}", s.label.as_deref().unwrap_or(s.id.as_str()), s.id))
             .collect();
-        let query = self
-            .session_pick()
-            .map_or("", |pick| pick.search.query.as_str());
         palette::search(query, &texts)
     }
 
-    /// Deletes the picker's session `at` and its subagents. If it was current, starts a new session.
-    pub(super) async fn delete_session(&mut self, at: usize) {
-        use manifatura::Store;
-        let (Some(ready), Some(session)) = (&self.ready, self.sessions.get(at)) else {
-            return;
-        };
-        let id = session.id.clone();
-        let current = id == ready.id;
-        // A background command can wake the current session while the picker is open.
+    /// Why session `id` cannot be deleted right now, if anything stops it.
+    pub(super) fn delete_blocker(&self, id: &SessionId) -> Option<String> {
+        let ready = self.ready.as_ref()?;
+        let current = &ready.id == id;
+        // A background command can wake the current session while the confirmation is open.
         if current
             && (self.main_view_ref().is_busy()
                 || self.abort.is_some()
                 || self.children.iter().any(|child| child.finished.is_none()))
         {
-            self.toast("Wait for agents before deleting this session");
+            return Some("Wait for agents before deleting this session".into());
+        }
+        None
+    }
+
+    /// Deletes session `id` and its subagents. If it was current, starts a new session.
+    pub(super) async fn delete_session(&mut self, id: &SessionId) {
+        use manifatura::Store;
+        let Some(at) = self.sessions.iter().position(|session| &session.id == id) else {
+            return;
+        };
+        let Some(session) = self.sessions.get(at) else {
+            return;
+        };
+        let id = session.id.clone();
+        let current = self.ready.as_ref().is_some_and(|ready| ready.id == id);
+        if let Some(reason) = self.delete_blocker(&id) {
+            self.toast(reason);
             return;
         }
         let name = session
             .label
             .clone()
             .unwrap_or_else(|| id.as_str().to_owned());
+        let Some(ready) = &self.ready else { return };
         // A subagent's session is named after its parent's: `<parent>.<agent>-<id>`.
         let prefix = format!("{}.", id.as_str());
         let deleted: Result<(), manifatura::StoreError> = async {
@@ -72,7 +90,9 @@ impl App {
         {
             self.restore_pending();
         }
-        self.sessions.remove(at);
+        if let Some(at) = self.sessions.iter().position(|session| session.id == id) {
+            self.sessions.remove(at);
+        }
         if current {
             self.modal = None;
             self.new_session();

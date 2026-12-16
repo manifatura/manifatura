@@ -255,51 +255,10 @@ impl App {
         }
     }
 
-    /// A pending sign-in or session deletion, shown by the composer.
+    /// A pending sign-in or key entry, shown by the composer.
     pub(super) fn action_lines(&self, width: usize) -> Option<Vec<Line<'static>>> {
         let theme = theme();
         let inner = super::block::inner(width);
-        if let Some(pick) = self.session_pick().filter(|pick| pick.delete) {
-            let found = self.resume_found();
-            let (index, _) = found.get(pick.search.selected)?;
-            let session = &self.sessions[*index];
-            let current = self
-                .ready
-                .as_ref()
-                .is_some_and(|ready| ready.id == session.id);
-            let selected = Style::new().bg(theme.select).add_modifier(Modifier::BOLD);
-            let mut body = Vec::new();
-            if current {
-                body.push(Line::styled("A new session will start.", dim()));
-            }
-            body.push(Line::from(vec![
-                Span::styled(" Enter/y ", selected.fg(theme.accent)),
-                Span::styled("Delete ", selected.fg(theme.bright)),
-                Span::raw("   "),
-                Span::styled("n/Esc ", bright().add_modifier(Modifier::BOLD)),
-                Span::raw("Keep it"),
-            ]));
-            let block = super::block::Block::new(
-                "delete",
-                theme.error,
-                vec![
-                    Span::styled(
-                        session
-                            .label
-                            .as_deref()
-                            .unwrap_or(session.id.as_str())
-                            .to_owned(),
-                        bright(),
-                    ),
-                    Span::styled("  and its subagents' sessions", dim()),
-                ],
-            )
-            .fill(theme.waiting)
-            .body(body);
-            let mut lines = vec![Line::default()];
-            lines.extend(block.lines(width));
-            return Some(lines);
-        }
         let (block, keys) = if let Some(super::Modal::Connect(
             dialog @ (crate::connect::Dialog::Key { .. }
             | crate::connect::Dialog::Url(_)
@@ -363,9 +322,8 @@ impl App {
                 let ready = self.ready.as_ref()?;
                 return Some(connect_list(dialog, &ready.connections, width, height));
             }
-            Some(Modal::Sessions(pick)) => {
-                return (!pick.delete).then(|| self.sessions_lines(width, height));
-            }
+            Some(Modal::Confirm(confirm)) => return Some(confirm.lines(width, height)),
+            Some(Modal::Sessions(_)) => return Some(self.sessions_lines(width, height)),
             Some(Modal::Rewind(rewind)) => return Some(rewind.lines(w, h)),
             Some(Modal::Tasks(_)) => return Some(self.tasks_lines(width, height)),
             Some(Modal::Skills(pick)) => return Some(pick.lines(w, h)),
@@ -890,7 +848,7 @@ impl App {
 
     /// The keys that matter now, for the footer's right.
     fn footer_hint(&self, viewing: bool, tasks: bool, width: u16) -> &'static str {
-        if self.session_pick().is_some_and(|pick| pick.delete) {
+        if matches!(self.modal, Some(super::Modal::Confirm(_))) {
             ""
         } else if matches!(self.modal, Some(super::Modal::Connect(_))) || self.mcp_sign.is_some() {
             "Esc cancel"

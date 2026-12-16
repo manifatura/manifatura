@@ -102,7 +102,7 @@ pub(crate) const KEYS: [(&str, &str); 21] = [
     ),
     (
         "Esc",
-        "stop the agent; in a list, clear the search, then close",
+        "stop the agent; stop a confirmation; in a list, clear the search, then close",
     ),
     ("↑ ↓", "what you sent before; in a list, move"),
     ("/", "the commands, as you type"),
@@ -130,7 +130,7 @@ pub(crate) const KEYS: [(&str, &str); 21] = [
     ("Ctrl-C", "stop the agent; twice, quit"),
     (
         "Ctrl-D",
-        "quit, on an empty composer; in a list, delete or stop",
+        "quit, confirming any running work; in a list, delete or stop",
     ),
 ];
 

@@ -268,7 +268,7 @@ impl App {
             return;
         }
         match command {
-            "/exit" | "/quit" => self.quit = true,
+            "/exit" | "/quit" => self.request_quit(),
             "/help" => self.show_help(),
             "/sidebar" => self.sidebar = !self.sidebar,
             "/theme" => self.switch_theme(argument),

@@ -7,6 +7,7 @@ mod block;
 mod clipboard;
 mod commands;
 mod compose;
+mod confirm;
 mod facts;
 mod files;
 mod layout;
@@ -55,6 +56,7 @@ use tokio::task::{AbortHandle, Id, JoinSet};
 
 use self::approval::Ask;
 use self::commands::{COMMANDS, Completion, completions, is_command, verbosity_choices};
+use self::confirm::Confirm;
 use self::logs::{LogLine, Logs};
 use self::mcp::McpPicker;
 use self::mcp::lifecycle::{McpEvent, McpSignIn};
@@ -160,6 +162,7 @@ struct Focused {
 /// What covers the composer and takes the keys: one at a time, so what is drawn is what is typed into.
 enum Modal {
     Connect(Dialog),
+    Confirm(Confirm),
     Sessions(sessions::SessionPicker),
     Rewind(Rewind),
     Models(ModelPicker),
@@ -740,9 +743,9 @@ impl App {
                 }
                 // A first turn is what puts a new session in the store.
                 // Don't move rows under an open picker or its confirmation.
-                if !matches!(self.modal, Some(Modal::Sessions(_)))
-                    && let Some(ready) = &self.ready
-                {
+                let sessions_open = matches!(self.modal, Some(Modal::Sessions(_)))
+                    || matches!(&self.modal, Some(Modal::Confirm(confirm)) if confirm.touches_sessions());
+                if !sessions_open && let Some(ready) = &self.ready {
                     match recent_sessions(ready.store.as_ref()).await {
                         Ok(sessions) => self.sessions = sessions,
                         Err(error) => self
@@ -939,22 +942,40 @@ impl App {
         if self.sidebar_input(&input) {
             return;
         }
-        if let Some(Modal::Connect(dialog)) = &mut self.modal {
-            let none = Connections::default();
-            let now = self
-                .ready
-                .as_ref()
-                .map_or(&none, |ready| &ready.connections);
-            if let Some(action) = dialog.input(input, now) {
-                self.modal = None;
+        if matches!(self.modal, Some(Modal::Connect(_))) {
+            let action = {
+                let none = Connections::default();
+                let now = self
+                    .ready
+                    .as_ref()
+                    .map_or(&none, |ready| &ready.connections);
+                match &mut self.modal {
+                    Some(Modal::Connect(dialog)) => dialog.input(input, now),
+                    _ => None,
+                }
+            };
+            if let Some(action) = action {
+                let mut back = self.modal.take();
                 match action {
-                    ConnectAction::Connect(Kind::OpenAi, Access::ChatGpt) => {
-                        self.connect_chatgpt().await
+                    ConnectAction::Disconnect(kind) => {
+                        self.modal = Some(Modal::Confirm(Confirm::disconnect(
+                            kind,
+                            back.take().map(Box::new),
+                        )));
                     }
-                    ConnectAction::Connect(kind, access) => self.activate(kind, access),
-                    ConnectAction::Server { url, key } => self.connect_server(&url, key).await,
-                    ConnectAction::Disconnect(kind) => self.disconnect_provider(kind),
-                    ConnectAction::Cancel => {}
+                    ConnectAction::Connect(Kind::OpenAi, Access::ChatGpt) => {
+                        self.modal = None;
+                        self.connect_chatgpt().await;
+                    }
+                    ConnectAction::Connect(kind, access) => {
+                        self.modal = None;
+                        self.activate(kind, access);
+                    }
+                    ConnectAction::Server { url, key } => {
+                        self.modal = None;
+                        self.connect_server(&url, key).await;
+                    }
+                    ConnectAction::Cancel => self.modal = None,
                 }
             }
             return;
@@ -1061,20 +1082,86 @@ impl App {
     /// A key for the picker or dialog open: each says when it closes, and what to do then.
     async fn modal_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if matches!(self.modal, Some(Modal::Confirm(_))) {
+            return self.confirm_key(key).await;
+        }
+        if matches!(self.modal, Some(Modal::Rewind(_))) {
+            let Some(Modal::Rewind(mut rewind)) = self.modal.take() else {
+                return;
+            };
+            match rewind.key(key) {
+                Some(Outcome::Cancel) => {}
+                Some(Outcome::Go(point, restore))
+                    if matches!(restore, Restore::Both | Restore::Code) =>
+                {
+                    self.modal = Some(Modal::Confirm(Confirm::rewind(
+                        point,
+                        restore,
+                        Some(Box::new(Modal::Rewind(rewind))),
+                    )));
+                }
+                Some(Outcome::Go(point, restore)) => self.rewind_to(point, restore),
+                Some(Outcome::Undo) => self.undo_rewind(),
+                None => self.modal = Some(Modal::Rewind(rewind)),
+            }
+            return;
+        }
+        if matches!(self.modal, Some(Modal::Sessions(_))) {
+            let Some(Modal::Sessions(mut pick)) = self.modal.take() else {
+                return;
+            };
+            let selected = pick.search.selected;
+            let found = self.resume_found_for(&pick.search.query);
+            let at = found.get(selected).map(|(i, _)| *i);
+            match (key.code, ctrl) {
+                (KeyCode::Char('d'), true) => {
+                    let Some(session) = at.and_then(|at| self.sessions.get(at)) else {
+                        self.modal = Some(Modal::Sessions(pick));
+                        return;
+                    };
+                    let id = session.id.clone();
+                    let name = session
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| id.as_str().to_owned());
+                    let current = self.ready.as_ref().is_some_and(|ready| ready.id == id);
+                    if let Some(reason) = self.delete_blocker(&id) {
+                        self.toast(reason);
+                        self.modal = Some(Modal::Sessions(pick));
+                        return;
+                    }
+                    self.modal = Some(Modal::Confirm(Confirm::delete_session(
+                        id,
+                        name,
+                        current,
+                        Some(Box::new(Modal::Sessions(pick))),
+                    )));
+                }
+                (KeyCode::Enter, _) => {
+                    self.modal = None;
+                    if let Some(id) = at
+                        .and_then(|at| self.sessions.get(at))
+                        .map(|session| session.id.clone())
+                    {
+                        self.resume(id).await;
+                    }
+                }
+                _ => {
+                    if pick.search.key(&key, found.len()) == palette::Nav::Close {
+                        self.modal = None;
+                    } else {
+                        self.modal = Some(Modal::Sessions(pick));
+                    }
+                }
+            }
+            return;
+        }
         match &mut self.modal {
-            None | Some(Modal::Connect(_)) => {}
-            Some(Modal::Rewind(rewind)) => match rewind.key(key) {
-                Some(Outcome::Cancel) => self.modal = None,
-                Some(Outcome::Go(point, restore)) => {
-                    self.modal = None;
-                    self.rewind_to(point, restore);
-                }
-                Some(Outcome::Undo) => {
-                    self.modal = None;
-                    self.undo_rewind();
-                }
-                None => {}
-            },
+            None
+            | Some(Modal::Connect(_))
+            | Some(Modal::Confirm(_))
+            | Some(Modal::Rewind(_))
+            | Some(Modal::Sessions(_)) => {}
             Some(Modal::Models(pick)) => match pick.key(key) {
                 Some(models::Outcome::Cancel) => self.modal = None,
                 Some(models::Outcome::Choose(model, effort)) => {
@@ -1125,37 +1212,31 @@ impl App {
                 let action = self.tasks_key(key);
                 self.act(action).await;
             }
-            Some(Modal::Sessions(pick)) => {
-                let selected = pick.search.selected;
-                let found = self.resume_found();
-                let Some(Modal::Sessions(pick)) = &mut self.modal else {
-                    return;
-                };
-                let at = found.get(selected).map(|(i, _)| *i);
-                // Ctrl-D asked to delete it: Enter or y does, any other key keeps it.
-                if std::mem::take(&mut pick.delete) {
-                    if let Some(at) = at
-                        && matches!(key.code, KeyCode::Enter | KeyCode::Char('y' | 'Y'))
-                    {
-                        self.delete_session(at).await;
-                    }
-                    return;
-                }
-                match (key.code, ctrl) {
-                    (KeyCode::Char('d'), true) => pick.delete = at.is_some(),
-                    (KeyCode::Enter, _) => {
-                        self.modal = None;
-                        if let Some(session) = at.and_then(|at| self.sessions.get(at)) {
-                            self.resume(session.id.clone()).await;
-                        }
-                    }
-                    _ => {
-                        if pick.search.key(&key, found.len()) == palette::Nav::Close {
-                            self.modal = None;
-                        }
+        }
+    }
+
+    /// A key in a confirmation modal: confirm, cancel back to what opened it, or ignore.
+    async fn confirm_key(&mut self, key: KeyEvent) {
+        let Some(Modal::Confirm(mut confirm)) = self.modal.take() else {
+            return;
+        };
+        match confirm.key(key) {
+            confirm::Key::Ignore => self.modal = Some(Modal::Confirm(confirm)),
+            confirm::Key::Cancel => self.modal = confirm.back.take().map(|back| *back),
+            confirm::Key::Confirm => match confirm.action.clone() {
+                confirm::Action::DeleteSession(id) => {
+                    if let Some(reason) = self.delete_blocker(&id) {
+                        confirm.set_problem(reason);
+                        self.modal = Some(Modal::Confirm(confirm));
+                    } else {
+                        self.modal = confirm.back.take().map(|back| *back);
+                        self.delete_session(&id).await;
                     }
                 }
-            }
+                confirm::Action::Disconnect(kind) => self.disconnect_provider(kind),
+                confirm::Action::Quit => self.quit = true,
+                confirm::Action::Rewind { point, restore } => self.rewind_to(point, restore),
+            },
         }
     }
 
@@ -1271,13 +1352,13 @@ impl App {
                     self.input = composer();
                     self.browsing = None;
                 } else if self.armed {
-                    self.quit = true;
+                    self.request_quit();
                 } else {
                     self.armed = true;
                 }
             }
             (KeyCode::Char('d'), true) if self.text().is_empty() && !self.view.is_busy() => {
-                self.quit = true
+                self.request_quit()
             }
             (KeyCode::Char('l'), true) if self.logs => self.logs_open = !self.logs_open,
             (KeyCode::Char('k'), true) => self.open_everything(None),
@@ -1664,6 +1745,54 @@ impl App {
         match crate::provider::disconnect(kind) {
             Ok(()) => self.reconnect_provider(kind),
             Err(e) => self.view.notice(Level::Error, format!("{e:#}")),
+        }
+    }
+
+    /// Quits rho, asking first when work is still running.
+    pub(super) fn request_quit(&mut self) {
+        self.armed = false;
+        let mut details = Vec::new();
+        if self.view.is_busy()
+            || self.main_view_ref().is_busy()
+            || self.abort.is_some()
+            || self.exploring.is_some()
+        {
+            details.push("The agent is still working.".to_owned());
+        }
+        let children = self
+            .children
+            .iter()
+            .filter(|child| child.finished.is_none())
+            .count();
+        if children > 0 {
+            details.push(format!(
+                "{} still running.",
+                self::view::counted(children, "subagent", "subagents")
+            ));
+        }
+        if !self.background.is_empty() {
+            details.push(format!(
+                "{} will stop.",
+                self::view::counted(
+                    self.background.len(),
+                    "background command",
+                    "background commands"
+                )
+            ));
+        }
+        if self.rewinding.is_some() {
+            details.push("A rewind is still running.".to_owned());
+        }
+        if self.login.is_some() {
+            details.push("ChatGPT sign-in is still running.".to_owned());
+        }
+        if self.pending_message.is_some() {
+            details.push("A queued message will not be sent.".to_owned());
+        }
+        if details.is_empty() {
+            self.quit = true;
+        } else {
+            self.modal = Some(Modal::Confirm(Confirm::quit(details)));
         }
     }
 
@@ -3568,6 +3697,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quitting_with_work_running_asks_and_esc_stops_it() {
+        let (mut app, dir) = app_with_background_command().await;
+        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        app.key(ctrl_d).await;
+        assert!(!app.quit);
+        assert!(matches!(app.modal, Some(Modal::Confirm(_))));
+        let screen = rendered(&mut app, 80, 24);
+        assert!(
+            screen.contains("1 background command will stop."),
+            "{screen}"
+        );
+        assert!(screen.contains("Enter/y Quit"), "{screen}");
+        app.key(KeyEvent::from(KeyCode::Esc)).await;
+        assert!(!app.quit && app.modal.is_none());
+
+        app.command("/exit").await;
+        assert!(!app.quit && matches!(app.modal, Some(Modal::Confirm(_))));
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
+            .await;
+        assert!(matches!(app.modal, Some(Modal::Confirm(_))));
+        app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .await;
+        assert!(app.quit);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn quitting_when_idle_does_not_ask() {
+        let (mut app, dir) = ready_app("quit-idle").await;
+        app.command("/exit").await;
+        assert!(app.quit && app.modal.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn disconnecting_a_provider_asks_and_esc_returns_to_the_ways() {
+        let (mut app, dir) = ready_app("disconnect-confirm").await;
+        app.ready.as_mut().unwrap().connections = Connections::of(vec![Connection::Key {
+            kind: Kind::Anthropic,
+            key: "sk-test".into(),
+            environment: false,
+        }]);
+        app.modal = Some(Modal::Connect(Dialog::Ways {
+            kind: Kind::Anthropic,
+            at: 2,
+        }));
+        app.input(Input::Key(KeyEvent::from(KeyCode::Enter))).await;
+        assert!(matches!(app.modal, Some(Modal::Confirm(_))));
+        let screen = rendered(&mut app, 80, 24);
+        assert!(screen.contains("Enter/y Disconnect"), "{screen}");
+        assert!(screen.contains("n/Esc cancel"), "{screen}");
+        app.key(KeyEvent::from(KeyCode::Esc)).await;
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Connect(Dialog::Ways {
+                kind: Kind::Anthropic,
+                at: 2
+            }))
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewinding_files_asks_and_esc_returns_to_the_rewind_options() {
+        let (mut app, dir) = ready_app("rewind-confirm").await;
+        let point = super::rewind::Point {
+            id: "m".into(),
+            parent: Some("p".into()),
+            text: "fix the bug".into(),
+            tree: Some("snap".into()),
+        };
+        app.modal = Some(Modal::Rewind(Rewind::new(vec![point])));
+        app.key(KeyEvent::from(KeyCode::Enter)).await;
+        app.key(KeyEvent::from(KeyCode::Enter)).await;
+        assert!(matches!(app.modal, Some(Modal::Confirm(_))));
+        let screen = rendered(&mut app, 80, 24);
+        assert!(screen.contains("Enter/y Rewind"), "{screen}");
+        app.key(KeyEvent::from(KeyCode::Esc)).await;
+        assert!(matches!(app.modal, Some(Modal::Rewind(_))));
+        assert!(app.rewinding.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn background_command_exit_from_another_session_is_ignored() {
         let (mut app, dir) = app_with_background_command().await;
         app.command_event(ExecEvent::Exited {
@@ -4381,25 +4594,30 @@ mod tests {
         app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
             .await;
         assert_eq!(app.session_pick().map(|p| p.search.selected), Some(10));
-        // Ctrl-D asks first, and any key but Enter or y keeps the session.
+        // Ctrl-D opens a modal confirmation; unrelated keys are ignored, and n or Esc returns to the picker.
         app.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
             .await;
         term.draw(|f| app.draw_screen(f)).unwrap();
         let rendered = term.backend().to_string();
         assert!(rendered.contains("session-10"), "{rendered}");
         assert!(rendered.contains("Enter/y Delete"), "{rendered}");
-        assert_eq!(rendered.matches("Keep it").count(), 1, "{rendered}");
-        assert!(app.bar_lines(60, 10).is_none());
-        let buffer = term.backend().buffer();
-        let delete_key = buffer
-            .content()
-            .windows(7)
-            .find(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>() == "Enter/y")
-            .expect("delete shortcut");
-        assert_eq!(delete_key[0].bg, theme::theme().select);
+        assert!(rendered.contains("n/Esc cancel"), "{rendered}");
+        assert!(matches!(app.modal, Some(Modal::Confirm(_))));
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
+            .await;
+        assert!(matches!(app.modal, Some(Modal::Confirm(_))));
+        assert_eq!(app.sessions.len(), 12);
         app.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
             .await;
-        assert!(!app.session_pick().unwrap().delete && app.sessions.len() == 12);
+        assert!(matches!(app.modal, Some(Modal::Sessions(_))));
+        assert_eq!(app.sessions.len(), 12);
+        assert_eq!(app.session_pick().map(|p| p.search.selected), Some(10));
+        // Esc also stops the confirmation and goes back to the picker.
+        app.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
+            .await;
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await;
+        assert!(matches!(app.modal, Some(Modal::Sessions(_))));
         assert_eq!(app.session_pick().map(|p| p.search.selected), Some(10));
         app.input(Input::Paste("ignored in picker".into())).await;
         app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
@@ -4438,7 +4656,7 @@ mod tests {
             .await;
         app.session_pick_mut().unwrap().search.query = other.to_string();
         app.key(delete).await;
-        assert!(app.session_pick().unwrap().delete);
+        assert!(matches!(app.modal, Some(Modal::Confirm(_))));
         app.key(confirm).await;
         assert_eq!(&app.ready.as_ref().unwrap().id, current.id());
         assert_eq!(app.session_pick().map(|p| p.search.selected), Some(0));
@@ -4447,9 +4665,9 @@ mod tests {
         app.command("/sessions").await;
         app.session_pick_mut().unwrap().search.query = current.id().to_string();
         app.key(delete).await;
-        assert!(app.session_pick().unwrap().delete);
+        assert!(matches!(app.modal, Some(Modal::Confirm(_))));
         assert!(
-            app.action_lines(80)
+            app.bar_lines(80, 10)
                 .unwrap()
                 .iter()
                 .any(|line| line.to_string().contains("A new session will start."))
@@ -4457,6 +4675,7 @@ mod tests {
         app.key(KeyEvent::from(KeyCode::Esc)).await;
         assert_eq!(&app.ready.as_ref().unwrap().id, current.id());
         assert!(!store.load(current.id()).await.unwrap().is_empty());
+        assert!(matches!(app.modal, Some(Modal::Sessions(_))));
 
         app.key(delete).await;
         // A turn may start after the picker and confirmation were opened.
@@ -4464,9 +4683,16 @@ mod tests {
         app.key(confirm).await;
         assert_eq!(&app.ready.as_ref().unwrap().id, current.id());
         assert!(!store.load(current.id()).await.unwrap().is_empty());
+        assert!(matches!(app.modal, Some(Modal::Confirm(_))));
+        assert!(
+            app.bar_lines(80, 10)
+                .unwrap()
+                .iter()
+                .any(|line| line.to_string().contains("Wait for agents before deleting"))
+        );
         app.abort = None;
 
-        app.key(delete).await;
+        // The same confirmation goes ahead once the blocker is gone.
         app.key(confirm).await;
         assert_ne!(&app.ready.as_ref().unwrap().id, current.id());
         assert!(app.session_pick().is_none());

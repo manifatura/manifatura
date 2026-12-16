@@ -17,7 +17,7 @@ Use `/connect` to connect a provider. Several can be connected at once, and `/mo
 - **OpenRouter**: enter an API key, or use `OPENROUTER_API_KEY`.
 - **OpenAI-compatible server**: see below.
 
-The provider and the way to reach it are chosen in the command bar (← goes back a step); a key is typed in a block by the composer, and a record stays in the conversation once connected. Entered keys are masked and saved in `~/.config/rho/connections.json` (under `$XDG_CONFIG_HOME` if set), readable only by your user. Environment keys aren’t saved. A provider you haven't set up in `/connect` is connected through its key in the environment when one is set, and OpenAI through the ChatGPT plan when rho is signed in to one. Choose **Disconnect** under a provider to stop using it, even with its key in the environment. `/status` shows what is connected.
+The provider and the way to reach it are chosen in the command bar (← goes back a step); a key is typed in a block by the composer, and a record stays in the conversation once connected. Entered keys are masked and saved in `~/.config/rho/connections.json` (under `$XDG_CONFIG_HOME` if set), readable only by your user. Environment keys aren’t saved. A provider you haven't set up in `/connect` is connected through its key in the environment when one is set, and OpenAI through the ChatGPT plan when rho is signed in to one. Choose **Disconnect** under a provider to stop using it, even with its key in the environment; rho asks you to confirm first. `/status` shows what is connected.
 
 `/connect` → **OpenAI-compatible server** connects to llama.cpp's `llama-server`, vLLM or a hosted API that speaks Chat Completions: enter its base URL (`http://localhost:8080/v1` to start with) and, if it takes one, a key. rho connects once the server lists its models, and saves the server with the other connections. A server with one model, as `llama-server` is, has it chosen; otherwise `/models` lists them as `server/<model id>`. rho takes the context window from llama.cpp's `/props` when the server has it.
 
@@ -90,7 +90,7 @@ For servers that support OAuth Client ID Metadata Documents (CIMD), set `client_
   `model` in the config, none is shown, and sending opens `/models`.
 - **Rewind**: as each turn starts, rho snapshots the workspace (what `.gitignore` leaves out is left out) in a git
   repository of its own, never your `.git`. `/rewind` goes back to before one of your messages: the code, the
-  conversation, or both. A conversation that goes back leaves the screen at that message, with the message back in
+  conversation, or both. Restoring the files asks to confirm first. A conversation that goes back leaves the screen at that message, with the message back in
   the composer to edit. Before it changes anything, rho snapshots the files and records in the session where the
   conversation is, so the first row of `/rewind` undoes the last rewind, putting back what it changed, even one that
   stopped partway, until you send a message. That holds after a restart too: opening a session whose last rewind rho was closed in the middle
@@ -195,8 +195,11 @@ commands and subagents, `/rules`, `/rewind`, `/sessions`, `/theme`, `/verbosity`
 agent works steers it before its next step; Esc stops it.
 
 Every list opens in the command bar at the top of the screen: sessions, models, servers, skills, tasks, messages to
-rewind to, `/help`, `/status` and `/rules`. Actions that need you (`/connect`, signing in to an MCP server, deleting a session, approvals) wait instead as a block by the composer and leave a
-one-line record when done. Typing `/` on an empty composer opens it on the commands, and Ctrl-K,
+rewind to, `/help`, `/status` and `/rules`. Destructive actions (deleting a session, disconnecting a provider,
+quitting with work still running, and restoring files in `/rewind`) open a confirmation in the command bar:
+Enter or `y` does it, and Esc or `n` stops it and goes back. Actions that need you (`/connect` steps, signing in to an
+MCP server, approvals) wait instead as a block by the composer and leave a one-line record when done. Typing `/` on an
+empty composer opens it on the commands, and Ctrl-K,
 Ctrl-R, ↓ on an empty composer and a list command such as `/models` open it on their list; Esc gives back what you
 typed. Typing searches it, the matched letters underlined; ↑↓ move, ←→ change the selected row's value (an
 effort, a server on or off, who sees a skill), Enter does the row's thing, Ctrl-D deletes or stops, and Esc clears
@@ -207,9 +210,9 @@ In `/skills`, use `←` to turn a skill off in this workspace and `→` to resto
 
 Press `Tab` for **Model discovery**: `←` sets **Manual only**, and `→` makes the skill **Discoverable**. These changes save to the project’s `.rho/config.toml`; use `/new` to refresh the model’s catalog. Turning a skill off and back on preserves its discovery setting, including `name-only`. `Enter` inserts `/skill:<name>` for an enabled skill without submitting it.
 
-Use `/sessions` or Ctrl-R to open this directory's sessions. Select a session and press Ctrl-D, then press Enter or
-`y` to confirm deletion of the session and its subagent conversations. If you delete the current session, rho opens
-a new one.
+Use `/sessions` or Ctrl-R to open this directory's sessions. Select a session and press Ctrl-D to open a confirmation
+to delete the session and its subagent conversations: Enter or `y` deletes it, and Esc or `n` stops and returns to
+the list. If you delete the current session, rho opens a new one.
 
 Alt-↑ and Alt-↓ select a block of the conversation, from the latest back: Enter opens it in place (a call with all its
 output, a subagent's whole report, reasoning whole) or closes it, `c` copies it (a command, a patch, a report, the text)
