@@ -55,6 +55,7 @@ pub(super) const COMMANDS: &[Command] = &[
         Needs::Idle,
     ),
     Command::new("/new", "", "start a new session", Needs::Idle),
+    Command::new("/rename", "", "rename the current session", Needs::Idle),
     Command::new(
         "/sessions",
         "",
@@ -281,6 +282,7 @@ impl App {
             "/trust" => self.trust(argument),
             "/rules" => self.show_rules(),
             "/new" => self.new_session(),
+            "/rename" => self.open_rename(),
             "/sessions" => self.open_sessions().await,
             "/rewind" => self.open_rewind().await,
             "/mcp" => self.open_mcp(argument),

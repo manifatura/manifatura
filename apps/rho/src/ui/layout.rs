@@ -324,6 +324,17 @@ impl App {
             }
             Some(Modal::Confirm(confirm)) => return Some(confirm.lines(width, height)),
             Some(Modal::Sessions(_)) => return Some(self.sessions_lines(width, height)),
+            Some(Modal::Rename(_)) => {
+                let mut lines = vec![
+                    Line::styled("Rename session", bright()),
+                    Line::styled("› ", info()),
+                ];
+                if height > 2 {
+                    lines.resize(height - 1, Line::default());
+                    lines.push(Line::from(hint_spans("Enter save · Esc cancel")));
+                }
+                return Some(lines);
+            }
             Some(Modal::Rewind(rewind)) => return Some(rewind.lines(w, h)),
             Some(Modal::Tasks(_)) => return Some(self.tasks_lines(width, height)),
             Some(Modal::Skills(pick)) => return Some(pick.lines(w, h)),
@@ -456,6 +467,14 @@ impl App {
             rect.y += body.y;
         }
         f.render_widget(ratatui::widgets::Paragraph::new(lines), body);
+        if let Some(super::Modal::Rename(input)) = &self.modal
+            && body.height >= 2
+        {
+            f.render_widget(
+                input.as_ref(),
+                Rect::new(body.x + 2, body.y + 1, body.width.saturating_sub(2), 1),
+            );
+        }
     }
 
     /// The completions as palette rows under their groups, each with the completion it is.

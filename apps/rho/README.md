@@ -210,6 +210,8 @@ In `/skills`, use `←` to turn a skill off in this workspace and `→` to resto
 
 Press `Tab` for **Model discovery**: `←` sets **Manual only**, and `→` makes the skill **Discoverable**. These changes save to the project’s `.rho/config.toml`; use `/new` to refresh the model’s catalog. Turning a skill off and back on preserves its discovery setting, including `name-only`. `Enter` inserts `/skill:<name>` for an enabled skill without submitting it.
 
+Use `/rename` to edit the current session's title. Enter saves it and Esc cancels.
+
 Use `/sessions` or Ctrl-R to open this directory's sessions. Select a session and press Ctrl-D to open a confirmation
 to delete the session and its subagent conversations: Enter or `y` deletes it, and Esc or `n` stops and returns to
 the list. If you delete the current session, rho opens a new one.

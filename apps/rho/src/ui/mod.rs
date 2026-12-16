@@ -164,6 +164,7 @@ enum Modal {
     Connect(Dialog),
     Confirm(Confirm),
     Sessions(sessions::SessionPicker),
+    Rename(Box<TextArea<'static>>),
     Rewind(Rewind),
     Models(ModelPicker),
     Mcp(McpPicker),
@@ -1043,6 +1044,11 @@ impl App {
                     sign.address.push_str(text.trim());
                 }
             }
+            Input::Paste(text) if self.asks.is_empty() && self.modal.is_some() => {
+                if let Some(Modal::Rename(input)) = &mut self.modal {
+                    input.insert_str(text.replace("\r\n", " ").replace(char::is_control, " "));
+                }
+            }
             Input::Paste(text)
                 if self.asks.is_empty() && self.modal.is_none() && self.strip.is_none() =>
             {
@@ -1162,6 +1168,17 @@ impl App {
             | Some(Modal::Confirm(_))
             | Some(Modal::Rewind(_))
             | Some(Modal::Sessions(_)) => {}
+            Some(Modal::Rename(input)) => match key.code {
+                KeyCode::Esc => self.modal = None,
+                KeyCode::Enter => self.save_rename().await,
+                KeyCode::Tab | KeyCode::BackTab => {}
+                KeyCode::Char('j' | 'm') if ctrl => {}
+                _ => {
+                    if !compose::edit(input, key) {
+                        input.input(key);
+                    }
+                }
+            },
             Some(Modal::Models(pick)) => match pick.key(key) {
                 Some(models::Outcome::Cancel) => self.modal = None,
                 Some(models::Outcome::Choose(model, effort)) => {
@@ -4627,6 +4644,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rename_saves_a_single_line_and_ignores_a_late_title() {
+        let (mut app, dir) = ready_app("rename").await;
+        let session = app.ready.as_ref().unwrap().session();
+        app.named.insert(session.id().clone());
+        app.input(Input::Paste("/ren".into())).await;
+        let enter = KeyEvent::from(KeyCode::Enter);
+        app.key(enter).await;
+        assert!(rendered(&mut app, 80, 24).contains("Rename session"));
+        app.input(Input::Paste("  ".into())).await;
+        app.key(enter).await;
+        assert!(matches!(app.modal, Some(Modal::Rename(_))));
+        assert!(session.status().label.is_none());
+        app.input(Input::Paste("Résumé\r\nnotes  ".into())).await;
+        app.key(enter).await;
+        assert!(app.modal.is_none());
+        app.apply_title(session, "late title".into()).await;
+        app.command("/sessions").await;
+        assert_eq!(app.sessions[0].label.as_deref(), Some("Résumé notes"));
+        assert_eq!(app.resume_found_for("notes").len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rename_prefills_the_title_and_preserves_the_draft() {
+        let (mut app, dir) = ready_app("rename-draft").await;
+        let session = app.ready.as_ref().unwrap().session();
+        session.set_label("topic").await.unwrap();
+        app.input(Input::Paste("draft".into())).await;
+        app.command("/rename").await;
+        app.key(KeyEvent::from(KeyCode::Char('s'))).await;
+        assert!(rendered(&mut app, 80, 24).contains("topics"));
+        app.key(KeyEvent::from(KeyCode::Esc)).await;
+        assert_eq!(session.status().label.as_deref(), Some("topic"));
+        assert_eq!(app.text(), "draft");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn sessions_picker_starts_fresh_only_when_deleting_the_current_session() {
         use manifatura::Store;
 
@@ -4727,7 +4782,9 @@ mod tests {
             .map(|c| c.text)
             .collect()
         };
-        assert_eq!(names("/re"), ["/rewind"]);
+        assert_eq!(names("/re"), ["/rename", "/rewind"]);
+        assert!(completions("/ren", &[], &[], &[])[0].runs);
+        assert!(names("/rename title").is_empty());
         assert_eq!(names("/s"), ["/sessions", "/status", "/skills", "/sidebar"]);
         assert_eq!(names("/theme l"), ["/theme light"]);
         assert_eq!(

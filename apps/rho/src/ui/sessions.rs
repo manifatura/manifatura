@@ -13,6 +13,51 @@ pub(super) struct SessionPicker {
 }
 
 impl App {
+    pub(super) fn open_rename(&mut self) {
+        let Some(ready) = &self.ready else { return };
+        let mut input = ratatui_textarea::TextArea::default();
+        input.set_cursor_line_style(Default::default());
+        input.set_placeholder_style(super::dim());
+        input.set_placeholder_text("Session title");
+        if let Some(label) = &ready.session().status().label {
+            input.insert_str(label.replace(char::is_control, " "));
+        }
+        self.modal = Some(super::Modal::Rename(Box::new(input)));
+    }
+
+    pub(super) async fn save_rename(&mut self) {
+        // A background command can wake the session while the editor is open.
+        if self.main_view_ref().is_busy() || self.abort.is_some() {
+            self.toast("Retry /rename when idle");
+            return;
+        }
+        let (Some(ready), Some(super::Modal::Rename(input))) = (&self.ready, &self.modal) else {
+            return;
+        };
+        let title = input.lines()[0].trim();
+        if title.is_empty() {
+            self.toast("Enter a session title");
+            return;
+        }
+        let session = ready.session();
+        if session.status().label.as_deref() == Some(title) {
+            self.modal = None;
+            return;
+        }
+        if let Err(problem) = session.set_label(title).await {
+            self.view
+                .notice(Level::Error, format!("could not rename session: {problem}"));
+            return;
+        }
+        // Ignore a title still being generated from the first message.
+        self.named.remove(session.id());
+        if let Some(saved) = self.sessions.iter_mut().find(|s| &s.id == session.id()) {
+            saved.label = Some(title.to_owned());
+        }
+        self.toast(format!("Renamed to {title}"));
+        self.modal = None;
+    }
+
     /// The sessions the picker's search matches, best first: each one's index and where its title matched.
     pub(super) fn resume_found(&self) -> Vec<(usize, Vec<u32>)> {
         let query = self
