@@ -157,46 +157,7 @@ enum Details {
 /// How many lines of one call's output show when verbose; a read of a large file stops there.
 const FULL_LINES: usize = 200;
 
-/// How much of each call the scrollback shows: `verbosity` in `config.toml`, `/verbosity`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Verbosity {
-    /// Grouped exploration, full patch diffs and short command and subagent results.
-    #[default]
-    Normal,
-    /// Each call with its output.
-    Verbose,
-}
-
-impl Verbosity {
-    /// The levels, by name, and what each shows.
-    pub(crate) const ALL: [(Verbosity, &'static str, &'static str); 2] = [
-        (
-            Verbosity::Normal,
-            "normal",
-            "grouped exploration, full diffs, commands and failures",
-        ),
-        (
-            Verbosity::Verbose,
-            "verbose",
-            "each call with its output, up to 200 lines",
-        ),
-    ];
-
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::Verbose => "verbose",
-        }
-    }
-
-    pub(crate) fn parse(name: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .find(|(_, n, _)| *n == name)
-            .map(|(level, _, _)| *level)
-    }
-}
+pub(crate) use crate::paths::Verbosity;
 
 impl ToolOutput {
     /// A read of a file that isn't there: a miss while looking around, not a failure.

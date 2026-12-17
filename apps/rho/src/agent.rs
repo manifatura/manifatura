@@ -66,15 +66,6 @@ pub(crate) struct ChatOptions {
     /// model's own default).
     pub(crate) default_model: Option<String>,
     pub(crate) default_effort: Option<Effort>,
-    /// Keep the log, behind a button on the screen.
-    pub(crate) logs: bool,
-    /// Take the mouse for clicks, which also takes the scroll wheel from the terminal.
-    pub(crate) mouse: bool,
-    /// Your themes, to switch between with `/theme`, and whether the sidebar starts open.
-    pub(crate) themes: crate::ui::theme::Themes,
-    pub(crate) sidebar: bool,
-    /// How much of each call the scrollback shows.
-    pub(crate) verbosity: crate::ui::Verbosity,
     /// The context window compaction measures against, instead of the model's own.
     pub(crate) context_window: Option<u32>,
     /// Your rules and skill directories from `config.toml`.

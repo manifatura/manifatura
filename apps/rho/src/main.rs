@@ -149,17 +149,19 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
         effort: parse(cli.effort)?,
         default_model: config.model,
         default_effort: parse(config.effort)?,
-        logs: cli.logs,
-        mouse: config.mouse.unwrap_or(true),
-        themes,
-        sidebar: config.sidebar.unwrap_or(false),
-        verbosity: config.verbosity.unwrap_or_default(),
         context_window: config.context_window,
         rules: config.rules,
         compat: config.compat,
         skill_dirs: config.skill_dirs,
         command_env: config.commands.env,
         notices,
+    };
+    let ui_options = ui::UiOptions {
+        logs: cli.logs,
+        mouse: config.mouse.unwrap_or(true),
+        themes,
+        sidebar: config.sidebar.unwrap_or(false),
+        verbosity: config.verbosity.unwrap_or_default(),
     };
     let mut mcp: Vec<_> = config.mcp.into_iter().collect();
     if !mcp.is_empty() {
@@ -174,6 +176,7 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
         cwd,
         store: store.clone(),
         options,
+        ui: ui_options,
         mcp,
     };
     let (session, chatted) = runtime.block_on(ui::run(start, &mut logs));

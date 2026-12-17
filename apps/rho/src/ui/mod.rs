@@ -86,11 +86,26 @@ const WAKE: &str = "A command you left running in the background has exited; the
 const LOG_PANEL: usize = 10;
 const LOG_BUTTON: &str = " logs ";
 
+/// Screen and presentation options that belong to the terminal UI rather than agent setup.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UiOptions {
+    /// Keep the log, behind a button on the screen.
+    pub(crate) logs: bool,
+    /// Take the mouse for clicks, which also takes the scroll wheel from the terminal.
+    pub(crate) mouse: bool,
+    /// Your themes, to switch between with `/theme`, and whether the sidebar starts open.
+    pub(crate) themes: theme::Themes,
+    pub(crate) sidebar: bool,
+    /// How much of each call the scrollback shows.
+    pub(crate) verbosity: Verbosity,
+}
+
 /// Everything the screen needs to start; the agent is set up once it is up.
 pub(crate) struct Start {
     pub(crate) cwd: PathBuf,
     pub(crate) store: Arc<manifatura::store::JsonlStore>,
     pub(crate) options: ChatOptions,
+    pub(crate) ui: UiOptions,
     /// The MCP servers to start beside it.
     pub(crate) mcp: Vec<(String, crate::mcp::Entry)>,
 }
@@ -279,7 +294,7 @@ pub(crate) async fn run(start: Start, logs: &mut Logs) -> (Option<SessionId>, Re
     let enhanced = matches!(terminal::supports_keyboard_enhancement(), Ok(true));
     let mut out = std::io::stdout();
     let _ = execute!(out, EnableBracketedPaste);
-    let mouse = start.options.mouse;
+    let mouse = start.ui.mouse;
     if mouse {
         let _ = execute!(out, EnableMouseCapture);
     }
@@ -333,9 +348,10 @@ async fn screen(
         cwd,
         store,
         options,
+        ui,
         mcp,
     } = start;
-    let mut app = App::new(cwd.clone(), &options);
+    let mut app = App::new(cwd.clone(), &options, &ui);
     app.start_mcp(&mcp);
     // models.dev's prices, for what calls cost: the copy rho has, then a fresh one.
     tokio::spawn(crate::pricing::load(crate::paths::cache_dir()));
@@ -550,10 +566,10 @@ fn composer() -> TextArea<'static> {
 }
 
 impl App {
-    fn new(cwd: PathBuf, options: &ChatOptions) -> Self {
+    fn new(cwd: PathBuf, options: &ChatOptions, ui: &UiOptions) -> Self {
         let place = crate::paths::tilde(&cwd);
         let mut view = View::new();
-        view.verbosity = options.verbosity;
+        view.verbosity = ui.verbosity;
         Self {
             modal: None,
             transcript: Transcript::default(),
@@ -565,7 +581,7 @@ impl App {
             history: Vec::new(),
             browsing: None,
             log: VecDeque::new(),
-            logs: options.logs,
+            logs: ui.logs,
             logs_open: false,
             log_button: None,
             picked: 0,
@@ -611,12 +627,12 @@ impl App {
             context: None,
             model: options.model.clone().unwrap_or_default(),
             effort: options.effort,
-            sidebar: options.sidebar,
+            sidebar: ui.sidebar,
             sidebar_area: Rect::default(),
             sidebar_top: 0,
             bar_area: Rect::default(),
             pointer: None,
-            themes: options.themes.clone(),
+            themes: ui.themes.clone(),
         }
     }
 
@@ -2622,7 +2638,7 @@ mod tests {
     }
 
     pub(super) fn loading_app() -> App {
-        App::new(PathBuf::from("."), &test_options())
+        App::new(PathBuf::from("."), &test_options(), &UiOptions::default())
     }
 
     /// A fresh directory for a workspace, under the system's temporary one and named for the test, and its session
@@ -2659,7 +2675,7 @@ mod tests {
     /// directory, to remove at the end.
     async fn ready_app(name: &str) -> (App, PathBuf) {
         let (dir, store) = temp_workspace(name);
-        let mut app = App::new(dir.clone(), &test_options());
+        let mut app = App::new(dir.clone(), &test_options(), &UiOptions::default());
         let prepared = prepare(&dir, store, test_options(), vec![], Connections::default()).await;
         app.ready(prepared).await.unwrap();
         app.view.take_committed();
@@ -2713,16 +2729,11 @@ mod tests {
             effort: Some(Effort::High),
             default_model: None,
             default_effort: None,
-            verbosity: Default::default(),
             rules: Default::default(),
             compat: Vec::new(),
             skill_dirs: Vec::new(),
             command_env: Default::default(),
             notices: Vec::new(),
-            logs: false,
-            mouse: false,
-            themes: Default::default(),
-            sidebar: false,
             context_window: None,
         }
     }
@@ -2783,7 +2794,7 @@ mod tests {
                         .unwrap();
                     options.resume = Some(id.to_string());
                 }
-                let mut app = App::new(dir.clone(), &options);
+                let mut app = App::new(dir.clone(), &options, &UiOptions::default());
                 let servers = vec![
                     ("lookup".into(), Entry::default()),
                     ("slow".into(), Entry::default()),
@@ -2925,7 +2936,7 @@ mod tests {
         .unwrap();
         let mut options = test_options();
         options.model = Some("openai/custom-model".into());
-        let mut app = App::new(dir.clone(), &options);
+        let mut app = App::new(dir.clone(), &options, &UiOptions::default());
         let (finish, waiting) = oneshot::channel();
         let task = app.opening_mcp.spawn(async { waiting.await.unwrap() });
         app.opening_servers.insert(task.id(), ("slow".into(), task));
@@ -3043,7 +3054,7 @@ mod tests {
 
         let (dir, store) = temp_workspace("mcp-cancel");
         let options = test_options();
-        let mut app = App::new(dir.clone(), &options);
+        let mut app = App::new(dir.clone(), &options, &UiOptions::default());
         let servers = vec![("slow".into(), Entry::default())];
         let mut prepared = prepare(&dir, store, options, servers, Connections::default()).await;
         prepared.config_path = dir.join("config.toml");
@@ -3083,7 +3094,7 @@ mod tests {
         let (dir, store) = temp_workspace("model-discovery");
         let mut options = test_options();
         options.model = Some("server/test".into());
-        let mut app = App::new(dir.clone(), &options);
+        let mut app = App::new(dir.clone(), &options, &UiOptions::default());
         let prepared = prepare(&dir, store, options, vec![], connections).await;
         app.named.insert(prepared.id.clone());
         app.ready(prepared).await.unwrap();
@@ -3118,7 +3129,7 @@ mod tests {
         let (dir, store) = temp_workspace("readiness");
         let mut options = test_options();
         options.model = Some("openai/custom-model".into());
-        let mut app = App::new(dir.clone(), &options);
+        let mut app = App::new(dir.clone(), &options, &UiOptions::default());
         let prepared = prepare(&dir, store, options, vec![], unused_key()).await;
         app.ready(prepared).await.unwrap();
         app.login = Some(tokio::spawn(std::future::pending()));
@@ -3147,7 +3158,7 @@ mod tests {
         let (dir, store) = temp_workspace("cancel-login");
         let mut options = test_options();
         options.model = Some("openai/custom-model".into());
-        let mut app = App::new(dir.clone(), &options);
+        let mut app = App::new(dir.clone(), &options, &UiOptions::default());
         let prepared = prepare(&dir, store, options, vec![], unused_key()).await;
         app.ready(prepared).await.unwrap();
         app.login = Some(tokio::spawn(std::future::pending()));
@@ -3168,7 +3179,7 @@ mod tests {
         let (dir, store) = temp_workspace("explicit");
         let mut options = test_options();
         options.model = Some("openai/custom-model".into());
-        let mut app = App::new(dir.clone(), &options);
+        let mut app = App::new(dir.clone(), &options, &UiOptions::default());
         let prepared = prepare(&dir, store, options, vec![], unused_key()).await;
         app.ready(prepared).await.unwrap();
         assert!(app.discovering.is_none());
@@ -3198,7 +3209,7 @@ mod tests {
         let mut options = test_options();
         options.model = None;
         options.resume = Some(id.to_string());
-        let mut app = App::new(dir.clone(), &options);
+        let mut app = App::new(dir.clone(), &options, &UiOptions::default());
         let prepared = prepare(&dir, store, options, vec![], Connections::default()).await;
         assert!(
             prepared
@@ -3232,7 +3243,7 @@ mod tests {
     async fn a_screen_that_falls_behind_reads_the_session_again() {
         use manifatura::{Runtime, testing::ScriptedProvider};
         let (dir, store) = temp_workspace("resync");
-        let mut app = App::new(dir.clone(), &test_options());
+        let mut app = App::new(dir.clone(), &test_options(), &UiOptions::default());
         let mut ready = prepare(&dir, store.clone(), test_options(), vec![], unused_key()).await;
         ready.runtime = Runtime::builder()
             .store(store.clone())
@@ -3341,7 +3352,7 @@ mod tests {
             steps: Arc::default(),
             gate: Arc::default(),
         };
-        let mut app = App::new(dir.clone(), &test_options());
+        let mut app = App::new(dir.clone(), &test_options(), &UiOptions::default());
         let mut ready = prepare(&dir, store.clone(), test_options(), vec![], unused_key()).await;
         ready.runtime = Runtime::builder()
             .store(store.clone())
@@ -3484,7 +3495,7 @@ mod tests {
     async fn a_turn_shows_its_model_time_and_cost_under_it_and_its_session_keeps_the_cost() {
         use manifatura::Runtime;
         let (dir, store) = temp_workspace("turn-cost");
-        let mut app = App::new(dir.clone(), &test_options());
+        let mut app = App::new(dir.clone(), &test_options(), &UiOptions::default());
         let mut ready = prepare(&dir, store.clone(), test_options(), vec![], unused_key()).await;
         ready.runtime = Runtime::builder()
             .store(store.clone())
@@ -4687,7 +4698,7 @@ mod tests {
 
         let (dir, store) = temp_workspace("delete");
         let options = test_options();
-        let mut app = App::new(dir.clone(), &options);
+        let mut app = App::new(dir.clone(), &options, &UiOptions::default());
         let prepared = prepare(&dir, store.clone(), options, vec![], Connections::default()).await;
         let current = prepared.session();
         let child = SessionId::from(format!("{}.agent-child", current.id()).as_str());
