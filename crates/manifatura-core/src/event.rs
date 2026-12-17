@@ -7,6 +7,23 @@ use crate::runtime::SessionStatus;
 use crate::tool::{ToolOutcome, ToolResult};
 use crate::types::{Message, ModelCall, Usage};
 
+/// How a turn ended without failing, in [`Event::TurnCompleted`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TurnStatus {
+    /// The turn finished normally.
+    Completed,
+    /// A hook suspended the turn cleanly; continue later with
+    /// [`Session::resume`](crate::Session::resume).
+    Suspended {
+        /// What suspended it, in the hook's own terms.
+        kind: String,
+        /// What goes with it, such as a wait token or pending call id.
+        data: Value,
+    },
+}
+
 /// Live session events, following eve's vocabulary. Deltas exist only in memory; messages are
 /// also in the session records.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -213,9 +230,10 @@ pub enum Event {
     TurnCompleted {
         /// The turn's id.
         turn: String,
-        /// How it ended: `Ok` when the model finished, or why not; `Err(Error::Aborted)` when
-        /// it was aborted.
-        result: Result<(), Error>,
+        /// How it ended: `Ok(TurnStatus::Completed)` when the model finished,
+        /// `Ok(TurnStatus::Suspended { .. })` when a hook suspended it, or why it failed;
+        /// `Err(Error::Aborted)` when it was aborted.
+        result: Result<TurnStatus, Error>,
         /// The tokens every model call of the turn used, added up.
         usage: Usage,
     },

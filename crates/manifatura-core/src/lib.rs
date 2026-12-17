@@ -38,11 +38,12 @@ mod watch;
 
 pub use agent::{Agent, Estimator};
 pub use compact::{CompactCx, CompactPlan, CompactReport, Compactor};
+pub use context::SessionSnapshot;
 pub use env::{
     DirEntry, Env, ExecSpec, FileKind, Process, ProcessInput, SpawnSpec, Spawned, Stat, TtySize,
 };
 pub use error::{CompactionError, Error, Panicked, Stopped};
-pub use event::Event;
+pub use event::{Event, TurnStatus};
 pub use hook::HookEvent;
 pub use hooks::{HookCx, Hooks};
 pub use model::{ModelInfo, ModelRef, ModelRefError, Reasoning};
@@ -51,7 +52,9 @@ pub use record::{
     Entry, Lineage, MemoryStore, Origin, RECORD_VERSION, Record, SessionId, SessionMeta, Store,
     StoreError, lineage, new_id, session_meta,
 };
-pub use runtime::{Reply, Runtime, RuntimeBuilder, Session, SessionStatus, Steered, Turn};
+pub use runtime::{
+    Reply, Runtime, RuntimeBuilder, Session, SessionStatus, Steered, Suspended, Turn, TurnOutcome,
+};
 pub use tool::{
     IntoToolResult, Json, Tool, ToolBuilder, ToolCx, ToolError, ToolFailure, ToolHandler,
     ToolOutcome, ToolResult, schema_for,

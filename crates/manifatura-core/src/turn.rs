@@ -11,32 +11,43 @@ use tokio::sync::oneshot;
 use crate::compact::{CompactCx, CompactPlan, CompactReport, Compactor};
 use crate::context::Live;
 use crate::error::{CompactionError, Error};
-use crate::event::Event;
+use crate::event::{Event, TurnStatus};
 use crate::hook::InputKind;
-use crate::hook::{self, CompactDecision, Next, Recover, ToolDecision};
+use crate::hook::{self, CompactDecision, Next, Recover, ToolDecision, UnfinishedDecision};
 use crate::hooks::HookCx;
 use crate::provider::Abort;
 use crate::record::{Entry, Record, StoreError, new_id, now_ms};
-use crate::runtime::{Queued, Reply, Runtime, Shared};
+use crate::runtime::{Queued, Reply, Runtime, Shared, Suspended, TurnOutcome};
 use crate::tool::{Tool, ToolCx, ToolFailure, ToolOutcome, ToolResult, Writes};
 use crate::types::{
     Content, ErrorKind, Message, ModelCall, ModelRequest, ProviderError, Response, Role,
     StopReason, StreamEvent, Timing, ToolCall, ToolSpec, Usage,
 };
 
+pub(crate) enum TurnInput {
+    Prompt(String),
+    Resume,
+}
+
 pub(crate) struct TurnJob {
     pub id: String,
-    pub input: String,
+    pub input: TurnInput,
     pub abort: Abort,
     /// For a child's turn: aborting this aborts the turn.
     pub link: Option<Abort>,
-    pub done: oneshot::Sender<Result<Reply, Error>>,
+    pub done: oneshot::Sender<Result<TurnOutcome, Error>>,
 }
 
 /// Why a turn stopped early.
 enum Stop {
     Failed(Error),
+    Suspended { kind: String, data: Value },
     Aborted,
+}
+
+enum BodyOutcome {
+    Replied(Option<Message>),
+    Suspended { kind: String, data: Value },
 }
 
 impl From<StoreError> for Stop {
@@ -58,7 +69,7 @@ pub(crate) async fn run(
     shared: &Arc<Shared>,
     live: &mut Live,
     job: &TurnJob,
-) -> Result<Reply, Error> {
+) -> Result<TurnOutcome, Error> {
     let turn = job.id.as_str();
     let cx = shared.cx(live, Some(turn), None, &job.abort);
     shared
@@ -66,32 +77,60 @@ pub(crate) async fn run(
         .await;
     let mut usage = Usage::default();
     let result = match body(shared, live, job, &mut usage).await {
-        Ok(last) => Ok(last),
+        Ok(outcome) => Ok(outcome),
+        Err(Stop::Suspended { kind, data }) => Ok(BodyOutcome::Suspended { kind, data }),
         Err(Stop::Failed(e)) => Err(e),
-        // A hook that stopped the turn and aborted it, to cut a running call short, ends it as
-        // stopped rather than aborted.
-        Err(Stop::Aborted) => Err(match shared.ops.lock().unwrap().stop.take() {
-            Some(stopped) => Error::Stopped(stopped),
-            None => Error::Aborted,
-        }),
+        // A hook that stopped or suspended the turn and aborted it, to cut a running call short,
+        // ends it as stopped or suspended rather than aborted.
+        Err(Stop::Aborted) => {
+            let (stop, suspend) = {
+                let mut ops = shared.ops.lock().unwrap();
+                (ops.stop.take(), ops.suspend.take())
+            };
+            if let Some(stopped) = stop {
+                Err(Error::Stopped(stopped))
+            } else if let Some((kind, data)) = suspend {
+                Ok(BodyOutcome::Suspended { kind, data })
+            } else {
+                Err(Error::Aborted)
+            }
+        }
     };
     drop_queued(shared, turn);
     let cx = shared.cx(live, Some(turn), None, &job.abort);
+    let status = result
+        .as_ref()
+        .map(|o| match o {
+            BodyOutcome::Replied(_) => TurnStatus::Completed,
+            BodyOutcome::Suspended { kind, data } => TurnStatus::Suspended {
+                kind: kind.clone(),
+                data: data.clone(),
+            },
+        })
+        .map_err(Error::clone);
     shared
         .emit(
             &cx,
             Event::TurnCompleted {
                 turn: turn.into(),
-                result: result.as_ref().map(|_| ()).map_err(Error::clone),
+                result: status,
                 usage: usage.clone(),
             },
         )
         .await;
-    result.map(|last| Reply {
-        turn: turn.into(),
-        text: last.as_ref().map(Message::text).unwrap_or_default(),
-        message: last,
-        usage,
+    result.map(|outcome| match outcome {
+        BodyOutcome::Replied(last) => TurnOutcome::Replied(Reply {
+            turn: turn.into(),
+            text: last.as_ref().map(Message::text).unwrap_or_default(),
+            message: last,
+            usage,
+        }),
+        BodyOutcome::Suspended { kind, data } => TurnOutcome::Suspended(Suspended {
+            turn: turn.into(),
+            kind,
+            data,
+            usage,
+        }),
     })
 }
 
@@ -112,31 +151,85 @@ async fn body(
     live: &mut Live,
     job: &TurnJob,
     usage: &mut Usage,
-) -> Result<Option<Message>, Stop> {
+) -> Result<BodyOutcome, Stop> {
     let turn = job.id.as_str();
     let abort = &job.abort;
     let agent = &shared.agent;
 
-    // Calls an earlier turn or process left without a result get one first, so the context
-    // stays a valid conversation.
-    answer_unfinished(shared, live, turn, abort).await?;
-
-    let prompt = Queued {
-        id: job.id.clone(),
-        text: job.input.clone(),
-        kind: InputKind::Prompt,
-    };
-    if !record_input(shared, live, turn, abort, vec![prompt]).await? {
-        return Ok(None);
-    }
-    let cx = shared.cx(live, Some(turn), None, abort);
-    shared.hooks.run(hook::TurnStart, &cx).await;
-
     // `step` numbers the turn's model calls for hooks.
     let mut step = 0;
     let mut failures = 0;
+
+    match &job.input {
+        TurnInput::Prompt(text) => {
+            // Calls an earlier turn or process left without a result get resolved first, so the
+            // context stays a valid conversation.
+            match handle_unfinished(shared, live, turn, abort).await? {
+                UnfinishedOutcome::None | UnfinishedOutcome::Completed { .. } => {}
+                UnfinishedOutcome::Suspended { kind, data } => {
+                    shared.dropped(turn, turn);
+                    return Ok(BodyOutcome::Suspended { kind, data });
+                }
+            }
+
+            let prompt = Queued {
+                id: job.id.clone(),
+                text: text.clone(),
+                kind: InputKind::Prompt,
+            };
+            if !record_input(shared, live, turn, abort, vec![prompt]).await? {
+                return Ok(BodyOutcome::Replied(None));
+            }
+            let cx = shared.cx(live, Some(turn), None, abort);
+            shared.hooks.run(hook::TurnStart, &cx).await;
+        }
+        TurnInput::Resume => {
+            let cx = shared.cx(live, Some(turn), None, abort);
+            shared.hooks.run(hook::TurnStart, &cx).await;
+            flush_turn(shared, live, turn, abort).await?;
+            if abort.is_aborted() {
+                return Err(Stop::Aborted);
+            }
+            match handle_unfinished(shared, live, turn, abort).await? {
+                UnfinishedOutcome::Suspended { kind, data } => {
+                    return Ok(BodyOutcome::Suspended { kind, data });
+                }
+                UnfinishedOutcome::Completed { terminate: true } => {
+                    let last = live
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == Role::Assistant)
+                        .cloned()
+                        .unwrap_or_else(|| Message::assistant(""));
+                    if let Some(done) =
+                        finish_turn(shared, live, turn, None, abort, &last, usage, &[]).await?
+                    {
+                        return Ok(BodyOutcome::Replied(Some(done)));
+                    }
+                }
+                UnfinishedOutcome::Completed { terminate: false } => {
+                    let steered = std::mem::take(&mut shared.queue.lock().unwrap().steer);
+                    record_input(shared, live, turn, abort, steered).await?;
+                }
+                UnfinishedOutcome::None => match live.messages.last() {
+                    None => {
+                        flush_turn(shared, live, turn, abort).await?;
+                        return Ok(BodyOutcome::Replied(None));
+                    }
+                    Some(m) if m.role == Role::Assistant => {
+                        let m = m.clone();
+                        flush_turn(shared, live, turn, abort).await?;
+                        return Ok(BodyOutcome::Replied(Some(m)));
+                    }
+                    Some(_) => {}
+                },
+            }
+        }
+    }
+
     loop {
-        flush(shared, live, Some(turn), abort).await?;
+        flush_turn(shared, live, turn, abort).await?;
         if abort.is_aborted() {
             return Err(Stop::Aborted);
         }
@@ -157,7 +250,7 @@ async fn body(
             )
             .await;
         // Notes and state a `Step` hook wrote reach this step's request.
-        flush(shared, live, Some(turn), abort).await?;
+        flush_turn(shared, live, turn, abort).await?;
         let mut cx = shared.cx(live, Some(turn), Some(step), abort);
         cx.tools = Arc::from(s.tools.as_slice());
         let specs: Vec<ToolSpec> = s
@@ -316,6 +409,11 @@ async fn body(
             Record::ModelCall { call: call.clone() },
         ];
         let entry = append(shared, live, records).await?.remove(0);
+        // Refresh boundary metadata (`leaf`, `last_message_entry`, `entry_count`) for post-append
+        // events and tool hooks while preserving this step's tools.
+        let tools_arc = cx.tools.clone();
+        let mut cx = shared.cx(live, Some(turn), Some(step), abort);
+        cx.tools = tools_arc;
         shared
             .emit_at(
                 &cx,
@@ -344,10 +442,16 @@ async fn body(
         let finished = if calls.is_empty() {
             true
         } else {
-            let batch = run_tools(shared, live, &cx, turn, &calls, &s.tools).await;
-            let terminate = batch.terminate;
-            commit(shared, live, &cx, turn, batch).await?;
-            terminate
+            match run_tools(shared, live, &cx, turn, &calls, &s.tools).await {
+                BatchOutcome::Done(batch) => {
+                    let terminate = batch.terminate;
+                    commit(shared, live, &cx, turn, batch).await?;
+                    terminate
+                }
+                BatchOutcome::Suspended { kind, data } => {
+                    return Ok(BodyOutcome::Suspended { kind, data });
+                }
+            }
         };
         if !finished {
             let steered = std::mem::take(&mut shared.queue.lock().unwrap().steer);
@@ -355,45 +459,73 @@ async fn body(
             continue;
         }
 
-        let tools = cx.tools.clone();
-        let mut cx = shared.cx(live, Some(turn), Some(step), abort);
-        cx.tools = tools;
-        let next = shared
-            .hooks
-            .run(
-                hook::TurnEnd {
-                    message: message.clone(),
-                    usage: usage.clone(),
-                },
-                &cx,
-            )
-            .await;
-        let mut more = match next {
-            Next::Continue(text) => vec![Queued {
-                id: new_id(),
-                text,
-                kind: InputKind::Continuation,
-            }],
-            Next::Done => Vec::new(),
-        };
-        loop {
-            {
-                let mut queue = shared.queue.lock().unwrap();
-                more.append(&mut queue.steer);
-                // Stop accepting steers in the same breath as finding none: one that arrives
-                // after this is refused, so its sender can start a new turn instead.
-                if more.is_empty() {
-                    queue.running = None;
-                }
-            }
+        if let Some(done) = finish_turn(
+            shared,
+            live,
+            turn,
+            Some(step),
+            abort,
+            &message,
+            usage,
+            &cx.tools,
+        )
+        .await?
+        {
+            return Ok(BodyOutcome::Replied(Some(done)));
+        }
+    }
+}
+
+/// Runs `TurnEnd` hooks and drains any continuation or queued steers. Returns `Some(message)` when
+/// the turn is done, or `None` when a continuation/steer was recorded and the loop should go on.
+#[allow(clippy::too_many_arguments)]
+async fn finish_turn(
+    shared: &Arc<Shared>,
+    live: &mut Live,
+    turn: &str,
+    step: Option<usize>,
+    abort: &Abort,
+    message: &Message,
+    usage: &Usage,
+    tools: &[Tool],
+) -> Result<Option<Message>, Stop> {
+    let mut cx = shared.cx(live, Some(turn), step, abort);
+    cx.tools = Arc::from(tools);
+    let next = shared
+        .hooks
+        .run(
+            hook::TurnEnd {
+                message: message.clone(),
+                usage: usage.clone(),
+            },
+            &cx,
+        )
+        .await;
+    let mut more = match next {
+        Next::Continue(text) => vec![Queued {
+            id: new_id(),
+            text,
+            kind: InputKind::Continuation,
+        }],
+        Next::Done => Vec::new(),
+    };
+    loop {
+        {
+            let mut queue = shared.queue.lock().unwrap();
+            more.append(&mut queue.steer);
+            // Stop accepting steers in the same breath as finding none: one that arrives
+            // after this is refused, so its sender can start a new turn instead.
             if more.is_empty() {
-                flush(shared, live, Some(turn), abort).await?;
-                return Ok(Some(message));
+                queue.running = None;
             }
-            // Every one dropped by an `Input` hook: end, unless a steer arrived meanwhile.
-            if record_input(shared, live, turn, abort, std::mem::take(&mut more)).await? {
-                break;
-            }
+        }
+        if more.is_empty() {
+            flush_turn(shared, live, turn, abort).await?;
+            return Ok(Some(message.clone()));
+        }
+        // Every one dropped by an `Input` hook: end, unless a steer arrived meanwhile.
+        if record_input(shared, live, turn, abort, std::mem::take(&mut more)).await? {
+            return Ok(None);
         }
     }
 }
@@ -414,7 +546,7 @@ async fn record_input(
             .hooks
             .run(hook::Input::new(input.text, input.kind), &cx)
             .await;
-        flush(shared, live, Some(turn), abort).await?;
+        flush_turn(shared, live, turn, abort).await?;
         match kept {
             Some(kept) => {
                 let message = Message::user(kept.text);
@@ -564,6 +696,11 @@ enum Plan {
     Run(ToolCall, Tool),
 }
 
+enum BatchOutcome {
+    Done(Batch),
+    Suspended { kind: String, data: Value },
+}
+
 /// Runs the `ToolCall` hooks in call order, then the calls still to run (in parallel, except
 /// sequential tools), each followed by its `ToolResult` hooks.
 async fn run_tools(
@@ -573,8 +710,9 @@ async fn run_tools(
     turn: &str,
     calls: &[ToolCall],
     tools: &[Tool],
-) -> Batch {
+) -> BatchOutcome {
     let mut plans = Vec::with_capacity(calls.len());
+    let mut suspended: Option<(String, Value)> = None;
     for call in calls {
         let e = hook::ToolCall {
             call: call.clone(),
@@ -590,8 +728,32 @@ async fn run_tools(
                 Plan::Done(call.clone(), Err(ToolFailure::Denied { reason }))
             }
             ToolDecision::Result(r) => Plan::Done(call.clone(), Ok(r)),
+            ToolDecision::Suspend { kind, data } => {
+                suspended = Some((kind, data));
+                break;
+            }
         };
         plans.push(plan);
+    }
+
+    if let Some((kind, data)) = suspended {
+        // Any earlier call already planned as `Run` executes so its `ToolResult` hook runs (e.g.
+        // to checkpoint its result), while later calls stay untouched and no partial `Role::Tool`
+        // message is committed.
+        let mut group = Vec::new();
+        for (i, p) in plans.iter().enumerate() {
+            if let Plan::Run(call, tool) = p {
+                let fut = run_one(shared, live, cx, turn, i, call, tool);
+                if tool.is_sequential() {
+                    let _ = futures_util::future::join_all(group.drain(..)).await;
+                    let _ = fut.await;
+                } else {
+                    group.push(fut);
+                }
+            }
+        }
+        let _ = futures_util::future::join_all(group).await;
+        return BatchOutcome::Suspended { kind, data };
     }
 
     let mut done: Vec<Option<(ToolResult, CallWrites)>> = (0..calls.len()).map(|_| None).collect();
@@ -599,7 +761,7 @@ async fn run_tools(
     for (i, p) in plans.iter().enumerate() {
         match p {
             Plan::Done(call, r) => {
-                let r = finish(shared, cx, turn, call, r.clone(), 0).await;
+                let r = finish(shared, cx, turn, call, r.clone(), 0, &[], &[]).await;
                 done[i] = Some((r, CallWrites::default()));
             }
             Plan::Run(call, tool) => {
@@ -637,7 +799,7 @@ async fn run_tools(
             is_error: r.is_error,
         });
     }
-    batch
+    BatchOutcome::Done(batch)
 }
 
 /// The tool a call names (deferred tools included), and a JSON object input.
@@ -732,10 +894,25 @@ async fn run_one(
         .into_iter()
         .map(|(kind, data)| (new_id(), kind, data))
         .collect();
+    let state_writes: StateWrites = std::mem::take(&mut *writes.lock().unwrap());
     emit_custom(shared, cx, turn, Some(&call.id), custom.clone(), false).await;
-    let r = finish(shared, cx, turn, call, r, ran_ms).await;
+    let custom_view: Vec<(String, Value)> = custom
+        .iter()
+        .map(|(_, kind, data)| (kind.clone(), data.clone()))
+        .collect();
+    let r = finish(
+        shared,
+        cx,
+        turn,
+        call,
+        r,
+        ran_ms,
+        &state_writes,
+        &custom_view,
+    )
+    .await;
     let w = CallWrites {
-        state: std::mem::take(&mut *writes.lock().unwrap()),
+        state: state_writes,
         custom,
     };
     (i, r, w)
@@ -743,6 +920,7 @@ async fn run_one(
 
 /// Runs the `ToolResult` hooks for one call and reports what the model will read. A failure
 /// no hook answered is an error result with no text.
+#[allow(clippy::too_many_arguments)]
 async fn finish(
     shared: &Shared,
     cx: &HookCx,
@@ -750,11 +928,15 @@ async fn finish(
     call: &ToolCall,
     result: ToolOutcome,
     ran_ms: u64,
+    state_writes: &[(String, Value)],
+    custom: &[(String, Value)],
 ) -> ToolResult {
     let outcome = result.clone();
     let e = hook::ToolResult {
         call: call.clone(),
         result,
+        state_writes: state_writes.to_vec(),
+        custom: custom.to_vec(),
     };
     let r = shared
         .hooks
@@ -778,36 +960,82 @@ async fn finish(
     r
 }
 
-/// Gives every call the context ends with and no result an [`ToolFailure::Interrupted`]
-/// outcome, through the `ToolResult` hooks, and records the results as one batch.
-async fn answer_unfinished(
+enum UnfinishedOutcome {
+    None,
+    Completed { terminate: bool },
+    Suspended { kind: String, data: Value },
+}
+
+/// Resolves calls the context ends with and no result, through `hook::UnfinishedCalls` (which
+/// defaults to [`ToolFailure::Interrupted`]).
+async fn handle_unfinished(
     shared: &Arc<Shared>,
     live: &mut Live,
     turn: &str,
     abort: &Abort,
-) -> Result<(), Stop> {
+) -> Result<UnfinishedOutcome, Stop> {
     let calls = live.unanswered();
     if calls.is_empty() {
-        return Ok(());
+        return Ok(UnfinishedOutcome::None);
     }
     let cx = shared.cx(live, Some(turn), None, abort);
-    let mut results = Vec::with_capacity(calls.len());
-    for call in &calls {
-        let r = finish(shared, &cx, turn, call, Err(ToolFailure::Interrupted), 0).await;
-        results.push(Content::ToolResult {
-            call_id: call.id.clone(),
-            output: r.output,
-            is_error: r.is_error,
-        });
+    let decision = shared
+        .hooks
+        .run(
+            hook::UnfinishedCalls {
+                calls: calls.clone(),
+                tools: shared.agent.tools.clone(),
+            },
+            &cx,
+        )
+        .await;
+    flush_turn(shared, live, turn, abort).await?;
+    match decision {
+        UnfinishedDecision::Interrupt => {
+            let cx = shared.cx(live, Some(turn), None, abort);
+            let mut results = Vec::with_capacity(calls.len());
+            for call in &calls {
+                let r = finish(
+                    shared,
+                    &cx,
+                    turn,
+                    call,
+                    Err(ToolFailure::Interrupted),
+                    0,
+                    &[],
+                    &[],
+                )
+                .await;
+                results.push(Content::ToolResult {
+                    call_id: call.id.clone(),
+                    output: r.output,
+                    is_error: r.is_error,
+                });
+            }
+            let batch = Batch {
+                results,
+                writes: Vec::new(),
+                custom: Vec::new(),
+                terminate: false,
+            };
+            commit(shared, live, &cx, turn, batch).await?;
+            Ok(UnfinishedOutcome::Completed { terminate: false })
+        }
+        UnfinishedDecision::Continue(tools) => {
+            let mut cx = shared.cx(live, Some(turn), None, abort);
+            cx.tools = Arc::from(tools.as_slice());
+            match run_tools(shared, live, &cx, turn, &calls, &tools).await {
+                BatchOutcome::Done(batch) => {
+                    let terminate = batch.terminate;
+                    commit(shared, live, &cx, turn, batch).await?;
+                    Ok(UnfinishedOutcome::Completed { terminate })
+                }
+                BatchOutcome::Suspended { kind, data } => {
+                    Ok(UnfinishedOutcome::Suspended { kind, data })
+                }
+            }
+        }
     }
-    let batch = Batch {
-        results,
-        writes: Vec::new(),
-        custom: Vec::new(),
-        terminate: false,
-    };
-    commit(shared, live, &cx, turn, batch).await?;
-    Ok(())
 }
 
 /// Records a finished tool batch with its state writes.
@@ -918,10 +1146,16 @@ async fn append_as(
         }
         entries.push(e);
     }
-    if let Err(e) = shared.store(&entries).await {
-        // Some of the batch may be stored: the session reads the store again before its next job.
-        shared.mark_stale();
-        return Err(e);
+    let wrote_header = match shared.store(&entries).await {
+        Ok(wrote) => wrote,
+        Err(e) => {
+            // Some of the batch may be stored: the session reads the store again before its next job.
+            shared.mark_stale();
+            return Err(e);
+        }
+    };
+    if wrote_header {
+        live.entry_count += 1;
     }
     for e in &entries {
         live.apply(e);
@@ -939,6 +1173,29 @@ pub(crate) async fn flush(
     turn: Option<&str>,
     abort: &Abort,
 ) -> Result<(), Error> {
+    match flush_inner(shared, live, turn, abort).await {
+        Ok(()) => Ok(()),
+        Err(Stop::Failed(e)) => Err(e),
+        Err(Stop::Aborted) => Err(Error::Aborted),
+        Err(Stop::Suspended { .. }) => Ok(()),
+    }
+}
+
+async fn flush_turn(
+    shared: &Arc<Shared>,
+    live: &mut Live,
+    turn: &str,
+    abort: &Abort,
+) -> Result<(), Stop> {
+    flush_inner(shared, live, Some(turn), abort).await
+}
+
+async fn flush_inner(
+    shared: &Arc<Shared>,
+    live: &mut Live,
+    turn: Option<&str>,
+    abort: &Abort,
+) -> Result<(), Stop> {
     for pass in 0..2 {
         let ops = std::mem::take(&mut *shared.ops.lock().unwrap());
         let mut records: Vec<(String, Record)> = ops
@@ -988,7 +1245,12 @@ pub(crate) async fn flush(
         if let Some(stopped) = ops.stop
             && turn.is_some()
         {
-            return Err(Error::Stopped(stopped));
+            return Err(Stop::Failed(Error::Stopped(stopped)));
+        }
+        if let Some((kind, data)) = ops.suspend
+            && turn.is_some()
+        {
+            return Err(Stop::Suspended { kind, data });
         }
         match ops.compact {
             Some((compactor, focus)) if pass == 0 => {

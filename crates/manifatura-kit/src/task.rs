@@ -52,7 +52,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use manifatura_core::{
     Abort, Agent, Effort, Error, Event, Hooks, Message, Role, Session, SessionId, SessionStatus,
-    Tool, ToolChoice, ToolCx, ToolHandler, ToolOutcome, ToolResult, ToolSpec, hook, new_id,
+    Tool, ToolChoice, ToolCx, ToolHandler, ToolOutcome, ToolResult, ToolSpec, TurnOutcome, hook,
+    new_id,
 };
 use serde_json::{Value, json};
 
@@ -506,10 +507,17 @@ impl Task {
         }
 
         let result = match result {
-            Ok(reply) if reply.text.trim().is_empty() => {
+            Ok(TurnOutcome::Replied(reply)) if reply.text.trim().is_empty() => {
                 ToolResult::ok(format!("subagent `{name}` finished without a reply"))
             }
-            Ok(reply) => ToolResult::ok(cut(&reply.text, self.max_result_bytes)),
+            Ok(TurnOutcome::Replied(reply)) => {
+                ToolResult::ok(cut(&reply.text, self.max_result_bytes))
+            }
+            Ok(TurnOutcome::Suspended(s)) => ToolResult::error(format!(
+                "subagent `{name}` suspended before finishing: {}",
+                s.kind
+            )),
+            Ok(_) => ToolResult::error(format!("subagent `{name}` did not reply")),
             Err(Error::Aborted) => ToolResult::error(format!("subagent `{name}` was aborted")),
             Err(e) => {
                 let last = child

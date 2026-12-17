@@ -54,7 +54,9 @@ fn delegate(agent: Agent) -> Tool {
                     .prompt(input["task"].as_str().unwrap_or_default())
                     .await?
                     .wait()
-                    .await?;
+                    .await?
+                    .into_reply()
+                    .expect("reply");
                 Ok(format!("{}: {}", child.id().as_str(), reply.text))
             }
         },
@@ -147,6 +149,8 @@ async fn a_hook_starts_a_child_and_stops_at_a_depth() {
                     .unwrap()
                     .wait()
                     .await
+                    .unwrap()
+                    .into_reply()
                     .unwrap();
                 let lineage = child.lineage().await.unwrap().unwrap();
                 seen.lock().unwrap().push(lineage);
@@ -164,7 +168,15 @@ async fn a_hook_starts_a_child_and_stops_at_a_depth() {
     };
     let rt = runtime(&p, Arc::new(MemoryStore::new()));
     let s = rt.session(&Agent::new("main").hooks(reviewer), SessionId::new());
-    let reply = s.prompt("write").await.unwrap().wait().await.unwrap();
+    let reply = s
+        .prompt("write")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .into_reply()
+        .unwrap();
     assert_eq!(reply.text, "fixed");
 
     let seen = seen.lock().unwrap();

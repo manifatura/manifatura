@@ -16,7 +16,7 @@ use crate::agent::Agent;
 use crate::env::Env;
 use crate::provider::Abort;
 use crate::record::{Lineage, Origin, SessionId};
-use crate::runtime::{Runtime, Session, open_child};
+use crate::runtime::{Runtime, Session, open_child, open_child_with_id};
 use crate::types::{Grammar, TEXT_INPUT, ToolSpec};
 
 /// What a tool hands back to the model (flue's `{output, terminate}` envelope).
@@ -674,6 +674,24 @@ impl ToolCx {
             &self.session,
             self.lineage.clone(),
             agent,
+            Origin::Tool {
+                call: self.call_id.clone(),
+            },
+            self.turn.clone(),
+            Some(self.abort.clone()),
+        )
+    }
+
+    /// Opens (or reopens, when `id` already exists in the store) a child session with an explicit
+    /// [`SessionId`], started by this call and running `agent`. Its turns are aborted when this
+    /// turn is.
+    pub fn child_with_id(&self, agent: &Agent, id: SessionId) -> Session {
+        open_child_with_id(
+            self.runtime.inner(),
+            &self.session,
+            self.lineage.clone(),
+            agent,
+            id,
             Origin::Tool {
                 call: self.call_id.clone(),
             },

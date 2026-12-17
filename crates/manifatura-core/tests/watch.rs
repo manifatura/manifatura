@@ -75,7 +75,15 @@ async fn watching_before_any_event_misses_and_repeats_nothing() {
     let s = session.get_or_init(|| rt.session(&agent, SessionId::new()));
     let (before, rx) = s.watch();
     watches.lock().unwrap().push((before, rx));
-    let reply = s.prompt("go").await.unwrap().wait().await.unwrap();
+    let reply = s
+        .prompt("go")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .into_reply()
+        .unwrap();
     assert_eq!(reply.text, "ok");
 
     let path = s.path().await.unwrap();
@@ -183,7 +191,10 @@ async fn watch_gives_the_reply_being_written_and_the_queue() {
         ]
     );
     gate.notify_one();
-    assert_eq!(turn.wait().await.unwrap().text, "done");
+    assert_eq!(
+        turn.wait().await.unwrap().into_reply().unwrap().text,
+        "done"
+    );
     let events = drain(&mut rx);
     assert!(events.iter().any(|e| matches!(
         e,

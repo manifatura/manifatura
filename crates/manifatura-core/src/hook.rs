@@ -22,13 +22,14 @@
 //! | [`SessionStart`] | `()` | all run |
 //! | [`Input`] | `Option<Input>`; `None` drops the input | chained; `None` stops |
 //! | [`TurnStart`] | `()` | all run |
+//! | [`UnfinishedCalls`] | [`UnfinishedDecision`] | the first `Continue` wins; default `Interrupt` |
 //! | [`Step`] | `Step`: the instructions and tools for this model call | chained |
 //! | [`Context`] | `Context`: the messages sent this step (not persisted) | chained |
 //! | [`Request`] | `Request`: the final model request | chained |
 //! | [`ModelError`] | [`Recover`] | the first `Retry` wins |
 //! | [`Response`] | `Response`: the assistant message, persisted afterwards | chained |
 //! | [`StepEnd`] | `()` | all run |
-//! | [`ToolCall`] | [`ToolDecision`] | chained; `Deny` and `Result` stop |
+//! | [`ToolCall`] | [`ToolDecision`] | chained; `Deny`, `Result` and `Suspend` stop |
 //! | [`ToolResult`] | `ToolResult`, persisted with the batch | chained |
 //! | [`TurnEnd`] | [`Next`] | the first `Continue` wins |
 //! | [`BeforeCompact`] | [`CompactDecision`] | chained; `Summary` and `Cancel` stop |
@@ -201,6 +202,49 @@ impl HookEvent for Input {
 #[derive(Clone, Debug)]
 pub struct TurnStart;
 
+/// Unanswered tool calls found at the start of a turn (from a suspended or interrupted turn).
+///
+/// With no hook registered (or when every hook returns [`UnfinishedDecision::Interrupt`]), core
+/// marks each call as [`ToolFailure::Interrupted`](crate::ToolFailure::Interrupted) and passes it
+/// through the `ToolResult` hooks. A hook that returns [`UnfinishedDecision::Continue`] runs them
+/// through the normal `ToolCall` / execution / `ToolResult` pipeline instead.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct UnfinishedCalls {
+    /// The tool calls without a recorded result yet.
+    pub calls: Vec<crate::types::ToolCall>,
+    /// The tools available to resolve them (starts as the agent's own).
+    pub tools: Vec<Tool>,
+}
+
+/// What happens to unanswered tool calls at turn start.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum UnfinishedDecision {
+    /// Mark every unanswered call as [`ToolFailure::Interrupted`](crate::ToolFailure::Interrupted)
+    /// (default).
+    Interrupt,
+    /// Run the unanswered calls through the normal `ToolCall` / execution / `ToolResult` pipeline
+    /// with these tools.
+    Continue(Vec<Tool>),
+}
+
+impl HookEvent for UnfinishedCalls {
+    type Out = UnfinishedDecision;
+    fn keep(&self) -> Option<Self> {
+        Some(self.clone())
+    }
+    fn next(out: UnfinishedDecision, kept: Option<Self>) -> ControlFlow<UnfinishedDecision, Self> {
+        match (out, kept) {
+            (UnfinishedDecision::Interrupt, Some(e)) => ControlFlow::Continue(e),
+            (out, _) => ControlFlow::Break(out),
+        }
+    }
+    fn finish(self) -> UnfinishedDecision {
+        UnfinishedDecision::Interrupt
+    }
+}
+
 /// Before each model call: the instructions (system prompt) and tools to offer. Starts as the
 /// agent's own; a hook may change both, e.g. to add a tool once some state is set.
 #[derive(Clone, Debug)]
@@ -328,6 +372,16 @@ pub enum ToolDecision {
     Deny(String),
     /// Do not run it; use this result instead.
     Result(crate::tool::ToolResult),
+    /// Pause the turn cleanly without running this call (or later calls in the batch) and without
+    /// committing a partial tool-result message. Any earlier concurrent calls already planned to
+    /// run finish first so their `ToolResult` hooks run. Continue later with
+    /// [`Session::resume`](crate::Session::resume).
+    Suspend {
+        /// What suspended the turn, in the hook's own terms.
+        kind: String,
+        /// What goes with it, such as a wait token or call id.
+        data: serde_json::Value,
+    },
 }
 
 impl HookEvent for ToolCall {
@@ -364,11 +418,31 @@ impl HookEvent for ToolCall {
 /// });
 /// ```
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ToolResult {
     /// The call the result answers.
     pub call: crate::types::ToolCall,
     /// The tool's result, or why there is none.
     pub result: crate::tool::ToolOutcome,
+    /// Session state writes the tool recorded through
+    /// [`ToolCx::set_state`](crate::ToolCx::set_state) /
+    /// [`ToolCx::clear_state`](crate::ToolCx::clear_state). Empty when the tool did not run.
+    pub state_writes: Vec<(String, serde_json::Value)>,
+    /// Custom records the tool recorded through [`ToolCx::custom`](crate::ToolCx::custom). Empty
+    /// when the tool did not run.
+    pub custom: Vec<(String, serde_json::Value)>,
+}
+
+impl ToolResult {
+    /// A `ToolResult` hook event with no tool-recorded writes or custom records.
+    pub fn new(call: crate::types::ToolCall, result: crate::tool::ToolOutcome) -> Self {
+        Self {
+            call,
+            result,
+            state_writes: Vec::new(),
+            custom: Vec::new(),
+        }
+    }
 }
 
 /// The model finished the turn (it stopped without tool calls, or a tool ended the turn).

@@ -89,7 +89,7 @@ async fn a_provider_that_hangs_panics_or_fails_for_one_session_holds_up_no_other
     })
     .await
     .expect("a healthy session answers while the others misbehave");
-    assert_eq!(r.unwrap().text, "ok");
+    assert_eq!(r.unwrap().into_reply().unwrap().text, "ok");
 
     assert!(matches!(panicked.wait().await, Err(Error::Panicked(p)) if p.hook.is_none()));
     assert!(matches!(failed.wait().await, Err(Error::Model(e)) if e.kind == ErrorKind::Server));
@@ -116,7 +116,15 @@ async fn a_store_that_fails_for_one_session_fails_no_other() {
 
     let fine = rt.session(&agent, SessionId::from("fine"));
     assert_eq!(
-        fine.prompt("hi").await.unwrap().wait().await.unwrap().text,
+        fine.prompt("hi")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .into_reply()
+            .unwrap()
+            .text,
         "ok"
     );
     let kept = store.load(&SessionId::from("fine")).await.unwrap();
@@ -200,7 +208,15 @@ async fn a_scripted_step_that_panics_fails_only_its_own_call() {
     let first = rt.session(&agent, SessionId::from("a"));
     assert!(first.prompt("go").await.unwrap().wait().await.is_err());
     let second = rt.session(&agent, SessionId::from("b"));
-    let r = second.prompt("go").await.unwrap().wait().await.unwrap();
+    let r = second
+        .prompt("go")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .into_reply()
+        .unwrap();
     assert_eq!(r.text, "still scripted");
     assert_eq!(p.requests().len(), 2);
 }

@@ -15,7 +15,7 @@
 
 use std::io::Write;
 
-use manifatura::{Agent, Event, Runtime, SessionId, hook, providers};
+use manifatura::{Agent, Event, Runtime, SessionId, TurnOutcome, hook, providers};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -39,7 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => Err(e),
             };
             match review {
-                Ok(review) if review.text.trim() != "none" => {
+                Ok(TurnOutcome::Replied(review)) if review.text.trim() != "none" => {
                     eprintln!("\n[review]\n{}\n", review.text.trim());
                     cx.set_state("review.rounds", rounds + 1);
                     hook::Next::Continue(format!(

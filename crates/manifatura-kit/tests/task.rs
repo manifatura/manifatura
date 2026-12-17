@@ -77,6 +77,8 @@ async fn a_child_like_its_parent_sends_the_same_prompt_and_reports_back() {
         .unwrap()
         .wait()
         .await
+        .unwrap()
+        .into_reply()
         .unwrap();
     assert_eq!(reply.text, "It is in src/main.rs.");
 
@@ -755,7 +757,7 @@ async fn parent_after_child(
             _ => None,
         })
         .unwrap();
-    (is_error, output, reply.text)
+    (is_error, output, reply.into_reply().unwrap().text)
 }
 
 #[tokio::test]

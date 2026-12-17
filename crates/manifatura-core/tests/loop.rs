@@ -112,7 +112,15 @@ async fn text_reply_writes_only_tree_records() {
     let store = mem();
     let rt = runtime(&p, store.clone());
     let s = rt.session(&Agent::new("Be brief."), SessionId::from("s1"));
-    let reply = s.prompt("hi").await.unwrap().wait().await.unwrap();
+    let reply = s
+        .prompt("hi")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .into_reply()
+        .unwrap();
     assert_eq!(reply.text, "hello");
 
     let entries = store.load(&SessionId::from("s1")).await.unwrap();
@@ -141,7 +149,10 @@ async fn typed_tool_round_trip_and_state() {
     }
     assert!(names.contains(&"action.started".to_string()));
     assert_eq!(names.last().unwrap(), "turn.completed");
-    assert_eq!(turn.wait().await.unwrap().text, "Order 42 has shipped.");
+    assert_eq!(
+        turn.wait().await.unwrap().into_reply().unwrap().text,
+        "Order 42 has shipped."
+    );
 
     assert_eq!(
         p.requests()[0].tools[0].input_schema["required"],
@@ -229,7 +240,7 @@ async fn parallel_tools_run_concurrently_sequential_alone() {
     })
     .await
     .expect("parallel tools deadlocked");
-    assert_eq!(r.unwrap().text, "ok");
+    assert_eq!(r.unwrap().into_reply().unwrap().text, "ok");
 }
 
 /// A tool that records whether it ran, and a reply that calls it, cut off at the output limit.
@@ -302,7 +313,15 @@ async fn a_hook_retries_a_cut_off_call_with_a_higher_limit() {
         });
     let rt = runtime(&p, mem());
     let s = rt.session(&agent, SessionId::new());
-    let r = s.prompt("go").await.unwrap().wait().await.unwrap();
+    let r = s
+        .prompt("go")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .into_reply()
+        .unwrap();
     assert_eq!(r.text, "done");
     assert!(ran.load(Ordering::SeqCst));
     let reqs = p.requests();
@@ -318,7 +337,15 @@ async fn a_text_reply_cut_off_at_the_output_limit_finishes_the_turn() {
         .respond(reply(vec![Content::text("a long ans")], StopReason::Length));
     let rt = runtime(&p, mem());
     let s = rt.session(&Agent::new("x"), SessionId::new());
-    let r = s.prompt("go").await.unwrap().wait().await.unwrap();
+    let r = s
+        .prompt("go")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .into_reply()
+        .unwrap();
     assert_eq!(r.text, "a long ans");
 }
 
@@ -446,7 +473,11 @@ async fn turns_run_in_order() {
     let t3 = s.prompt("c").await.unwrap();
     let (r3, r1, r2) = (t3.wait().await, t1.wait().await, t2.wait().await);
     assert_eq!(
-        [r1.unwrap().text, r2.unwrap().text, r3.unwrap().text],
+        [
+            r1.unwrap().into_reply().unwrap().text,
+            r2.unwrap().into_reply().unwrap().text,
+            r3.unwrap().into_reply().unwrap().text
+        ],
         ["1", "2", "3"]
     );
     assert_eq!(texts(&p.requests()[2].messages), ["a", "1", "b", "2", "c"]);
@@ -499,7 +530,10 @@ async fn a_steer_reaches_the_next_step_and_one_sent_as_the_turn_ends_continues_i
             gate.notify_one();
         }
     }
-    assert_eq!(turn.wait().await.unwrap().text, "second");
+    assert_eq!(
+        turn.wait().await.unwrap().into_reply().unwrap().text,
+        "second"
+    );
     let reqs = p.requests();
     assert_eq!(reqs[1].messages.last().unwrap().text(), "also this");
     assert_eq!(reqs[2].messages.last().unwrap().text(), "and then this");
@@ -615,7 +649,15 @@ async fn a_continuation_passes_through_input_hooks_and_none_ends_the_turn() {
     let p = ScriptedProvider::new().text("first").text("second");
     let rt = runtime(&p, mem());
     let s = rt.session(&agent, SessionId::new());
-    let r = s.prompt("go").await.unwrap().wait().await.unwrap();
+    let r = s
+        .prompt("go")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .into_reply()
+        .unwrap();
     // "again" is shouted; "drop it" is dropped, which ends the turn.
     assert_eq!(r.text, "second");
     assert_eq!(p.requests().len(), 2);
@@ -1006,7 +1048,15 @@ async fn input_hooks_chain_and_none_drops_the_prompt() {
         });
     let rt = runtime(&p, mem());
     let s = rt.session(&agent, SessionId::new());
-    let dropped = s.prompt("/ignore").await.unwrap().wait().await.unwrap();
+    let dropped = s
+        .prompt("/ignore")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .into_reply()
+        .unwrap();
     assert!(dropped.message.is_none());
     assert!(p.requests().is_empty());
     s.prompt("hi").await.unwrap().wait().await.unwrap();
@@ -1112,7 +1162,7 @@ async fn model_error_fails_without_a_hook_and_the_first_retry_wins() {
         matches!(&r, Err(Error::Model(e)) if e.kind == ErrorKind::ContextOverflow && e.message == "prompt is too long"),
         "{r:?}"
     );
-    assert_eq!(reported, Some(r.map(|_| ())));
+    assert_eq!(reported, Some(r.map(|_| TurnStatus::Completed)));
 
     // Two hooks: the first passes, the second retries.
     let attempts = Arc::new(Mutex::new(Vec::new()));
@@ -1130,7 +1180,15 @@ async fn model_error_fails_without_a_hook_and_the_first_retry_wins() {
     let rt2 = runtime(&p, mem());
     let s = rt2.session(&agent, SessionId::new());
     assert_eq!(
-        s.prompt("go").await.unwrap().wait().await.unwrap().text,
+        s.prompt("go")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .into_reply()
+            .unwrap()
+            .text,
         "fine"
     );
     assert_eq!(*attempts.lock().unwrap(), [(ErrorKind::ContextOverflow, 1)]);
@@ -1166,7 +1224,10 @@ async fn overflow_hook_compacts_then_retries() {
     while let Some(e) = turn.next_event().await {
         compacted |= matches!(e, Event::Compacted { .. });
     }
-    assert_eq!(turn.wait().await.unwrap().text, "three");
+    assert_eq!(
+        turn.wait().await.unwrap().into_reply().unwrap().text,
+        "three"
+    );
     assert!(compacted);
     let last = p.requests().last().unwrap().clone();
     assert!(last.messages[0].text().ends_with("S"));
@@ -1184,7 +1245,15 @@ async fn response_hook_changes_what_is_recorded() {
     let rt = runtime(&p, mem());
     let s = rt.session(&agent, SessionId::new());
     assert_eq!(
-        s.prompt("go").await.unwrap().wait().await.unwrap().text,
+        s.prompt("go")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .into_reply()
+            .unwrap()
+            .text,
         "[raw]"
     );
     assert_eq!(texts(&s.history().await.unwrap()), ["go", "[raw]"]);
@@ -1870,13 +1939,27 @@ async fn runtime_hooks_apply_to_sessions_a_tool_opens() {
                 let id = SessionId::from(format!("{}.c", cx.session_id()));
                 let s = cx.runtime().session(&child, id);
                 let turn = s.prompt("work").await.map_err(ToolError::msg)?;
-                Ok(turn.wait().await.map_err(ToolError::msg)?.text)
+                Ok(turn
+                    .wait()
+                    .await
+                    .map_err(ToolError::msg)?
+                    .into_reply()
+                    .expect("reply")
+                    .text)
             }
         },
     );
     let s = rt.session(&Agent::new("Lead.").tool(delegate), SessionId::from("p"));
     assert_eq!(
-        s.prompt("go").await.unwrap().wait().await.unwrap().text,
+        s.prompt("go")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .into_reply()
+            .unwrap()
+            .text,
         "done"
     );
     assert_eq!(*seen.lock().unwrap(), ["p", "p.c"]);
@@ -2414,7 +2497,10 @@ async fn a_stream_that_breaks_and_is_retried_records_only_the_second_answer() {
             _ => {}
         }
     }
-    assert_eq!(turn.wait().await.unwrap().text, "Here is the plan.");
+    assert_eq!(
+        turn.wait().await.unwrap().into_reply().unwrap().text,
+        "Here is the plan."
+    );
     assert_eq!(
         texts(&s.history().await.unwrap()),
         ["plan it", "Here is the plan."]
@@ -2526,7 +2612,15 @@ async fn a_tool_that_panics_gives_an_error_result_and_the_turn_goes_on() {
         .tool(manifatura_testing::tools::panics("broken"))
         .hooks(seen);
     let s = rt.session(&agent, SessionId::new());
-    let r = s.prompt("go").await.unwrap().wait().await.unwrap();
+    let r = s
+        .prompt("go")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .into_reply()
+        .unwrap();
     assert_eq!(r.text, "carried on");
     assert_eq!(
         *failed.lock().unwrap(),
@@ -2634,7 +2728,15 @@ async fn an_env_error_is_the_tools_error_result_not_a_failed_turn() {
     let rt = runtime(&p, mem());
     let s = rt.session(&Agent::new("x").tool(read), SessionId::new());
     assert_eq!(
-        s.prompt("go").await.unwrap().wait().await.unwrap().text,
+        s.prompt("go")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .into_reply()
+            .unwrap()
+            .text,
         "ok"
     );
     let recorded = results(&s).await;
@@ -2670,10 +2772,7 @@ async fn a_tool_result_hook_that_panics_fails_the_turn() {
         .on(|_: hook::ToolResult, _cx| async move {
             panic!("result hook broke");
             #[allow(unreachable_code)]
-            hook::ToolResult {
-                call: unreachable!(),
-                result: unreachable!(),
-            }
+            hook::ToolResult::new(unreachable!(), unreachable!())
         });
     let p = ScriptedProvider::new()
         .call("echo", json!({}))

@@ -34,7 +34,15 @@ async fn a_read_a_write_and_a_command_that_fail_are_error_results_and_the_turn_g
         .model("m")
         .build();
     let session = rt.session(&agent, SessionId::from("s"));
-    let reply = session.prompt("go").await.unwrap().wait().await.unwrap();
+    let reply = session
+        .prompt("go")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .into_reply()
+        .unwrap();
     assert_eq!(reply.text, "done");
 
     let results: Vec<(bool, String)> = session
