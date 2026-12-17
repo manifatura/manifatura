@@ -3,7 +3,7 @@
 use manifatura::{Session, SessionId};
 
 use super::{App, PendingMessage, StartupReadiness, palette, view::Level};
-use crate::agent::{fit_effort, recent_sessions, recorded_choice};
+use crate::agent::{fit_effort, new_session_id, recent_sessions, recorded_choice};
 use crate::provider::qualified;
 
 /// The `/sessions` picker: the row selected among those its search finds.
@@ -215,7 +215,7 @@ impl App {
             }
         }
         let Some(ready) = &self.ready else { return };
-        let id = SessionId::new();
+        let id = new_session_id();
         // It starts on the last model and effort chosen, which its first turn records.
         self.model = self
             .start_with
@@ -250,7 +250,39 @@ impl App {
         self.show_session(id).await;
     }
 
+    /// Starts an independent session just before `point`, and leaves its message in the composer to edit.
+    pub(super) async fn fork_from(&mut self, point: super::messages::MessagePoint) -> bool {
+        if self.view.is_busy() || self.rewinding.is_some() {
+            self.modal = None;
+            self.toast("Retry /fork when idle");
+            return false;
+        }
+        let Some(source) = self.ready.as_ref().map(|ready| ready.session()) else {
+            return false;
+        };
+        let id = new_session_id();
+        if let Err(error) = source.fork(point.id.clone(), id.clone()).await {
+            self.modal = None;
+            self.view
+                .notice(Level::Error, format!("could not fork the session: {error}"));
+            return false;
+        }
+        self.modal = None;
+        if !self.show_session_opening(id, false).await {
+            return false;
+        }
+        self.input = super::composer();
+        self.input.insert_str(&point.text);
+        self.toast("Forked session");
+        true
+    }
+
     pub(super) async fn show_session(&mut self, id: SessionId) -> bool {
+        self.show_session_opening(id, true).await
+    }
+
+    /// Opens session `id`. A fork skips the rewind undo row: its copied records did not rewind its files.
+    async fn show_session_opening(&mut self, id: SessionId, recall_rewind: bool) -> bool {
         let Some(ready) = &self.ready else {
             return false;
         };
@@ -258,7 +290,7 @@ impl App {
             use manifatura::Store;
             match ready.store.load(&id).await {
                 Ok(entries) => {
-                    let entries_for_undo = entries.clone();
+                    let entries_for_undo = recall_rewind.then(|| entries.clone());
                     let (model, effort) = recorded_choice(&entries);
                     if let Some(model) = model {
                         self.model = qualified(&model);
@@ -276,7 +308,9 @@ impl App {
                     )
                     .await;
                     self.switch(id);
-                    self.recall_rewind(&entries_for_undo).await;
+                    if let Some(entries) = entries_for_undo {
+                        self.recall_rewind(&entries).await;
+                    }
                 }
                 Err(error) => {
                     self.view
@@ -292,14 +326,16 @@ impl App {
                 self.forget_children();
                 self.view.clear();
                 let entries = session.entries().await;
-                let recalled = entries.clone().unwrap_or_default();
+                let recalled = recall_rewind.then(|| entries.clone().unwrap_or_default());
                 let Some(ready) = &self.ready else {
                     return false;
                 };
                 super::restore_view(&mut self.view, ready, &id, entries, &history).await;
                 self.adopt_choice(&session);
                 self.switch(id);
-                self.recall_rewind(&recalled).await;
+                if let Some(recalled) = recalled {
+                    self.recall_rewind(&recalled).await;
+                }
                 if let Ok(snap) = session.inspect().await
                     && (!snap.unanswered_calls.is_empty()
                         || matches!(

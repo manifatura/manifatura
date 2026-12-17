@@ -14,6 +14,7 @@ mod layout;
 mod listing;
 pub(crate) mod logs;
 mod mcp;
+mod messages;
 mod models;
 mod ops;
 mod palette;
@@ -58,6 +59,7 @@ use self::confirm::Confirm;
 use self::logs::{LogLine, Logs};
 use self::mcp::McpPicker;
 use self::mcp::lifecycle::{McpEvent, McpSignIn};
+use self::messages::MessagePicker;
 use self::models::ModelPicker;
 use self::rewind::{Restore, Rewind, rewind_points};
 use self::screen::Transcript;
@@ -180,6 +182,7 @@ enum Modal {
     Sessions(sessions::SessionPicker),
     Rename(Box<TextArea<'static>>),
     Rewind(Rewind),
+    Fork(MessagePicker),
     Models(ModelPicker),
     Mcp(McpPicker),
     Skills(SkillsPicker),
@@ -2170,6 +2173,24 @@ mod tests {
         (app, dir)
     }
 
+    async fn fork_app(
+        name: &str,
+        provider: manifatura::testing::ScriptedProvider,
+    ) -> (App, PathBuf, Arc<manifatura::store::JsonlStore>) {
+        let (dir, store) = temp_workspace(name);
+        let mut app = App::new(dir.clone(), &test_options(), &UiOptions::default());
+        let mut ready = prepare(&dir, store.clone(), test_options(), vec![], unused_key()).await;
+        ready.runtime = manifatura::Runtime::builder()
+            .store(store.clone())
+            .env(ready.env.clone())
+            .provider(provider)
+            .build();
+        app.named.insert(ready.id.clone());
+        app.ready(ready).await.unwrap();
+        app.view.take_committed();
+        (app, dir, store)
+    }
+
     #[tokio::test]
     async fn a_new_session_starts_from_system_md_as_it_is_now() {
         let (mut app, dir) = ready_app("system-md").await;
@@ -3305,6 +3326,154 @@ mod tests {
         app.key(KeyEvent::from(KeyCode::Esc)).await;
         assert!(matches!(app.modal, Some(Modal::Rewind(_))));
         assert!(app.rewinding.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_picks_a_message_and_starts_an_independent_session() {
+        use manifatura::Store;
+        use manifatura::testing::ScriptedProvider;
+
+        let provider = ScriptedProvider::new()
+            .text("one")
+            .text("two")
+            .text("three");
+        let (mut app, dir, store) = fork_app("fork-pick", provider).await;
+        let source = app.ready.as_ref().unwrap().id.clone();
+        let session = app.ready.as_ref().unwrap().session();
+        for message in ["first", "second", "third"] {
+            session.prompt(message).await.unwrap().wait().await.unwrap();
+        }
+        let original = store.load(&source).await.unwrap();
+        assert!(app.show_session(source.clone()).await);
+        app.view.take_committed();
+
+        app.command("/fork").await;
+        assert!(matches!(app.modal, Some(Modal::Fork(_))));
+        let screen = rendered(&mut app, 100, 20);
+        assert!(
+            screen.contains("third") && screen.contains("fork"),
+            "{screen}"
+        );
+        app.key(KeyEvent::from(KeyCode::Down)).await;
+        app.key(KeyEvent::from(KeyCode::Enter)).await;
+
+        let fork = app.ready.as_ref().unwrap().id.clone();
+        assert_ne!(fork, source);
+        assert_eq!(app.text(), "second");
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.text.as_str()),
+            Some("Forked session")
+        );
+        let history = app
+            .ready
+            .as_ref()
+            .unwrap()
+            .session()
+            .history()
+            .await
+            .unwrap();
+        let texts: Vec<String> = history.iter().map(|message| message.text()).collect();
+        assert_eq!(
+            texts.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["first", "one"]
+        );
+        assert_eq!(store.load(&source).await.unwrap(), original);
+        assert!(!store.load(&fork).await.unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_escape_keeps_the_session_and_empty_conversations_toast() {
+        use manifatura::Store;
+        use manifatura::testing::ScriptedProvider;
+
+        let provider = ScriptedProvider::new().text("one");
+        let (mut app, dir, store) = fork_app("fork-cancel", provider).await;
+        let source = app.ready.as_ref().unwrap().id.clone();
+        app.command("/fork").await;
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.text.as_str()),
+            Some("Nothing to fork")
+        );
+        assert!(app.modal.is_none());
+
+        let session = app.ready.as_ref().unwrap().session();
+        session.prompt("first").await.unwrap().wait().await.unwrap();
+        assert!(app.show_session(source.clone()).await);
+        app.view.take_committed();
+        let before = store.list().await.unwrap().len();
+        app.command("/fork").await;
+        assert!(matches!(app.modal, Some(Modal::Fork(_))));
+        app.key(KeyEvent::from(KeyCode::Esc)).await;
+        assert!(app.modal.is_none());
+        assert_eq!(app.ready.as_ref().unwrap().id, source);
+        assert_eq!(store.list().await.unwrap().len(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_starts_empty_at_the_first_message_and_skips_inherited_rewind_undo() {
+        use manifatura::Store;
+        use manifatura::testing::ScriptedProvider;
+
+        let provider = ScriptedProvider::new().text("one").text("two");
+        let (mut app, dir, store) = fork_app("fork-first", provider).await;
+        let source = app.ready.as_ref().unwrap().id.clone();
+        let session = app.ready.as_ref().unwrap().session();
+        session.prompt("first").await.unwrap().wait().await.unwrap();
+        session
+            .append_custom(
+                super::ops::KIND,
+                serde_json::json!({"undo": {"leaf": null}, "target": {"leaf": "gone"}}),
+            )
+            .await
+            .unwrap();
+        session
+            .prompt("second")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert!(app.show_session(source.clone()).await);
+        app.view.take_committed();
+
+        app.command("/fork").await;
+        app.key(KeyEvent::from(KeyCode::Enter)).await;
+        assert!(app.undo.is_none(), "a fork does not inherit a rewind undo");
+        let fork = app.ready.as_ref().unwrap().session();
+        let history = fork.history().await.unwrap();
+        let texts: Vec<String> = history.iter().map(|message| message.text()).collect();
+        assert_eq!(
+            texts.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["first", "one"]
+        );
+        assert!(
+            store
+                .load(fork.id())
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| matches!(entry.record, manifatura::Record::Custom { ref kind, .. } if kind == super::ops::KIND))
+        );
+
+        assert!(app.show_session(source).await);
+        app.view.take_committed();
+        app.command("/fork").await;
+        app.key(KeyEvent::from(KeyCode::Down)).await;
+        app.key(KeyEvent::from(KeyCode::Enter)).await;
+        assert_eq!(app.text(), "first");
+        assert!(
+            app.ready
+                .as_ref()
+                .unwrap()
+                .session()
+                .history()
+                .await
+                .unwrap()
+                .is_empty()
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -16,7 +16,9 @@ use super::confirm::{self, Confirm};
 use super::rewind::{Outcome, Restore};
 use super::screen::Transcript;
 use super::view::Level;
-use super::{App, Modal, clipboard, compose, composer, files, listing, models, palette, skills};
+use super::{
+    App, Modal, clipboard, compose, composer, files, listing, messages, models, palette, skills,
+};
 
 impl App {
     pub(super) async fn input(&mut self, input: Input) {
@@ -182,6 +184,23 @@ impl App {
             }
             return;
         }
+        if matches!(self.modal, Some(Modal::Fork(_))) {
+            let Some(Modal::Fork(mut pick)) = self.modal.take() else {
+                return;
+            };
+            match pick.key(key) {
+                messages::Key::Cancel => {}
+                messages::Key::Enter => {
+                    if let Some(point) = pick.selected_point().cloned() {
+                        self.fork_from(point).await;
+                    } else {
+                        self.modal = Some(Modal::Fork(pick));
+                    }
+                }
+                messages::Key::Other => self.modal = Some(Modal::Fork(pick)),
+            }
+            return;
+        }
         if matches!(self.modal, Some(Modal::Sessions(_))) {
             let Some(Modal::Sessions(mut pick)) = self.modal.take() else {
                 return;
@@ -237,6 +256,7 @@ impl App {
             | Some(Modal::Connect(_))
             | Some(Modal::Confirm(_))
             | Some(Modal::Rewind(_))
+            | Some(Modal::Fork(_))
             | Some(Modal::Sessions(_)) => {}
             Some(Modal::Rename(input)) => match key.code {
                 KeyCode::Esc => self.modal = None,

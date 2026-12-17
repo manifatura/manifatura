@@ -338,6 +338,7 @@ impl App {
                 return Some(lines);
             }
             Some(Modal::Rewind(rewind)) => return Some(rewind.lines(w, h)),
+            Some(Modal::Fork(pick)) => return Some(pick.lines(w, h)),
             Some(Modal::Tasks(_)) => return Some(self.tasks_lines(width, height)),
             Some(Modal::Skills(pick)) => return Some(pick.lines(w, h)),
             Some(Modal::Listing(listing)) => return Some(listing.lines(w, h)),

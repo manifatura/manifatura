@@ -97,6 +97,9 @@ For servers that support OAuth Client ID Metadata Documents (CIMD), set `client_
   conversation is, so the first row of `/rewind` undoes the last rewind, putting back what it changed, even one that
   stopped partway, until you send a message. That holds after a restart too: opening a session whose last rewind rho was closed in the middle
   of says so. It waits while subagents run, and while background commands run when the files go back.
+- **Fork**: `/fork` picks one of your messages and starts a new session with the conversation before it, leaving the
+  selected message in the composer to edit. The original session and the workspace files stay as they are. The fork
+  has its own ID and title.
 - **One rho per session**: a session open in another rho is not written to; rho says so and suggests `/new` or
   `/sessions`. When the screen falls behind a busy session, it reads the conversation again instead of skipping
   what it missed.
@@ -193,11 +196,11 @@ A server with `approve = true` asks before every call, whatever the rules allow,
 | `~/.config/manifatura/chatgpt/rho.json` | The ChatGPT sign-in, owner-only |
 
 In the chat, `/help` lists the keys and the commands: `/models` and `/effort`, `/tasks` and `/kill` for background
-commands and subagents, `/rules`, `/rewind`, `/sessions`, `/theme`, `/verbosity`, `/sidebar` and more. Enter while the
+commands and subagents, `/rules`, `/rewind`, `/fork`, `/sessions`, `/theme`, `/verbosity`, `/sidebar` and more. Enter while the
 agent works steers it before its next step; Esc stops it.
 
 Every list opens in the command bar at the top of the screen: sessions, models, servers, skills, tasks, messages to
-rewind to, `/help`, `/status` and `/rules`. Destructive actions (deleting a session, disconnecting a provider,
+rewind to or fork from, `/help`, `/status` and `/rules`. Destructive actions (deleting a session, disconnecting a provider,
 quitting with work still running, and restoring files in `/rewind`) open a confirmation in the command bar:
 Enter or `y` does it, and Esc or `n` stops it and goes back. Actions that need you (`/connect` steps, signing in to an
 MCP server, approvals) wait instead as a block by the composer and leave a one-line record when done. Typing `/` on an

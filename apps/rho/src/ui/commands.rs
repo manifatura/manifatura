@@ -55,6 +55,12 @@ pub(super) const COMMANDS: &[Command] = &[
         Needs::Idle,
     ),
     Command::new("/new", "", "start a new session", Needs::Idle),
+    Command::new(
+        "/fork",
+        "",
+        "start a new session from before a message",
+        Needs::Idle,
+    ),
     Command::new("/rename", "", "rename the current session", Needs::Idle),
     Command::new(
         "/resume",
@@ -288,6 +294,7 @@ impl App {
             "/trust" => self.trust(argument),
             "/rules" => self.show_rules(),
             "/new" => self.new_session(),
+            "/fork" => self.open_fork().await,
             "/rename" => self.open_rename(),
             "/resume" => self.resume_turn().await,
             "/sessions" => self.open_sessions().await,
@@ -565,6 +572,20 @@ impl App {
             Ok(points) => {
                 self.modal = Some(Modal::Rewind(Rewind::new(points).undo(self.undo.is_some())))
             }
+        }
+    }
+
+    /// `/fork`.
+    async fn open_fork(&mut self) {
+        let Some(ready) = &self.ready else {
+            return;
+        };
+        match super::messages::points(&ready.session()).await {
+            Err(error) => self
+                .view
+                .notice(Level::Error, format!("could not read the session: {error}")),
+            Ok(points) if points.is_empty() => self.toast("Nothing to fork"),
+            Ok(points) => self.modal = Some(Modal::Fork(MessagePicker::new(points))),
         }
     }
 

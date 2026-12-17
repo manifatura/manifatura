@@ -6,6 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use manifatura::Session;
 use ratatui::text::Line;
 
+use super::messages::{self, MessagePicker, MessagePoint};
 use super::{App, composer, ops, palette, typed, view::Level};
 
 /// Your messages on the session's current branch, newest first, each with the snapshot its turn took.
@@ -214,13 +215,11 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct Rewind {
+    picker: MessagePicker,
     /// Newest first.
     points: Vec<Point>,
-    /// The point selected, by its index in `points`.
-    selected: usize,
     /// The point chosen, and the option highlighted.
     choosing: Option<usize>,
-    query: String,
     /// Whether the last rewind can be undone: a row above the messages, while nothing is typed.
     undo: bool,
     /// Whether that row is selected.
@@ -230,11 +229,17 @@ pub(crate) struct Rewind {
 impl Rewind {
     /// A picker over `points`, newest first.
     pub(crate) fn new(points: Vec<Point>) -> Self {
+        let messages = points
+            .iter()
+            .map(|p| MessagePoint {
+                id: p.id.clone(),
+                text: p.text.clone(),
+            })
+            .collect();
         Self {
+            picker: MessagePicker::new(messages),
             points,
-            selected: 0,
             choosing: None,
-            query: String::new(),
             undo: false,
             on_undo: false,
         }
@@ -248,21 +253,11 @@ impl Rewind {
     }
 
     fn undo_shown(&self) -> bool {
-        self.undo && self.query.is_empty()
-    }
-
-    /// The messages the search matches, best first.
-    fn found(&self) -> Vec<(usize, Vec<u32>)> {
-        let texts: Vec<String> = self
-            .points
-            .iter()
-            .map(|p| p.text.lines().next().unwrap_or_default().to_owned())
-            .collect();
-        palette::search(&self.query, &texts)
+        self.undo && self.picker.query().is_empty()
     }
 
     fn options(&self) -> Vec<Restore> {
-        match self.points[self.selected].tree {
+        match self.points[self.picker.selected_index()].tree {
             Some(_) => vec![Restore::Both, Restore::Conversation, Restore::Code],
             None => vec![Restore::Conversation],
         }
@@ -274,8 +269,6 @@ impl Rewind {
         }
         let ctrl_c =
             key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
-        let found = self.found();
-        let at = found.iter().position(|(i, _)| *i == self.selected);
         if self.on_undo && self.choosing.is_none() && !ctrl_c {
             match key.code {
                 KeyCode::Enter => return Some(Outcome::Undo),
@@ -289,59 +282,44 @@ impl Rewind {
                 _ => self.on_undo = false,
             }
         }
-        match (self.choosing, key.code) {
-            (_, _) if ctrl_c => Some(Outcome::Cancel),
-            (None, KeyCode::Esc) if !self.query.is_empty() => {
-                self.query.clear();
-                None
+        if ctrl_c {
+            return Some(Outcome::Cancel);
+        }
+        if let Some(chosen) = self.choosing {
+            match key.code {
+                KeyCode::Esc | KeyCode::Left => self.choosing = None,
+                KeyCode::Up => self.choosing = Some(chosen.saturating_sub(1)),
+                KeyCode::Down => {
+                    self.choosing = Some((chosen + 1).min(self.options().len() - 1));
+                }
+                KeyCode::Enter => {
+                    let restore = self.options()[chosen];
+                    return Some(Outcome::Go(
+                        self.points[self.picker.selected_index()].clone(),
+                        restore,
+                    ));
+                }
+                _ => {}
             }
-            (None, KeyCode::Esc) => Some(Outcome::Cancel),
-            (Some(_), KeyCode::Esc | KeyCode::Left) => {
-                self.choosing = None;
-                None
-            }
-            (None, KeyCode::Up) if at == Some(0) && self.undo_shown() => {
+            return None;
+        }
+        if key.code == KeyCode::Up && self.undo_shown() {
+            let found = self.picker.found();
+            let at = found
+                .iter()
+                .position(|(i, _)| *i == self.picker.selected_index());
+            if at == Some(0) {
                 self.on_undo = true;
-                None
+                return None;
             }
-            (None, KeyCode::Up) => {
-                if let Some(&(i, _)) = at.and_then(|at| found.get(at.saturating_sub(1))) {
-                    self.selected = i;
-                }
-                None
-            }
-            (None, KeyCode::Down) => {
-                let next = at.map_or(0, |at| (at + 1).min(found.len().saturating_sub(1)));
-                if let Some(&(i, _)) = found.get(next) {
-                    self.selected = i;
-                }
-                None
-            }
-            (None, KeyCode::Enter) if at.is_some() => {
+        }
+        match self.picker.key(key) {
+            messages::Key::Cancel => Some(Outcome::Cancel),
+            messages::Key::Enter if self.picker.selected_point().is_some() => {
                 self.choosing = Some(0);
                 None
             }
-            (None, _) => {
-                if palette::typed(&mut self.query, &key)
-                    && let Some(&(i, _)) = self.found().first()
-                {
-                    self.selected = i;
-                }
-                None
-            }
-            (Some(i), KeyCode::Up) => {
-                self.choosing = Some(i.saturating_sub(1));
-                None
-            }
-            (Some(i), KeyCode::Down) => {
-                self.choosing = Some((i + 1).min(self.options().len() - 1));
-                None
-            }
-            (Some(i), KeyCode::Enter) => {
-                let restore = self.options()[i];
-                Some(Outcome::Go(self.points[self.selected].clone(), restore))
-            }
-            _ => None,
+            messages::Key::Enter | messages::Key::Other => None,
         }
     }
 
@@ -349,7 +327,7 @@ impl Rewind {
         let (width, height) = (usize::from(width), usize::from(height));
         match self.choosing {
             None => {
-                let found = self.found();
+                let found = self.picker.found();
                 let undo = self.undo_shown().then(|| palette::Row {
                     name: "↶ undo the last rewind".into(),
                     facts: "puts back what it changed".into(),
@@ -377,14 +355,14 @@ impl Rewind {
                     false => {
                         found
                             .iter()
-                            .position(|(i, _)| *i == self.selected)
+                            .position(|(i, _)| *i == self.picker.selected_index())
                             .unwrap_or(0)
                             + shift
                     }
                 };
                 palette::List {
                     scope: "rewind",
-                    query: &self.query,
+                    query: self.picker.query(),
                     searches: true,
                     reach: format!(
                         "{} of {} messages · newest first",
@@ -397,12 +375,12 @@ impl Rewind {
                     name_width: width.saturating_sub(34).max(width / 3),
                     detail: vec![],
                     keys: &[("↑↓", "move"), ("Enter", "choose"), ("Esc", "close")],
-                    empty: format!("No message matches \"{}\"", self.query),
+                    empty: format!("No message matches \"{}\"", self.picker.query()),
                 }
                 .lines(width, height)
             }
             Some(chosen) => {
-                let text = self.points[self.selected]
+                let text = self.points[self.picker.selected_index()]
                     .text
                     .lines()
                     .next()

@@ -53,6 +53,11 @@ pub(crate) use self::tools::with_server_tools;
 /// The name rho signs in as, and keeps its sessions under.
 pub(crate) const AGENT_NAME: &str = "rho";
 
+/// The ID for a new session. Rho chooses the algorithm; core only requires a fresh ID.
+pub(crate) fn new_session_id() -> SessionId {
+    SessionId::new()
+}
+
 /// What the screen and the command line ask for.
 #[derive(Clone, Debug)]
 pub(crate) struct ChatOptions {
@@ -216,8 +221,8 @@ pub(crate) async fn prepare(
         (_, true) => known
             .iter()
             .max_by_key(|s| s.updated)
-            .map_or_else(SessionId::new, |latest| latest.id.clone()),
-        _ => SessionId::new(),
+            .map_or_else(new_session_id, |latest| latest.id.clone()),
+        _ => new_session_id(),
     };
     // A new session is only written once it is used, so starting rho and quitting leaves nothing behind.
     let existed = known.iter().any(|s| s.id == id);
