@@ -1535,6 +1535,28 @@ impl App {
             }
             return;
         }
+        let (attachments, problems) = crate::agent::media::extract_mentions(&text, &ready.cwd);
+        for problem in problems {
+            self.view.notice(Level::Warn, problem);
+        }
+        let shown = if attachments.is_empty() {
+            shown
+        } else {
+            if attachments
+                .iter()
+                .any(|a| a.media_type.starts_with("image/"))
+                && let Some(m) = ready.models.iter().find(|m| m.slug == self.model)
+                && !m.images
+            {
+                self.view.notice(
+                    Level::Warn,
+                    format!("{} may not accept image attachments", m.display_name),
+                );
+            }
+            let pills = crate::agent::media::format_pills(&attachments);
+            ready.media.queue(&ready.id, attachments);
+            format!("{shown}\n{pills}")
+        };
         self.view.push(Item::User(shown));
         self.name_session(&text);
         self.prompt(text).await;

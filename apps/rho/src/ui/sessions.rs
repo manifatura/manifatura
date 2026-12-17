@@ -169,13 +169,15 @@ impl App {
         {
             return;
         }
-        let titler = crate::agent::titler(&ready.models, &self.model, self.effort);
+        let models = ready.models.clone();
+        let model = self.model.clone();
+        let effort = self.effort;
         let request = request.to_owned();
         let titles = self.titles.0.clone();
         tokio::spawn(async move {
-            match titler.suggest(&session, &request).await {
+            match crate::agent::suggest_title(&session, &models, &model, effort, &request).await {
                 Ok(title) => {
-                    let _ = titles.send((session, title.text().to_owned()));
+                    let _ = titles.send((session, title));
                 }
                 Err(problem) => {
                     tracing::debug!("could not name session {}: {problem}", session.id())

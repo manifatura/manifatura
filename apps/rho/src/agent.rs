@@ -9,6 +9,7 @@
 
 mod failures;
 mod guards;
+pub(crate) mod media;
 mod model_choice;
 mod policy;
 mod prompt;
@@ -45,7 +46,7 @@ pub(crate) use self::policy::AutoMode;
 #[cfg(test)]
 pub(crate) use self::prompt::SYSTEM_FILE;
 pub(crate) use self::prompt::{BASE, Base};
-pub(crate) use self::sessions::{ago, recent_sessions, titler};
+pub(crate) use self::sessions::{ago, recent_sessions, suggest_title};
 pub(crate) use self::subagents::{PROJECT_AGENTS, PromptParts};
 pub(crate) use self::tools::with_server_tools;
 
@@ -113,6 +114,8 @@ pub(crate) struct Prepared {
     pub(crate) journal: Arc<dyn Journal>,
     /// Durable turn coordinator wrapping policy/approvals.
     pub(crate) durable: Durable,
+    /// Media attachment hooks (`Content::Media`) for `@path` and `--attach`.
+    pub(crate) media: media::MediaContext,
     /// Where the tools act.
     pub(crate) env: Arc<Sandbox<Local>>,
     /// The sandbox, described.
@@ -339,6 +342,7 @@ pub(crate) async fn prepare(
         "find_tools",
         "skill",
     ]);
+    let media = media::MediaContext::default();
     let approvals = Approvals::new();
     let mcp_connections = crate::mcp::Connections::default();
     let summarizer = Arc::new(Summarizer::default());
@@ -384,6 +388,7 @@ pub(crate) async fn prepare(
         .hooks(policy::redirects(&policy, &approvals))
         .hooks(exec.hooks())
         .hooks(snapshots.hooks())
+        .hooks(media.hooks())
         .hooks(nested_files)
         // Older turns' tool results stay in the session but out of the requests; a summary is asked for only past
         // 85% of the window, or when the provider still finds the request too long.
@@ -424,6 +429,7 @@ pub(crate) async fn prepare(
         snapshots,
         journal,
         durable,
+        media,
         env,
         sandbox,
         servers,

@@ -47,11 +47,17 @@ pub(crate) struct Model {
     /// The effort the model reasons at when none is sent, where its provider says.
     pub default_effort: Option<Effort>,
     pub efforts: Vec<(Effort, String)>,
+    /// Whether the model accepts image inputs (`ModelInfo::images`).
+    pub images: bool,
+    /// Whether the model supports structured JSON Schema outputs (`ModelInfo::structured_output`).
+    pub structured_output: bool,
 }
 
 impl Model {
     pub fn api(id: &str) -> Self {
         let mut model = Self::new(format!("openai/{id}"));
+        model.images = true;
+        model.structured_output = true;
         if matches!(id, "gpt-5.2" | "gpt-5.1") {
             model.context_window = Some(400_000);
             model.efforts = [Effort::Low, Effort::Medium, Effort::High]
@@ -69,6 +75,8 @@ impl Model {
             context_window: None,
             default_effort: None,
             efforts: vec![],
+            images: false,
+            structured_output: false,
         }
     }
 
@@ -77,6 +85,8 @@ impl Model {
         let mut model = Self::new(format!("{}/{}", kind.name(), info.id));
         model.display_name = info.name.clone();
         model.context_window = info.context_window;
+        model.images = info.images;
+        model.structured_output = info.structured_output;
         model.efforts = info
             .reasoning
             .levels()
@@ -470,6 +480,8 @@ impl Connection {
                     context_window: m.context_window,
                     default_effort: m.default_effort,
                     efforts: m.efforts,
+                    images: true,
+                    structured_output: true,
                 })
                 .collect()),
             Self::Key {
