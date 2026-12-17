@@ -9,7 +9,11 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura
 
-- New features: `providers-vertex`, `providers-gemini`, and `auth-google` (off by default).
+- New features: `durable`, `providers-vertex`, `providers-gemini`, and `auth-google` (off by default).
+
+### manifatura-durable
+
+- Added `manifatura-durable` (behind the `durable` feature on `manifatura`): `Journal` trait (`MemoryJournal`, atomic fsync-backed `FileJournal`), `Durable` hooks bundle (`hooks()` and `wrap(inner)` for composing with `manifatura-policy`/`kit::Approvals`) with `CrashRecovery` / `idempotent_tools` / `Gate`, `DurableApprovals` for process-surviving human approvals, and `testing::JournalChecks` conformance suite (feature `testing`).
 
 ### manifatura-auth
 

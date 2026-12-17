@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/manifatura",
     "crates/manifatura-core",
+    "crates/manifatura-durable",
     "crates/manifatura-auth",
     "crates/manifatura-kit",
     "crates/manifatura-mcp",
@@ -30,6 +31,7 @@ categories = ["asynchronous", "development-tools"]
 [workspace.dependencies]
 manifatura = { version = "0.12.0", path = "crates/manifatura" }
 manifatura-core = { version = "0.12.0", path = "crates/manifatura-core" }
+manifatura-durable = { version = "0.12.0", path = "crates/manifatura-durable" }
 manifatura-auth = { version = "0.12.0", path = "crates/manifatura-auth" }
 manifatura-kit = { version = "0.12.0", path = "crates/manifatura-kit" }
 manifatura-mcp = { version = "0.12.0", path = "crates/manifatura-mcp" }
