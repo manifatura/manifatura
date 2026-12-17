@@ -11,8 +11,6 @@
 //! ```
 
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use futures_util::stream::BoxStream;
@@ -27,16 +25,7 @@ use crate::acc::{Acc, Block};
 use crate::http::{self, SendError};
 use crate::sse::{self, ReadEnd};
 
-/// A future returned by [`Credentials::bearer`].
-pub type BearerFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<String, ProviderError>> + Send + 'a>>;
-
-/// Where a [`Responses`] provider gets its bearer token.
-pub trait Credentials: Send + Sync {
-    /// A token to send. `refused` is true when the previous token was answered with 401, so a
-    /// sign-in should refresh before answering.
-    fn bearer(&self, refused: bool) -> BearerFuture<'_>;
-}
+pub use crate::credentials::{BearerFuture, Credentials};
 
 /// A fixed API key.
 struct Key(String);

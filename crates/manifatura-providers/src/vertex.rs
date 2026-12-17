@@ -1,4 +1,5 @@
 //! Native Gemini streaming on Google Vertex AI.
+pub use crate::credentials::{BearerFuture, Credentials};
 use crate::{
     acc::Acc,
     gemini,
@@ -10,14 +11,24 @@ use manifatura_core::{
     Abort, ErrorKind, ModelInfo, ModelRequest, Provider, ProviderError, Response, StopReason,
     StreamEvent,
 };
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+#[derive(Clone)]
+enum Auth {
+    Key(String),
+    Project {
+        path: String,
+        credentials: Arc<dyn Credentials>,
+    },
+}
 
 /// Gemini on Vertex AI. Register under `google-vertex` in a model registry.
 #[derive(Clone)]
 pub struct Vertex {
     base: String,
-    key: String,
+    auth: Auth,
     http: http::Http,
 }
 
@@ -34,9 +45,41 @@ impl Vertex {
     pub fn key(key: impl Into<String>) -> Self {
         Self {
             base: "https://aiplatform.googleapis.com/v1".into(),
-            key: key.into(),
+            auth: Auth::Key(key.into()),
             http: http::Http::default(),
         }
+    }
+    /// A Google Cloud project and region (or `global`), with refreshable credentials.
+    pub fn project(
+        project: &str,
+        location: &str,
+        credentials: impl Credentials + 'static,
+    ) -> Result<Self, ProviderError> {
+        for label in [project, location] {
+            if label.is_empty()
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(ProviderError::new(
+                    ErrorKind::InvalidRequest,
+                    "invalid Vertex project or location",
+                ));
+            }
+        }
+        let prefix = if location == "global" {
+            String::new()
+        } else {
+            format!("{location}-")
+        };
+        Ok(Self {
+            base: format!("https://{prefix}aiplatform.googleapis.com/v1"),
+            auth: Auth::Project {
+                path: format!("/projects/{project}/locations/{location}"),
+                credentials: Arc::new(credentials),
+            },
+            http: http::Http::default(),
+        })
     }
     /// Replace the API root, including its version, for a proxy or test server.
     pub fn base_url(mut self, base: impl Into<String>) -> Self {
@@ -61,23 +104,45 @@ impl Vertex {
         tx: &mpsc::Sender<StreamEvent>,
     ) -> Response {
         let mut acc = Acc::default();
+        let path = match &self.auth {
+            Auth::Key(_) => "",
+            Auth::Project { path, .. } => path,
+        };
         let url = format!(
-            "{}/publishers/google/models/{}:streamGenerateContent?alt=sse",
+            "{}{path}/publishers/google/models/{}:streamGenerateContent?alt=sse",
             self.base, req.model
         );
         let body = gemini::body(&req).to_string();
-        let send = || {
-            self.http
+        let mut refused = false;
+        let response = loop {
+            let request = self
+                .http
                 .client()
                 .post(&url)
-                .header("x-goog-api-key", &self.key)
                 .header("content-type", "application/json")
-                .body(body.clone())
-        };
-        let response = match http::send(send, &abort).await {
-            Ok(r) => r,
-            Err(SendError::Aborted) => return acc.finish(Some(StopReason::Aborted)),
-            Err(SendError::Failed(e)) => return Response::failed(e),
+                .body(body.clone());
+            let request = match &self.auth {
+                Auth::Key(key) => request.header("x-goog-api-key", key),
+                Auth::Project { credentials, .. } => tokio::select! {
+                    _=abort.aborted()=>return acc.finish(Some(StopReason::Aborted)),
+                    token=credentials.bearer(refused)=>match token {
+                        Ok(token)=>request.bearer_auth(token),
+                        Err(e)=>return Response::failed(e),
+                    }
+                },
+            };
+            match http::send(|| request.try_clone().expect("buffered request"), &abort).await {
+                Ok(r) => break r,
+                Err(SendError::Aborted) => return acc.finish(Some(StopReason::Aborted)),
+                Err(SendError::Failed(e))
+                    if !refused
+                        && matches!(self.auth, Auth::Project { .. })
+                        && e.message.starts_with("HTTP 401:") =>
+                {
+                    refused = true
+                }
+                Err(SendError::Failed(e)) => return Response::failed(e),
+            }
         };
         let mut error = None;
         let end = sse::read(response, &abort, tx, |event, events| {

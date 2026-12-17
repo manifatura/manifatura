@@ -222,6 +222,42 @@ async fn vertex_key_and_signed_parallel_calls_round_trip() {
     );
 }
 
+#[cfg(feature = "vertex")]
+#[tokio::test]
+async fn vertex_refreshes_project_credentials_after_401() {
+    use manifatura_providers::vertex::{BearerFuture, Credentials, Vertex};
+    struct Tokens;
+    impl Credentials for Tokens {
+        fn bearer(&self, refused: bool) -> BearerFuture<'_> {
+            Box::pin(async move { Ok(if refused { "new" } else { "old" }.into()) })
+        }
+    }
+    assert!(Vertex::project("project", "other.host/", Tokens).is_err());
+    let event = json!({"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]});
+    let (mock, url) = Mock::start(vec![
+        Canned {
+            status: 401,
+            ..sse(vec![])
+        },
+        sse(vec![format!("data: {event}\n\n")]),
+    ])
+    .await;
+    let p = Vertex::project("project", "global", Tokens)
+        .unwrap()
+        .base_url(url);
+    let (_, r) = collect(&p, request()).await;
+    assert_eq!(r.message.text(), "ok");
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0]
+            .0
+            .starts_with("POST /projects/project/locations/global/publishers/google/models/m:")
+    );
+    assert!(requests[0].0.contains("authorization: Bearer old"));
+    assert!(requests[1].0.contains("authorization: Bearer new"));
+}
+
 #[tokio::test]
 async fn openai_streams_text_and_split_tool_calls() {
     let d = |v: Value| format!("data: {v}\n\n");

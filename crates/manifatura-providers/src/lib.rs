@@ -19,6 +19,8 @@ pub mod anthropic;
 pub mod cache;
 #[cfg(feature = "openai")]
 pub mod compat;
+#[cfg(any(feature = "responses", feature = "vertex"))]
+mod credentials;
 #[cfg(feature = "vertex")]
 mod gemini;
 mod http;
