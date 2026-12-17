@@ -1857,11 +1857,6 @@ impl View {
         }
     }
 
-    pub(super) fn finish_transcript(&mut self) {
-        self.finish_reply();
-        self.flush_explored();
-    }
-
     /// Keeps the diffs `apply_patch` recorded in a session's entries, for the next [`replay_with`](Self::replay_with).
     pub(crate) fn recall_edits(&mut self, entries: &[manifatura::Entry]) {
         self.edits = entries

@@ -231,8 +231,7 @@ With mouse support on, click a transcript block to expand or collapse it. To cop
 drag over the text and release. Use your terminal’s paste shortcut to insert it into the composer.
 
 Scroll over the transcript with the wheel or trackpad, or use Page Up and Page Down. The composer stays editable
-while you read. Scroll back to the bottom to follow new output. On exit, rho leaves the transcript through the
-latest reply in the terminal's scrollback, even if you were reading an earlier message.
+while you read. Scroll back to the bottom to follow new output.
 
 How much of the agent's work the transcript shows is `verbosity` in `config.toml`, switched with `/verbosity`, which saves
 it and draws the conversation again:

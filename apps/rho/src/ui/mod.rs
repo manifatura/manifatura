@@ -1,6 +1,5 @@
-//! The chat streams into a scrollable transcript above pinned controls. On exit, the transcript
-//! goes into native scrollback. Approvals come from the agent's `Approvals` and are answered by id;
-//! background commands come from its `Exec`.
+//! The chat streams into a scrollable transcript above pinned controls. Approvals come from the
+//! agent's `Approvals` and are answered by id; background commands come from its `Exec`.
 
 mod approval;
 mod block;
@@ -322,7 +321,7 @@ pub(crate) async fn run(start: Start, logs: &mut Logs) -> (Option<SessionId>, Re
         }
     });
 
-    let (session, result, transcript) = screen(&mut term, start, logs, &mut input).await;
+    let (session, result) = screen(&mut term, start, logs, &mut input).await;
 
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = reader.join();
@@ -334,7 +333,7 @@ pub(crate) async fn run(start: Start, logs: &mut Logs) -> (Option<SessionId>, Re
     }
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     drop(term);
-    let restored = ratatui::try_restore().and_then(|()| transcript.write(std::io::stdout().lock()));
+    let restored = ratatui::try_restore();
     (session, result.and(restored.map_err(Into::into)))
 }
 
@@ -343,7 +342,7 @@ async fn screen(
     start: Start,
     logs: &mut Logs,
     keys: &mut mpsc::UnboundedReceiver<Input>,
-) -> (Option<SessionId>, Result<()>, Transcript) {
+) -> (Option<SessionId>, Result<()>) {
     let Start {
         cwd,
         store,
@@ -448,7 +447,7 @@ async fn screen(
     if let (Some(ready), Some(id)) = (&app.ready, &id) {
         ready.exec.kill_all(id);
     }
-    (id, result, app.into_transcript())
+    (id, result)
 }
 
 /// Draws session `id`'s records into `view`, after what it holds: the edits recalled from `entries`, then
