@@ -231,7 +231,8 @@ impl Jail {
     pub(crate) fn describe(&self) -> &'static str {
         match (self.sandbox, self.network) {
             (Confine::Off, _) => "unsandboxed",
-            (Confine::ReadOnly, _) => "sandboxed, read-only",
+            (Confine::ReadOnly, true) => "sandboxed, read-only",
+            (Confine::ReadOnly, false) => "sandboxed, read-only, no network",
             (Confine::Workspace, true) => "sandboxed",
             (Confine::Workspace, false) => "sandboxed, no network",
         }
@@ -244,17 +245,14 @@ impl Jail {
         for name in &self.pass_env {
             local = local.pass_env(name.clone());
         }
-        let sandbox = Sandbox::new(local)?;
-        Ok(match self.sandbox {
-            Confine::ReadOnly => Box::new(sandbox.read_only()?),
-            _ => {
-                let mut sandbox = sandbox.network(self.network);
-                for path in &self.writable {
-                    sandbox = sandbox.writable(crate::paths::expand_home(path));
-                }
-                Box::new(sandbox)
-            }
-        })
+        let mut sandbox = Sandbox::new(local)?.network(self.network);
+        if self.sandbox == Confine::ReadOnly {
+            sandbox = sandbox.workspace_writable(false);
+        }
+        for path in &self.writable {
+            sandbox = sandbox.writable(crate::paths::expand_home(path));
+        }
+        Ok(Box::new(sandbox))
     }
 }
 
@@ -649,8 +647,11 @@ mod tests {
         assert_eq!(entry.config.command.as_deref(), Some("npx"));
         assert_eq!(entry.jail.sandbox, Confine::ReadOnly);
         assert!(!entry.jail.network);
+        assert_eq!(entry.jail.describe(), "sandboxed, read-only, no network");
         assert_eq!(entry.jail.pass_env, ["TOKEN"]);
         assert_eq!(entry.jail.writable, Jail::default().writable);
         assert!(toml::from_str::<Entry>("command = \"x\"\nsandbox = \"maybe\"").is_err());
+        let ro_net: Entry = toml::from_str("command = \"npx\"\nsandbox = \"read-only\"").unwrap();
+        assert_eq!(ro_net.jail.describe(), "sandboxed, read-only");
     }
 }
