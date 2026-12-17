@@ -21,22 +21,23 @@ The event comes by value and the hook returns what the loop uses next, so a hook
 A turn runs these points in this order:
 
 ```text
-prompt(text)
-  Input            → the text, changed, or dropped
-  TurnStart
-  loop:
-    Step           → instructions and tools for this model call
-    Context        → the messages sent (not persisted)
-    Request        → the final request
-    the model streams its reply
-    ModelError     → Retry | Fail
-    Response       → the reply, then recorded
-    StepEnd        (usage, context size)
-    no tool calls  → leave the loop
-    ToolCall       → Run | Deny | Result, for each call
-    the calls run, in parallel unless a tool is sequential
-    ToolResult     → each result, then recorded
-  TurnEnd          → Done | Continue
+  prompt(text)
+    UnfinishedCalls → Interrupt | Continue(tools), when unanswered calls exist
+    Input            → the text, changed, or dropped
+    TurnStart
+    loop:
+      Step           → instructions and tools for this model call
+      Context        → the messages sent (not persisted)
+      Request        → the final request
+      the model streams its reply
+      ModelError     → Retry | Fail
+      Response       → the reply, then recorded
+      StepEnd        (usage, context size)
+      no tool calls  → leave the loop
+      ToolCall       → Run | Deny | Result | Suspend, for each call
+      the calls run, in parallel unless a tool is sequential
+      ToolResult     → each result, then recorded
+    TurnEnd          → Done | Continue
 ```
 
 | Event | Gets | Returns | With several hooks |
@@ -44,14 +45,15 @@ prompt(text)
 | `SessionStart` | whether the session existed | `()` | all run |
 | `Input` | a user message's text and `kind` (`Prompt`, `Steer`, `HookSteer`, `Continuation`) | `Option<Input>`: `None` drops it; a dropped prompt ends the turn without a model call | chained; `None` stops |
 | `TurnStart` | | `()` | all run |
+| `UnfinishedCalls` | unanswered tool calls and available tools | `UnfinishedDecision`: `Interrupt` or `Continue(tools)` | the first `Continue` wins; default `Interrupt` |
 | `Step` | the instructions and tools for the next model call | `Step` | chained |
 | `Context` | the messages for this call | `Context`: changes apply to this call only | chained |
 | `Request` | the request as it will be sent | `Request` | chained |
 | `ModelError` | the provider's error and the attempt | `Recover::Retry` or `Recover::Fail` | the first `Retry` wins |
 | `Response` | the reply, its usage and stop reason | `Response`, then recorded | chained |
 | `StepEnd` | usage, context tokens, the window | `()` | all run |
-| `ToolCall` | the call and the tool it names | `ToolDecision`: `Run(call)`, `Deny(reason)` or `Result(result)` | chained; `Deny` and `Result` stop |
-| `ToolResult` | the call and its outcome: `Ok(result)`, or `Err(ToolFailure)` when it has no result of its tool's own | `ToolResult`, then recorded | chained |
+| `ToolCall` | the call and the tool it names | `ToolDecision`: `Run(call)`, `Deny(reason)`, `Result(result)` or `Suspend { kind, data }` | chained; `Deny`, `Result` and `Suspend` stop |
+| `ToolResult` | the call, its outcome, and any `state_writes`/`custom` records the tool wrote | `ToolResult`, then recorded | chained |
 | `TurnEnd` | the final reply and the turn's usage | `Next::Done` or `Next::Continue(text)` | the first `Continue` wins |
 | `BeforeCompact` | the compaction plan | `Proceed(plan)`, `Summary(text)` or `Cancel` | chained; `Summary` and `Cancel` stop |
 | `Compacted` | the summary and the token counts | `()` | all run |
@@ -118,7 +120,9 @@ The second argument, `HookCx`, reads the session and asks the loop for changes:
 | `compact(compactor, focus)` | Compacts before the next model call. |
 | `custom(kind, data)` | Records data of the app's own, never sent to the model. |
 | `stop(kind, data)` | Ends the turn at the next safe point, as `Error::Stopped` with the hook's own `kind` and `data`. With `abort()` too, it stops what is running now, and the turn still ends as stopped. The first stop of a turn wins. |
-| `child(agent)` | Starts another agent in a child session ([Agents that start agents](child-agents.md)). |
+| `suspend(kind, data)` | Pauses the turn cleanly at the next safe point as `TurnOutcome::Suspended` with `kind` and `data`. Continue later with `Session::resume()`. |
+| `leaf()`, `last_message_entry()`, `last_branch()`, `entry_count()` | Zero-I/O boundary facts on the current branch without reloading the store. |
+| `child(agent)`, `child_with_id(agent, id)` | Starts (or reopens, with an explicit id) another agent in a child session ([Agents that start agents](child-agents.md)). |
 | `agent()`, `lineage()`, `root()` | The session's agent, and where the session comes from when another one started it. |
 | `env()`, `abort()`, `status()`, `entries()` | The env, the abort signal, the model and context use, the session's entries. |
 | `authorize(what)`, `run(event)` | Asks the hooks whether `what` may happen, or runs the hooks for a hook event of your own ([Asking hooks from a tool](#asking-hooks-from-a-tool)). |
