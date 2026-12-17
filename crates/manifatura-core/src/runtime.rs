@@ -869,7 +869,7 @@ impl Session {
         key: impl Into<String>,
         value: impl serde::Serialize,
     ) -> Result<(), Error> {
-        let value = serde_json::to_value(value).unwrap_or(Value::Null);
+        let value = serde_json::to_value(value).map_err(StoreError::from)?;
         self.record(Record::State {
             key: key.into(),
             value,
@@ -892,9 +892,10 @@ impl Session {
         kind: impl Into<String>,
         data: impl serde::Serialize,
     ) -> Result<(), Error> {
+        let data = serde_json::to_value(data).map_err(StoreError::from)?;
         self.record(Record::Custom {
             kind: kind.into(),
-            data: serde_json::to_value(data).unwrap_or(Value::Null),
+            data,
         })
         .await
     }

@@ -204,3 +204,87 @@ async fn a_scripted_step_that_panics_fails_only_its_own_call() {
     assert_eq!(r.text, "still scripted");
     assert_eq!(p.requests().len(), 2);
 }
+
+#[tokio::test]
+async fn unserializable_state_does_not_silently_erase_existing_keys() {
+    struct BadJson;
+    impl serde::Serialize for BadJson {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("cannot encode"))
+        }
+    }
+
+    let rt = runtime(
+        Arc::new(manifatura_testing::ScriptedProvider::new().text("ok")),
+        Arc::new(MemoryStore::new()),
+    );
+    let session = rt.session(&Agent::new("x"), SessionId::from("bad-json"));
+    session.set_state("keep", "value").await.unwrap();
+
+    assert!(matches!(
+        session.set_state("keep", BadJson).await,
+        Err(manifatura_core::Error::Store(_))
+    ));
+    assert!(matches!(
+        session.append_custom("audit", BadJson).await,
+        Err(manifatura_core::Error::Store(_))
+    ));
+    assert_eq!(
+        session.state::<String>("keep").await.unwrap(),
+        Some("value".into())
+    );
+
+    // A hook serialization failure panics (caught by core) instead of writing Null.
+    let hook_agent = Agent::new("x").on(|e: manifatura_core::hook::Step, cx| async move {
+        cx.set_state("keep", BadJson);
+        e
+    });
+    let hook_session = rt.session(&hook_agent, SessionId::from("bad-json-hook"));
+    hook_session.set_state("keep", "value").await.unwrap();
+    let err = hook_session
+        .prompt("go")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, manifatura_core::Error::Panicked(_)),
+        "got {err:?}"
+    );
+    assert_eq!(
+        hook_session.state::<String>("keep").await.unwrap(),
+        Some("value".into())
+    );
+
+    // A tool serialization failure panics as ToolFailure::Panicked instead of writing Null.
+    let tool_rt = runtime(
+        Arc::new(
+            manifatura_testing::ScriptedProvider::new()
+                .calls(&[("bad_tool", serde_json::json!({}))])
+                .text("after tool"),
+        ),
+        Arc::new(MemoryStore::new()),
+    );
+    let tool = manifatura_core::Tool::new("bad_tool", "fails serialization").run_json(
+        serde_json::json!({"type": "object"}),
+        |_, cx| async move {
+            cx.set_state("keep", BadJson);
+            Ok("unreachable".to_string())
+        },
+    );
+    let tool_agent = Agent::new("x").tool(tool);
+    let tool_session = tool_rt.session(&tool_agent, SessionId::from("bad-json-tool"));
+    tool_session.set_state("keep", "value").await.unwrap();
+    tool_session
+        .prompt("go")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        tool_session.state::<String>("keep").await.unwrap(),
+        Some("value".into())
+    );
+}

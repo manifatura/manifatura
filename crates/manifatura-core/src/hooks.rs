@@ -335,9 +335,16 @@ impl HookCx {
     }
 
     /// Writes session state (`null` removes the key).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `value` fails to serialize to JSON.
     pub fn set_state(&self, key: impl Into<String>, value: impl Serialize) {
-        let v = serde_json::to_value(value).unwrap_or(Value::Null);
-        self.shared.ops.lock().unwrap().writes.push((key.into(), v));
+        let key = key.into();
+        let v = serde_json::to_value(value).unwrap_or_else(|e| {
+            panic!("session state value for `{key}` failed to serialize to JSON: {e}")
+        });
+        self.shared.ops.lock().unwrap().writes.push((key, v));
     }
 
     /// Removes a state key. Applied like [`set_state`](Self::set_state).
@@ -346,14 +353,15 @@ impl HookCx {
     }
 
     /// Records custom data in the session tree. It never enters the context.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `data` fails to serialize to JSON.
     pub fn custom(&self, kind: impl Into<String>, data: impl Serialize) {
-        let v = serde_json::to_value(data).unwrap_or(Value::Null);
-        self.shared
-            .ops
-            .lock()
-            .unwrap()
-            .custom
-            .push((kind.into(), v));
+        let kind = kind.into();
+        let v = serde_json::to_value(data)
+            .unwrap_or_else(|e| panic!("custom record `{kind}` failed to serialize to JSON: {e}"));
+        self.shared.ops.lock().unwrap().custom.push((kind, v));
     }
 
     /// Adds a note the model sees from its next request on.

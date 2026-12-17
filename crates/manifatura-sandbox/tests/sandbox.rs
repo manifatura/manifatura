@@ -196,6 +196,40 @@ async fn the_envs_own_writes_follow_the_same_rules() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn exec_refuses_output_files_outside_writable_roots() {
+    let ws = Ws::new("exec-out");
+    let env = ws.sandbox();
+    let ok_out = env.temp_dir().join("ok-out");
+    let outside_out = ws.outside.join("leak.txt");
+    let err = env
+        .exec(ExecSpec {
+            argv: vec!["/bin/bash".into(), "-c".into(), "echo hi".into()],
+            stdout: outside_out.clone(),
+            stderr: ok_out.clone(),
+            ..Default::default()
+        })
+        .await
+        .err()
+        .expect("stdout outside writable roots must be refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(!outside_out.exists());
+
+    let protected_err = ws.dir.join(".git/leak.txt");
+    let err = env
+        .exec(ExecSpec {
+            argv: vec!["/bin/bash".into(), "-c".into(), "echo hi".into()],
+            stdout: ok_out,
+            stderr: protected_err.clone(),
+            ..Default::default()
+        })
+        .await
+        .err()
+        .expect("stderr inside protected dir must be refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(!protected_err.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn unsandboxed_commands_need_permission() {
     let ws = Ws::new("escalate");
     let script = format!("echo yes > {}/x.txt", ws.outside.display());

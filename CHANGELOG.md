@@ -14,11 +14,30 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 ### manifatura-auth
 
 - `google::ApplicationDefault`, behind the `google` feature (off by default): discovers and refreshes Google Application Default Credentials for Vertex AI projects.
+- `openai::SignIn` and `openai::Login` `Debug` output redacts bearer tokens and OAuth secrets.
+
+### manifatura-core
+
+- `Session::set_state` and `Session::append_custom` return `Err(Error::Store(_))` instead of silently writing `null` when serialization fails; `HookCx` and `ToolCx` `set_state` and `custom` panic on unserializable values (caught by the hook/tool panic boundary) instead of erasing existing state.
+
+### manifatura-mcp
+
+- `McpServer::tools` times out after `ServerConfig::timeout` (or 30 s when unset) instead of waiting indefinitely on a stalled server.
+
+### manifatura-policy
+
+- `Resources::shell` no longer auto-allows commands that redirect output to a file (`>`, `>>`, `&>`, `>|`), while still allowing fd duplication (`2>&1`) and `/dev/null` redirections.
+- Glob matching runs in polynomial time instead of backtracking exponentially on repeated wildcards.
 
 ### manifatura-providers
 
 - `Gemini`, behind the `gemini` feature (off by default): streams Gemini models from the Gemini Developer API (AI Studio) with `Gemini::key`, and registers as `google` in `from_env()` when `GEMINI_API_KEY` is set.
 - `Vertex`, behind the `vertex` feature (off by default): streams Gemini models on Google Vertex AI with a Cloud API key (`Vertex::key`) or refreshable project credentials (`Vertex::project`), signed tool-call replay, thinking levels, and context-limit classification.
+- SSE event buffering is capped at 16 MiB so an unterminated or oversized event fails the stream instead of growing without bound.
+
+### manifatura-sandbox
+
+- `Sandbox::exec` validates `stdout` and `stderr` paths against writable roots and protected directories for all sandboxed commands.
 
 ## 0.12.0
 

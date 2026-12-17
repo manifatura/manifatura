@@ -108,6 +108,26 @@ fn deny_beats_ask_beats_allow_and_every_command_must_be_allowed() {
         "deny sees inside"
     );
     assert_eq!(
+        decide(&p, &cmd("git status > out.txt")),
+        Effect::Ask,
+        "file redirections are not auto-allowed by command rules"
+    );
+    assert_eq!(
+        decide(&p, &cmd("git status 2>&1")),
+        Effect::Allow,
+        "fd duplication is not a file write"
+    );
+    assert_eq!(
+        decide(&p, &cmd("git status > /dev/null")),
+        Effect::Allow,
+        "redirecting to /dev/null is not a file write"
+    );
+    assert_eq!(
+        decide(&p, &cmd("git push --force > out.txt")),
+        Effect::Deny,
+        "deny still sees commands with redirections"
+    );
+    assert_eq!(
         decide(&p, &call("mcp__exa__search", json!({}))),
         Effect::Allow
     );

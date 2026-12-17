@@ -86,6 +86,7 @@ pub struct Sandbox<E> {
 impl<E> std::fmt::Debug for Sandbox<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Sandbox")
+            .field("read_only", &self.read_only)
             .field("writable", &self.writable)
             .field("protected", &self.protected)
             .field("network", &self.network)
@@ -194,7 +195,7 @@ impl<E: Env> Sandbox<E> {
             return denied("its path leaves its directory with `..`");
         };
         if self.read_only {
-            return if resolved.starts_with(self.inner.temp_dir()) {
+            return if resolved.starts_with(&self.writable[1]) {
                 Ok(())
             } else {
                 denied("read-only access")
@@ -273,15 +274,11 @@ impl<E: Env> Env for Sandbox<E> {
     }
 
     async fn exec(&self, mut spec: ExecSpec) -> io::Result<Box<dyn Process>> {
-        if self.read_only {
-            if spec.unsandboxed || spec.tty.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "read-only commands cannot escalate or open a terminal",
-                ));
-            }
-            self.check_write(&spec.stdout)?;
-            self.check_write(&spec.stderr)?;
+        if self.read_only && (spec.unsandboxed || spec.tty.is_some()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only commands cannot escalate or open a terminal",
+            ));
         }
         if spec.unsandboxed {
             if !self.allow_unsandboxed {
@@ -295,6 +292,8 @@ impl<E: Env> Env for Sandbox<E> {
         if spec.argv.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty argv"));
         }
+        self.check_write(&spec.stdout)?;
+        self.check_write(&spec.stderr)?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let settings = Settings {

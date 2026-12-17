@@ -20,7 +20,7 @@ pub(crate) struct Saved {
 }
 
 /// A signed-in account's tokens.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Session {
     pub issuer: String,
     pub subject: String,
@@ -35,6 +35,20 @@ pub(crate) struct Session {
     pub scopes: Vec<String>,
     /// Unix seconds.
     pub saved_at: u64,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("issuer", &self.issuer)
+            .field("subject", &self.subject)
+            .field("email", &self.email)
+            .field("token_type", &self.token_type)
+            .field("expires_at", &self.expires_at)
+            .field("scopes", &self.scopes)
+            .field("saved_at", &self.saved_at)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Session {

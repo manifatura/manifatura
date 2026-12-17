@@ -184,7 +184,6 @@ pub struct SignIn {
     inner: Arc<Inner>,
 }
 
-#[derive(Debug)]
 struct Inner {
     app: String,
     store: Store,
@@ -194,6 +193,19 @@ struct Inner {
     /// already replaced.
     last: Mutex<Option<String>>,
     refreshing: tokio::sync::Mutex<()>,
+}
+
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let has_token = self.last.lock().map(|g| g.is_some()).unwrap_or(false);
+        f.debug_struct("Inner")
+            .field("app", &self.app)
+            .field("store", &self.store)
+            .field("issuer", &self.issuer)
+            .field("api", &self.api)
+            .field("last", &if has_token { "[redacted]" } else { "None" })
+            .finish_non_exhaustive()
+    }
 }
 
 impl SignIn {
@@ -536,7 +548,6 @@ fn scopes(v: &Value) -> Option<Vec<String>> {
 /// A sign-in in progress: open [`url`](Self::url) in the browser, then [`finish`](Self::finish).
 /// When the browser runs on another machine and cannot reach this one, pass the address it ends
 /// on to [`Paste::submit`] instead.
-#[derive(Debug)]
 pub struct Login {
     sign_in: SignIn,
     url: String,
@@ -548,6 +559,16 @@ pub struct Login {
     verifier: String,
     redirect_uri: String,
     client_id: Option<String>,
+}
+
+impl std::fmt::Debug for Login {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Login")
+            .field("sign_in", &self.sign_in)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Login {
@@ -757,5 +778,45 @@ mod tests {
         assert!(s.expires_at > oauth::now() + 3000);
         let s = tokens_into(&json!({"access_token":"a2","scope":"openid email"}), s).unwrap();
         assert!(!s.plan_usage());
+    }
+
+    #[test]
+    fn debug_redacts_tokens_and_oauth_secrets() {
+        let sign_in = SignIn::new("test-app", "/tmp/manifatura-auth-debug-test.json");
+        *sign_in.inner.last.lock().unwrap() = Some("secret-bearer-token-123".into());
+        let sign_in_dbg = format!("{sign_in:?}");
+        assert!(!sign_in_dbg.contains("secret-bearer-token-123"));
+        assert!(sign_in_dbg.contains("[redacted]"));
+
+        let session = Session {
+            issuer: "https://auth.example".into(),
+            subject: "sub-1".into(),
+            email: Some("a@example.com".into()),
+            id_token: "secret-id-token".into(),
+            access_token: "secret-access-token".into(),
+            refresh_token: "secret-refresh-token".into(),
+            token_type: "Bearer".into(),
+            expires_at: 100,
+            scopes: vec![],
+            saved_at: 50,
+        };
+        let session_dbg = format!("{session:?}");
+        assert!(!session_dbg.contains("secret-id-token"));
+        assert!(!session_dbg.contains("secret-access-token"));
+        assert!(!session_dbg.contains("secret-refresh-token"));
+    }
+
+    #[tokio::test]
+    async fn login_debug_redacts_pkce_and_state() {
+        let dir = std::env::temp_dir().join(format!("mf-auth-dbg-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("creds.json");
+        let sign_in = SignIn::new("test-app", &path);
+        let login = sign_in.login().await.unwrap();
+        let dbg = format!("{login:?}");
+        assert!(!dbg.contains(&login.verifier));
+        assert!(!dbg.contains(&login.state));
+        assert!(!dbg.contains(&login.nonce));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
