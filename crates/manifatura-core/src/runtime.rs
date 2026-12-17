@@ -27,7 +27,7 @@ use crate::record::{
 };
 use crate::turn::{self, TurnInput, TurnJob};
 use crate::types::{
-    Effort, ErrorKind, Message, ModelRequest, Response, StreamEvent, ToolSpec, Usage,
+    Effort, ErrorKind, Message, ModelRequest, Response, Role, StreamEvent, ToolSpec, Usage,
 };
 use crate::watch::InFlight;
 
@@ -285,6 +285,17 @@ fn open(rt: &Arc<RtInner>, agent: &Agent, id: SessionId, lineage: Option<Lineage
             link: None,
         };
     }
+    start(&mut sessions, rt, agent, id, lineage, None)
+}
+
+fn start(
+    sessions: &mut HashMap<SessionId, LiveRef>,
+    rt: &Arc<RtInner>,
+    agent: &Agent,
+    id: SessionId,
+    lineage: Option<Lineage>,
+    fork: Option<Vec<Entry>>,
+) -> Session {
     let hooks = rt.hooks.clone().and(agent.hooks.clone());
     let shared = Arc::new(Shared {
         status: Mutex::default(),
@@ -301,6 +312,7 @@ fn open(rt: &Arc<RtInner>, agent: &Agent, id: SessionId, lineage: Option<Lineage
         ops: Mutex::default(),
         stale: AtomicBool::new(false),
         new_lineage: lineage,
+        fork: Mutex::new(fork.map(Arc::new)),
         lineage: OnceLock::new(),
         claimed: AtomicBool::new(false),
         header: Mutex::new(None),
@@ -417,6 +429,8 @@ pub(crate) struct Shared {
     stale: AtomicBool,
     /// For a new child, what its header will say.
     new_lineage: Option<Lineage>,
+    /// Initial log for a fork. Concurrent opens must wait for the same initialization.
+    fork: Mutex<Option<Arc<Vec<Entry>>>>,
     /// Where the session comes from, as its header says; set once it is loaded.
     lineage: OnceLock<Option<Lineage>>,
     /// Whether the store granted this session's claim, to release when it closes.
@@ -548,8 +562,23 @@ impl Shared {
             .init
             .get_or_init(|| async {
                 let store = &self.rt.store;
-                let mut entries = store.load(&self.id).await?;
-                if !entries.is_empty() {
+                let fork = self.fork.lock().unwrap().clone();
+                let mut entries = if let Some(entries) = fork {
+                    store.claim(&self.id).await?;
+                    self.claimed.store(true, Ordering::SeqCst);
+                    if !store.load(&self.id).await?.is_empty() {
+                        return Err(StoreError::conflict(format!("session {} exists", self.id)));
+                    }
+                    if let Err(e) = store.append(&self.id, &entries).await {
+                        let _ = store.delete(&self.id).await;
+                        return Err(e);
+                    }
+                    self.fork.lock().unwrap().take();
+                    Arc::unwrap_or_clone(entries)
+                } else {
+                    store.load(&self.id).await?
+                };
+                if !entries.is_empty() && !self.claimed.load(Ordering::SeqCst) {
                     store.claim(&self.id).await?;
                     self.claimed.store(true, Ordering::SeqCst);
                     // Read again under the claim: another process may have written meanwhile.
@@ -748,6 +777,11 @@ enum Job {
         leaf: Option<String>,
         done: oneshot::Sender<Result<(), Error>>,
     },
+    Fork {
+        message_id: String,
+        id: SessionId,
+        done: oneshot::Sender<Result<Session, Error>>,
+    },
     Record {
         record: Record,
         done: oneshot::Sender<Result<(), Error>>,
@@ -926,6 +960,31 @@ impl Session {
         let (done, rx) = oneshot::channel();
         self.tx
             .send(Job::Branch { leaf: entry, done })
+            .map_err(|_| Error::Closed(None))?;
+        rx.await.unwrap_or(Err(Error::Closed(None)))
+    }
+
+    /// Starts an independent session just before the user message with entry id `message_id`.
+    /// The fork keeps the same agent and current model settings, but not the label or lineage.
+    /// It copies only the message's ancestors, even on a different branch. Neither session
+    /// sends a prompt. `id` must be unused, both in this runtime and in the store.
+    ///
+    /// ```no_run
+    /// # use manifatura_core::{Session, SessionId, Error};
+    /// # async fn example(session: &Session, message_id: String, id: SessionId) -> Result<(), Error> {
+    /// let fork = session.fork(message_id, id).await?;
+    /// fork.prompt("Try a different approach").await?.wait().await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn fork(&self, message_id: String, id: SessionId) -> Result<Session, Error> {
+        self.shared.init().await?;
+        let (done, rx) = oneshot::channel();
+        self.tx
+            .send(Job::Fork {
+                message_id,
+                id,
+                done,
+            })
             .map_err(|_| Error::Closed(None))?;
         rx.await.unwrap_or(Err(Error::Closed(None)))
     }
@@ -1342,6 +1401,13 @@ async fn worker(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Job>) {
             Job::Branch { leaf, done } => {
                 let _ = done.send(branch(&shared, live, leaf).await);
             }
+            Job::Fork {
+                message_id,
+                id,
+                done,
+            } => {
+                let _ = done.send(fork(&shared, message_id, id).await);
+            }
             Job::Snapshot { done } => {
                 let _ = done.send(Ok(Snapshot {
                     messages: live.messages.clone(),
@@ -1396,6 +1462,53 @@ async fn record_one(shared: &Arc<Shared>, live: &mut Live, record: Record) -> Re
     Ok(())
 }
 
+async fn fork(shared: &Shared, message_id: String, id: SessionId) -> Result<Session, Error> {
+    let rt = &shared.rt;
+    let entries = rt.store.load(&shared.id).await?;
+    let Some(target) = entries.iter().find(|e| e.id == message_id) else {
+        return Err(Error::NoEntry(message_id));
+    };
+    if !matches!(&target.record, Record::Message { message } if message.role == Role::User) {
+        return Err(Error::NotUserMessage(message_id));
+    }
+    let path = crate::context::path_to(&entries, target.parent_id.as_deref());
+    let mut ancestors = path.into_iter().peekable();
+    let header = Entry::new(
+        None,
+        Record::Header {
+            v: RECORD_VERSION,
+            agent: shared.agent.name.clone(),
+            lineage: None,
+        },
+    );
+    let old_header = entries.first().map(|e| &e.id);
+    let mut log = vec![header];
+    // Keep model changes in log order so effort changes stay next to the same messages.
+    for e in &entries {
+        if ancestors.next_if(|a| a.id == e.id).is_some() {
+            if !matches!(e.record, Record::Header { .. }) {
+                let mut copy = e.clone();
+                if copy.parent_id.as_ref() == old_header {
+                    copy.parent_id = Some(log[0].id.clone());
+                }
+                log.push(copy);
+            }
+        } else if matches!(e.record, Record::ModelChange { .. }) {
+            log.push(e.clone());
+        }
+    }
+    let session = {
+        let mut sessions = rt.sessions.lock().unwrap();
+        sessions.retain(|_, r| r.shared.strong_count() > 0);
+        if sessions.contains_key(&id) {
+            return Err(StoreError::conflict(format!("session {id} exists")).into());
+        }
+        start(&mut sessions, rt, &shared.agent, id, None, Some(log))
+    };
+    session.shared.init().await?;
+    Ok(session)
+}
+
 /// Moves the session to `leaf`, recorded so that reopening it goes on from there too.
 async fn branch(shared: &Arc<Shared>, live: &mut Live, leaf: Option<String>) -> Result<(), Error> {
     let mut entries = shared.rt.store.load(&shared.id).await?;
@@ -1439,6 +1552,9 @@ impl Job {
                 let _ = done.send(Err(e));
             }
             Job::Branch { done, .. } | Job::Record { done, .. } => {
+                let _ = done.send(Err(e));
+            }
+            Job::Fork { done, .. } => {
                 let _ = done.send(Err(e));
             }
             Job::Snapshot { done } => {

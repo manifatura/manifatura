@@ -685,6 +685,112 @@ async fn branch_continues_from_an_earlier_entry() {
     assert!(s.branch(Some("nope".into())).await.is_err());
 }
 
+fn message_id(entries: &[Entry], text: &str) -> String {
+    entries
+        .iter()
+        .find(|e| matches!(&e.record, Record::Message { message } if message.text() == text))
+        .unwrap()
+        .id
+        .clone()
+}
+
+#[tokio::test]
+async fn fork_copies_only_the_ancestry_before_the_user_message() {
+    let store = mem();
+    let p = ScriptedProvider::new().text("r1").text("r2").text("r3");
+    let rt = runtime(&p, store.clone());
+    let agent = Agent::new("x");
+    let s = rt.session(&agent, SessionId::new());
+    s.prompt("a").await.unwrap().wait().await.unwrap();
+    s.prompt("b").await.unwrap().wait().await.unwrap();
+    s.branch(None).await.unwrap();
+    s.set_model("b/two").await.unwrap();
+    s.set_label("original").await.unwrap();
+    let original = s.entries().await.unwrap();
+    let id = SessionId::new();
+    let fork = s
+        .fork(message_id(&original, "b"), id.clone())
+        .await
+        .unwrap();
+    assert_eq!(fork.id(), &id);
+    assert_eq!(texts(&fork.history().await.unwrap()), ["a", "r1"]);
+    assert_eq!(fork.status().model.as_deref(), Some("b/two"));
+    let log = fork.entries().await.unwrap();
+    assert!(!kinds(&log).contains(&"branch"));
+    assert!(!kinds(&log).contains(&"label"));
+    assert_eq!(p.requests().len(), 2);
+    fork.prompt("c").await.unwrap().wait().await.unwrap();
+    assert_eq!(texts(&p.requests()[2].messages), ["a", "r1", "c"]);
+    assert_eq!(s.entries().await.unwrap(), original);
+    assert!(s.history().await.unwrap().is_empty());
+    assert_consistent(&fork, store, &agent).await;
+}
+
+#[tokio::test]
+async fn fork_at_first_user_message_starts_an_independent_root() {
+    let rt = runtime(&ScriptedProvider::new().text("reply"), mem());
+    let agent = Agent::new("x");
+    let parent = rt.session(&agent, SessionId::new());
+    let child = parent.child(&agent, SessionId::new()).await.unwrap();
+    child.prompt("a").await.unwrap().wait().await.unwrap();
+    let first = message_id(&child.entries().await.unwrap(), "a");
+    let fork = child.fork(first, SessionId::new()).await.unwrap();
+    assert_eq!(kinds(&fork.entries().await.unwrap()), ["header"]);
+    assert!(fork.lineage().await.unwrap().is_none());
+    assert!(fork.history().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn fork_rejects_invalid_messages_and_occupied_ids() {
+    let store = mem();
+    let rt = runtime(&ScriptedProvider::new().text("reply"), store.clone());
+    let agent = Agent::new("x");
+    let s = rt.session(&agent, SessionId::new());
+    s.prompt("a").await.unwrap().wait().await.unwrap();
+    let log = s.entries().await.unwrap();
+    let id = SessionId::new();
+    assert!(matches!(
+        s.fork("missing".into(), id.clone()).await,
+        Err(Error::NoEntry(_))
+    ));
+    assert!(matches!(
+        s.fork(message_id(&log, "reply"), id.clone()).await,
+        Err(Error::NotUserMessage(_))
+    ));
+    assert!(store.load(&id).await.unwrap().is_empty());
+    let open = rt.session(&agent, SessionId::new());
+    store.append(&id, &log).await.unwrap();
+    for dest in [open.id(), s.id(), &id] {
+        assert!(matches!(
+            s.fork(message_id(&log, "a"), dest.clone()).await,
+            Err(Error::Store(e)) if e.is_conflict()
+        ));
+    }
+    assert_eq!(store.load(&id).await.unwrap(), log);
+}
+
+#[tokio::test]
+async fn fork_cleans_up_a_partial_write_and_leaves_the_source_usable() {
+    let store = Arc::new(FailingStore::new(MemoryStore::new()));
+    let rt = runtime(
+        &ScriptedProvider::new().text("r1").text("r2"),
+        store.clone(),
+    );
+    let s = rt.session(&Agent::new("x"), SessionId::new());
+    s.prompt("a").await.unwrap().wait().await.unwrap();
+    s.prompt("b").await.unwrap().wait().await.unwrap();
+    let log = s.entries().await.unwrap();
+    let id = SessionId::new();
+    store.fail_next_append(2, 1);
+    assert!(matches!(
+        s.fork(message_id(&log, "b"), id.clone()).await,
+        Err(Error::Store(_))
+    ));
+    assert!(store.load(&id).await.unwrap().is_empty());
+    assert_eq!(s.entries().await.unwrap(), log);
+    s.set_label("still open").await.unwrap();
+}
+
 /// Every tree entry's parent is stored, and a new runtime over the store sees what `s` sees.
 async fn assert_consistent(s: &Session, store: Arc<dyn Store>, agent: &Agent) {
     let entries = store.load(s.id()).await.unwrap();

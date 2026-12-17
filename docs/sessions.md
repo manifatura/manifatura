@@ -163,6 +163,15 @@ A session can start another agent in a session of its own, a child: the app with
 
 `Session::path` is the current branch, from the first entry to the one the next message follows. To go back to before a message, branch to that message's parent: `session.branch(entry.parent_id.clone())`.
 
+To try a different prompt without moving the original session, fork at a user message. Pass the message's entry id (not its parent's) and an unused session id of your choice:
+
+```rust
+let fork = session.fork(message_id, new_session_id).await?;
+fork.prompt("Try a different approach.").await?.wait().await?;
+```
+
+The fork copies the history **before** that message, even if the message is on another branch. Forking at the first user message gives you an empty conversation. The fork uses the same agent and current model and reasoning settings but has its own history, no label and no parent session. It does not send the selected message or change files.
+
 The files can go back too. With the `snapshots` feature (the `manifatura-snapshots` crate), a hook snapshots the working directory as each turn starts, as a git tree in a repository of its own (never the project's `.git`; what `.gitignore` leaves out is left out), and records it in the session:
 
 ```rust
