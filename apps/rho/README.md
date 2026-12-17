@@ -284,7 +284,7 @@ Tab and Shift-Tab to the next or previous provider, ←→ change the effort, En
 Ctrl-B (or `/sidebar`) toggles the full-height sidebar. At 100 columns or wider, it sits beside the transcript and composer.
 On narrower terminals, it overlays their right edge without rewrapping the transcript. Scroll the sidebar with
 Shift-PgUp/PgDn or, with mouse support on, the wheel over the pane. PgUp/PgDn still scroll the transcript.
-The sidebar shows the session’s model, effort and context, every plan step, changed file, background command, subagent,
+The sidebar shows the session’s model, effort and context, every background command, subagent,
 MCP server and skill. Set `sidebar = true` to start with it open.
 
 `/theme <name>` switches the colours and saves the choice; lines already in the scrollback keep theirs.

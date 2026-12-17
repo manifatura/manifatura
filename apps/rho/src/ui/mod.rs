@@ -3812,7 +3812,8 @@ mod tests {
         app.sidebar = true;
         for width in [99, 100] {
             let screen = draw(&mut app, width);
-            for text in ["SESSION", "gpt-test · high", "25%", "PLAN 1/2", "● Fix"] {
+            assert!(!screen.contains("PLAN 1/2"));
+            for text in ["SESSION", "gpt-test · high", "25%"] {
                 assert!(screen.contains(text), "{text}: {screen}");
             }
         }

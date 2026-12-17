@@ -1489,11 +1489,13 @@ impl View {
     }
 
     /// The latest plan's steps and their status.
+    #[cfg(test)]
     pub(crate) fn plan(&self) -> &[plan::Step] {
         &self.plan
     }
 
     /// The files changed in the session, with lines added and removed.
+    #[cfg(test)]
     pub(crate) fn changes(&self) -> &BTreeMap<String, (usize, usize)> {
         &self.changes
     }

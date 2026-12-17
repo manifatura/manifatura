@@ -723,7 +723,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sidebar_scroll_reaches_wrapped_files_without_scrolling_the_transcript() {
+    async fn sidebar_scroll_reaches_wrapped_model_without_scrolling_the_transcript() {
         let mut app = super::super::tests::loading_app();
         let changes = (0..12)
             .map(|i| {
@@ -743,6 +743,12 @@ mod tests {
             sent: crate::ui::tool_result("done", false),
             duration_ms: 0,
         });
+        assert!(
+            !app.sidebar_lines()
+                .iter()
+                .any(|l| l.to_string() == "CHANGES")
+        );
+        app.model = format!("{}last-model", "provider/".repeat(60));
         for i in 0..40 {
             app.view.push(Item::User(format!("message {i}")));
         }
@@ -774,7 +780,7 @@ mod tests {
         let last_row: String = (app.sidebar_area.x..app.sidebar_area.right())
             .map(|x| term.backend().buffer()[(x, 11)].symbol())
             .collect();
-        assert!(last_row.contains("file-11.rs +1 −0"), "{last_row}");
+        assert!(last_row.contains("high"), "{last_row}");
         assert!(app.transcript.top.is_none());
         let top = app.sidebar_top;
         app.input(Input::Key(KeyEvent::from(KeyCode::PageUp))).await;

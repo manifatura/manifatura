@@ -138,7 +138,7 @@ pub(super) const COMMANDS: &[Command] = &[
     Command::new(
         "/sidebar",
         "",
-        "show or hide the sidebar: plan, changes, tasks, servers (Ctrl-B)",
+        "show or hide the sidebar: session, tasks, servers, skills (Ctrl-B)",
         Needs::Nothing,
     ),
     Command::new(

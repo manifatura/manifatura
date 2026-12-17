@@ -130,32 +130,6 @@ impl App {
             Some((used, None)) => out.push(Line::styled(format!("{} used", tokens(used)), dim())),
             None => {}
         }
-        let view = self.main_view_ref();
-        let plan = view.plan();
-        if !plan.is_empty() {
-            let done = plan
-                .iter()
-                .filter(|step| step.status == super::view::plan::Status::Completed)
-                .count();
-            out.push(Line::default());
-            out.push(heading(format!("PLAN {done}/{}", plan.len())));
-            for step in plan {
-                let (text, style) = step.row();
-                out.push(Line::styled(text, style));
-            }
-        }
-        let changes = view.changes();
-        if !changes.is_empty() {
-            out.push(Line::default());
-            out.push(heading("CHANGES".into()));
-            for (file, (added, removed)) in changes.iter() {
-                out.push(Line::from(vec![
-                    Span::raw(file.to_owned()),
-                    Span::styled(format!(" +{added}"), ok()),
-                    Span::styled(format!(" −{removed}"), error()),
-                ]));
-            }
-        }
         let tasks = self.task_list();
         if !tasks.is_empty() {
             out.push(Line::default());
