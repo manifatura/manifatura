@@ -142,6 +142,18 @@ An effort changed mid-session goes as a per-message effort, a `role: "system"` m
 
 `Provider::models` lists the API's `/v1/models`, with the efforts `model_info` knows of each. The API requires an output limit: a request with none asks for the most the model can write (its `max_output`), and when that is unknown too, the call fails before it is sent, with `ErrorKind::InvalidRequest`. `Anthropic::header` adds a header to every request, such as `anthropic-beta`, and `Anthropic::base_url` points it at a proxy. When the model declines to answer (`refusal`), the call ends with `StopReason::Error`, kind `Other`.
 
+## Google Vertex AI
+
+Enable `providers-vertex` for Gemini with a Vertex express mode key. Register it explicitly:
+
+```rust
+use manifatura::providers::{Models, Vertex};
+let vertex = Vertex::key(std::env::var("GOOGLE_CLOUD_API_KEY").unwrap());
+let models = Models::new().with("google-vertex", vertex);
+```
+
+For a project, enable `auth-google` and use `Vertex::project("my-project", "global", manifatura::auth::google::ApplicationDefault::default())` instead. It returns a `Result` and accepts a region in place of `global`. The Google SDK discovers and refreshes credentials on demand. The model list is local: check availability in your project and location. Gemini signatures travel with the session as opaque native state.
+
 ## Errors
 
 A failed model call reaches a `ModelError` hook, then, if no hook retries it, fails the turn with `Error::Model`. Its `kind` says what happened: `ContextOverflow`, `Auth`, `RateLimited`, `Server`, `Network`, `InvalidRequest`, `OutputLimit` or `Other`. `OutputLimit` is a reply that reached the output token limit in the middle of a tool call: the call is incomplete, so nothing of the reply runs or is recorded, and a hook may raise `max_tokens` in a `Request` hook and retry. A reply cut off in its text finishes the turn as it is. The providers send each request once and retry nothing: whether to try again is the app's, in a hook. They wait as long as it takes, too, unless the app sets a limit: `connect_timeout` and `read_timeout` on a provider (`connect_timeout_ms` and `read_timeout_ms` in its config), where a read timeout ends a stream that stalls but not one that keeps arriving. Without them, a stalled call waits until the turn is aborted. A retry is a model call like any other: it goes through the `Step` hooks again, so `kit::max_steps` counts it, and a hook that always retries ends at that limit. When the provider asked for a wait (`retry-after`), the error carries it as `retry_after`:

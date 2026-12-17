@@ -157,6 +157,158 @@ async fn collect(p: &dyn Provider, req: ModelRequest) -> (Vec<StreamEvent>, Resp
     panic!("stream ended without Done");
 }
 
+#[cfg(feature = "vertex")]
+#[tokio::test]
+async fn vertex_key_and_signed_parallel_calls_round_trip() {
+    let parts = json!([
+        {"text":"plan","thought":true,"thoughtSignature":"a"},
+        {"text":"checking","thoughtSignature":"b"},
+        {"functionCall":{"name":"lookup","args":{"id":1}},"thoughtSignature":"c"},
+        {"functionCall":{"name":"lookup","args":{"id":2}}}
+    ]);
+    let event = json!({"candidates":[{"content":{"parts":parts},"finishReason":"STOP"}],
+        "usageMetadata":{"promptTokenCount":17,"cachedContentTokenCount":5,"thoughtsTokenCount":7,"candidatesTokenCount":8}});
+    let (mock, url) = Mock::start(vec![
+        sse(vec!["dat".into(), format!("a: {event}\n\n")]),
+        sse(vec![]),
+    ])
+    .await;
+    let p = manifatura_providers::Vertex::key("secret").base_url(url);
+    let mut req = request();
+    req.model = "gemini-3-flash-preview".into();
+    req.reasoning = Some(Effort::High);
+    let (_, r) = collect(&p, req.clone()).await;
+    assert_eq!(r.stop, StopReason::ToolUse);
+    assert_eq!(
+        (r.usage.input, r.usage.cache_read, r.usage.output),
+        (12, 5, 15)
+    );
+    let calls = r.message.tool_calls();
+    assert_ne!(calls[0].id, calls[1].id);
+    req.messages
+        .push(serde_json::from_value(serde_json::to_value(r.message).unwrap()).unwrap());
+    req.messages.push(Message::new(
+        Role::Tool,
+        calls
+            .into_iter()
+            .map(|c| Content::ToolResult {
+                call_id: c.id,
+                output: "ok".into(),
+                is_error: false,
+            })
+            .collect(),
+    ));
+    let (_, r) = collect(&p, req).await;
+    assert!(matches!(
+        r.stop,
+        StopReason::Error(ProviderError {
+            kind: ErrorKind::Network,
+            ..
+        })
+    ));
+    let (head, body) = &mock.requests()[1];
+    assert!(head.starts_with(
+        "POST /publishers/google/models/gemini-3-flash-preview:streamGenerateContent?alt=sse "
+    ));
+    assert!(head.contains("x-goog-api-key: secret"));
+    assert_eq!(
+        body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "HIGH"
+    );
+    assert_eq!(body["contents"][4]["parts"], parts);
+    assert_eq!(
+        body["contents"][5]["parts"][1]["functionResponse"]["name"],
+        "lookup"
+    );
+}
+
+#[cfg(feature = "vertex")]
+#[tokio::test]
+async fn vertex_gemini_four_uses_levels_not_budgets() {
+    let (mock, url) = Mock::start(vec![sse(vec![])]).await;
+    let p = manifatura_providers::Vertex::key("secret").base_url(url);
+    let models = p.models().await.unwrap();
+    for (id, extra) in [
+        ("gemini-4-neon", true),
+        ("gemini-4-hydrogen", true),
+        ("gemini-4-carbon", false),
+        ("gemini-4-argon", false),
+    ] {
+        let model = models.iter().find(|m| m.id == id).unwrap();
+        assert!(model.reasoning.accepts(Effort::High));
+        assert_eq!(model.reasoning.accepts(Effort::XHigh), extra);
+    }
+    assert!(p.model_info("gemini-3.1-pro-preview-customtools").is_some());
+    assert!(p.model_info("gemini-2.5-flash-image").is_none());
+    let mut req = request();
+    req.model = "gemini-4-neon".into();
+    req.reasoning = Some(Effort::XHigh);
+    collect(&p, req).await;
+    assert_eq!(
+        mock.requests()[0].1["generationConfig"]["thinkingConfig"],
+        json!({"includeThoughts":true,"thinkingLevel":"XHIGH"})
+    );
+}
+
+#[cfg(feature = "vertex")]
+#[tokio::test]
+async fn vertex_input_limit_triggers_context_recovery() {
+    let error = json!({"error":{"code":400,"message":"The input token count (101) exceeds the maximum number of tokens allowed (100)."}});
+    let (_, url) = Mock::start(vec![Canned {
+        status: 400,
+        ..sse(vec![error.to_string()])
+    }])
+    .await;
+    let (_, r) = collect(
+        &manifatura_providers::Vertex::key("secret").base_url(url),
+        request(),
+    )
+    .await;
+    assert!(matches!(
+        r.stop,
+        StopReason::Error(ProviderError {
+            kind: ErrorKind::ContextOverflow,
+            ..
+        })
+    ));
+}
+
+#[cfg(feature = "vertex")]
+#[tokio::test]
+async fn vertex_refreshes_project_credentials_after_401() {
+    use manifatura_providers::vertex::{BearerFuture, Credentials, Vertex};
+    struct Tokens;
+    impl Credentials for Tokens {
+        fn bearer(&self, refused: bool) -> BearerFuture<'_> {
+            Box::pin(async move { Ok(if refused { "new" } else { "old" }.into()) })
+        }
+    }
+    assert!(Vertex::project("project", "other.host/", Tokens).is_err());
+    let event = json!({"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]});
+    let (mock, url) = Mock::start(vec![
+        Canned {
+            status: 401,
+            ..sse(vec![])
+        },
+        sse(vec![format!("data: {event}\n\n")]),
+    ])
+    .await;
+    let p = Vertex::project("project", "global", Tokens)
+        .unwrap()
+        .base_url(url);
+    let (_, r) = collect(&p, request()).await;
+    assert_eq!(r.message.text(), "ok");
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0]
+            .0
+            .starts_with("POST /projects/project/locations/global/publishers/google/models/m:")
+    );
+    assert!(requests[0].0.contains("authorization: Bearer old"));
+    assert!(requests[1].0.contains("authorization: Bearer new"));
+}
+
 #[tokio::test]
 async fn openai_streams_text_and_split_tool_calls() {
     let d = |v: Value| format!("data: {v}\n\n");

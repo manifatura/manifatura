@@ -12,6 +12,8 @@
 //! | `providers-openai` (default) | [`providers`]: OpenAI, OpenRouter, llama.cpp and other OpenAI-compatible servers (Chat Completions) |
 //! | `providers-responses` | [`providers::responses`]: OpenAI's Responses API, with pluggable credentials |
 //! | `providers-anthropic` | [`providers::anthropic`]: Anthropic's Messages API, with prompt caching |
+//! | `providers-vertex` | `providers::Vertex`: Gemini on Google Vertex AI |
+//! | `auth-google` | `auth::google::ApplicationDefault`: Google Cloud credentials for Vertex |
 //! | `store-jsonl` (default) | [`store`] |
 //! | `tools` (default) | [`tools`]: file tools, managed shell commands and [`tools::Local`], the env on this machine |
 //! | `skills` (default) | [`skills`]: [Agent Skills](https://agentskills.io), a catalog for the prompt and a `skill` tool |
@@ -38,7 +40,8 @@ pub use manifatura_kit as kit;
 #[cfg(any(
     feature = "providers-openai",
     feature = "providers-responses",
-    feature = "providers-anthropic"
+    feature = "providers-anthropic",
+    feature = "providers-vertex"
 ))]
 pub use manifatura_providers as providers;
 

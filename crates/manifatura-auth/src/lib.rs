@@ -8,4 +8,6 @@
 #![warn(missing_debug_implementations, missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+#[cfg(feature = "google")]
+pub mod google;
 pub mod openai;
