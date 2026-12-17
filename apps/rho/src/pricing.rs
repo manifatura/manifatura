@@ -60,6 +60,7 @@ struct Facts<'a> {
     /// Its input tokens: fresh, read from the cache and written to it.
     context: u64,
     tier: Option<&'a str>,
+    date: chrono::NaiveDate,
 }
 
 /// models.dev's prices, by `provider/model`.
@@ -110,11 +111,16 @@ impl Catalog {
     /// What `call` cost in picodollars, by these prices; `None` when the model is not listed or a price it needs is
     /// missing or unreadable.
     fn price(&self, call: &ModelCall) -> Option<u64> {
+        self.price_on(call, chrono::Utc::now().date_naive())
+    }
+
+    fn price_on(&self, call: &ModelCall, date: chrono::NaiveDate) -> Option<u64> {
         let prices = self.prices.get(&call.model)?;
         let u = &call.usage;
         let facts = Facts {
             context: u.input + u.cache_read + u.cache_write,
             tier: u.tier.as_deref(),
+            date,
         };
         let input = prices.input.applied(&facts)?;
         let output = prices.output.applied(&facts)?;
@@ -244,6 +250,21 @@ fn holds(when: &Value, facts: &Facts) -> Option<bool> {
             "any" => all(test, facts, false)?,
             "not" => !holds(test, facts)?,
             "context" => compare(test, &Value::from(facts.context))?,
+            "date" => {
+                let mut matches = true;
+                for (op, bound) in test.as_object()? {
+                    let date = bound.as_str()?.parse::<chrono::NaiveDate>().ok()?;
+                    matches &= match op.as_str() {
+                        "gt" => facts.date > date,
+                        "gte" => facts.date >= date,
+                        "lt" => facts.date < date,
+                        "lte" => facts.date <= date,
+                        "equals" => facts.date == date,
+                        _ => return None,
+                    };
+                }
+                matches
+            }
             "service_tier" | "serviceTier" => {
                 compare(test, &facts.tier.map_or(Value::Null, Value::from))?
             }
@@ -332,9 +353,20 @@ struct Inner {
 pub(crate) struct Spend {
     pub(crate) picodollars: u64,
     pub(crate) unknown: u32,
+    pub(crate) calls: u64,
+    pub(crate) cached: u64,
+    pub(crate) cache_read: u64,
 }
 
 impl Spend {
+    fn record_call(&mut self, call: &ModelCall) {
+        self.calls += 1;
+        if call.usage.cache_read > 0 {
+            self.cached += 1;
+            self.cache_read += call.usage.cache_read;
+        }
+    }
+
     fn add(&mut self, cost: Option<u64>) {
         match cost {
             Some(pico) => self.picodollars += pico,
@@ -344,8 +376,8 @@ impl Spend {
 
     /// `$0.42`, with `+` when some calls could not be priced; `None` when there is nothing to show.
     pub(crate) fn label(&self) -> Option<String> {
-        if self.picodollars == 0 && self.unknown == 0 {
-            return None;
+        if self.picodollars == 0 {
+            return (self.unknown > 0).then(|| "$?".into());
         }
         let more = if self.unknown > 0 { "+" } else { "" };
         Some(format!("{}{more}", dollars(self.picodollars)))
@@ -438,6 +470,11 @@ impl Pricing {
     pub(crate) fn recount(&self, root: &SessionId, sessions: &[Vec<Entry>]) {
         let mut spend = Spend::default();
         for entries in sessions {
+            for entry in entries {
+                if let Record::ModelCall { call } = &entry.record {
+                    spend.record_call(call);
+                }
+            }
             for cost in saved(entries) {
                 spend.add(cost);
             }
@@ -463,14 +500,10 @@ impl Pricing {
                 let root = cx
                     .lineage()
                     .map_or_else(|| cx.session_id().clone(), |l| l.root.clone());
-                pricing
-                    .0
-                    .spend
-                    .lock()
-                    .unwrap()
-                    .entry(root)
-                    .or_default()
-                    .add(cost);
+                let mut sessions = pricing.0.spend.lock().unwrap();
+                let spend = sessions.entry(root).or_default();
+                spend.record_call(&call);
+                spend.add(cost);
             }
         })
     }
@@ -566,6 +599,28 @@ mod tests {
         );
         assert!(!catalog.prices.contains_key("google/gemini-4-neon"));
         assert!(catalog.prices.contains_key("google-vertex/gemini-4-neon"));
+    }
+
+    #[test]
+    fn neon_prices_cached_input_before_and_after_the_write_rate_starts() {
+        let catalog = Catalog::parse(
+            r#"{"google":{"models":{"gemini-4-neon":{"cost":{"text":{
+            "input":{"price":3,"cache":{"read":0.15},"overrides":[{
+                "when":{"date":{"gte":"2027-01-12"},"not":{"batch":{"equals":true}}},
+                "price":3,"cache":{"read":0.15,"write":3.75}
+            }]},
+            "output":{"price":15}
+        }}}}}}"#,
+        )
+        .unwrap();
+        let mut neon = call("google/gemini-4-neon", usage(2303, 53));
+        neon.usage.cache_read = 84116;
+        let start = "2027-01-12".parse::<chrono::NaiveDate>().unwrap();
+        let before = start.pred_opt().unwrap();
+        assert_eq!(catalog.price_on(&neon, before), Some(20_321_400_000));
+        neon.usage.cache_write = 1;
+        assert_eq!(catalog.price_on(&neon, before), None);
+        assert_eq!(catalog.price_on(&neon, start), Some(20_325_150_000));
     }
 
     const CATALOG: &str = r#"{
@@ -704,6 +759,9 @@ mod tests {
     fn spend_shows_dollars_and_marks_what_is_unknown() {
         let mut spend = Spend::default();
         assert_eq!(spend.label(), None);
+        spend.add(None);
+        assert_eq!(spend.label().as_deref(), Some("$?"));
+        let mut spend = Spend::default();
         spend.add(Some(420_000_000_000));
         assert_eq!(spend.label().as_deref(), Some("$0.420"));
         spend.add(None);

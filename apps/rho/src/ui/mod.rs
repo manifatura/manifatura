@@ -63,7 +63,7 @@ use self::rewind::{Restore, Rewind, rewind_points};
 use self::screen::Transcript;
 use self::skills::SkillsPicker;
 use self::tasks::{Action, Child, Tasks};
-use self::view::{Activity, Item, Level, View, agent_message, dim, tokens, typed};
+use self::view::{Activity, Item, Level, View, agent_message, dim, typed};
 use crate::agent::{
     ChatOptions, Prepared, ago, default_effort, effort_label, efforts, fit_effort, parse_effort,
     recent_sessions,
@@ -2024,17 +2024,24 @@ impl App {
             Some((used, Some(window))) => rows.push((
                 "context".into(),
                 format!(
-                    "{}% · {} of {}",
-                    used * 100 / u64::from(window).max(1),
-                    tokens(used),
-                    tokens(window.into())
+                    "{:.2}% · {used} of {window}",
+                    used as f64 * 100.0 / f64::from(window.max(1))
                 ),
             )),
-            Some((used, None)) => rows.push(("context".into(), tokens(used))),
+            Some((used, None)) => rows.push(("context".into(), used.to_string())),
             None => {}
         }
         if let Some(ready) = &self.ready {
             let spend = crate::pricing::global().spend(&ready.id);
+            if spend.calls > 0 {
+                rows.push((
+                    "cached".into(),
+                    format!(
+                        "{} of {} calls · {} input tokens reused",
+                        spend.cached, spend.calls, spend.cache_read
+                    ),
+                ));
+            }
             if let Some(label) = spend.label() {
                 let unknown = match spend.unknown {
                     0 => String::new(),
@@ -2964,6 +2971,7 @@ mod tests {
                     usage: Usage {
                         input: 1_000,
                         output: 20,
+                        cache_read: 500,
                         cost: Some(1_200_000_000),
                         ..Usage::default()
                     },
@@ -3029,6 +3037,16 @@ mod tests {
         let ready = app.ready.as_ref().unwrap();
         let entries = ready.session().entries().await.unwrap();
         assert_eq!(crate::pricing::saved(&entries), [Some(1_200_000_000)]);
+        let replay = crate::pricing::Pricing::default();
+        replay.recount(&ready.id, std::slice::from_ref(&entries));
+        assert_eq!(
+            replay.spend(&ready.id),
+            crate::pricing::global().spend(&ready.id)
+        );
+        assert!(app.status().contains(&(
+            "cached".into(),
+            "1 of 1 calls · 500 input tokens reused".into()
+        )));
         let history = manifatura::Entry::history(&entries);
         let mut view = View::new();
         restore_view(
@@ -3899,11 +3917,14 @@ mod tests {
             let text: String = (0..buffer.area.width)
                 .map(|x| buffer[(x, row)].symbol())
                 .collect();
-            let at = text.find("% context").expect(&text);
+            let at = text.find("% ").expect(&text);
             let x = text[..at].chars().count() as u16 - 1;
             buffer[(x, row)].fg
         };
         let theme = theme::theme();
+        app.context = Some((7_835, Some(1_048_576)));
+        let screen = rendered(&mut app, 160, 6);
+        assert!(screen.contains("<1% 7.8k/1.05M"), "{screen}");
         app.context = Some((100_000, Some(272_000)));
         assert_eq!(colour(&mut app), theme.ok);
         app.context = Some((230_000, Some(272_000)));

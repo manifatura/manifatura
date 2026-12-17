@@ -731,10 +731,13 @@ impl App {
         }
         // The context as a meter, coloured as it fills: from 80% and from 95%.
         let mut fill = None;
+        let mut compact_context = None;
         match self.context {
             Some((used, Some(window))) => {
                 let (bar, style) = meter(used, window, 8);
-                parts.push((Part::Context, format!("{bar} context")));
+                let counts = format!("{}/{}", tokens(used), tokens(window.into()));
+                parts.push((Part::Context, format!("{bar} {counts}")));
+                compact_context = Some(counts);
                 fill = Some(style);
             }
             Some((used, None)) => parts.push((Part::Context, format!("{} context", tokens(used)))),
@@ -795,6 +798,12 @@ impl App {
                     parts.remove(i);
                 }
             }
+        }
+        if let Some(counts) = compact_context
+            && width(&parts) > room
+            && let Some((_, text)) = parts.iter_mut().find(|(part, _)| *part == Part::Context)
+        {
+            *text = counts;
         }
         for drop in [Part::Cost, Part::Effort, Part::Context] {
             if width(&parts) > room {

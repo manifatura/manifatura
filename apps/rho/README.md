@@ -269,8 +269,12 @@ and what it cost (`anthropic/claude-opus-5-5 · 12s · 45.2 tok/s · $0.031`), a
 
 What a call costs is what its provider reports (OpenRouter), or else its price in [models.dev](https://models.dev)'s
 catalog, which rho fetches at each start into `~/.cache/rho` and reads from there when offline. Each call's cost is saved
-in its session. A call rho can't price is counted as unknown, and the total shows `+`; ChatGPT-plan and server calls cost
-nothing. An approval is a block that waits for you, each answer led by its letter.
+in its session. rho checks date-based rates against the UTC date of the call. Unknown costs show as `$?` or a `+`
+after a partial total. ChatGPT-plan and server calls cost nothing.
+
+The footer shows tokens used and the context limit. `/status` shows exact counts and how many calls reused cached
+input, including subagents. A call that only writes to the cache does not count as a hit.
+An approval is a block that waits for you, each answer led by its letter.
 
 `/models` lists the models under a heading for each connected provider, a row each with its id and efforts, `default`
 first, and the session's model marked `●`. Names show whole; on a terminal too narrow for one, the selected model's full

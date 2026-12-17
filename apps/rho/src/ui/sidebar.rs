@@ -17,14 +17,25 @@ const DOCK_AT: u16 = 100;
 /// The context used, as a meter of `cells` cells and the share, coloured as it fills: from 80% and from 95%.
 pub(super) fn meter(used: u64, window: u32, cells: usize) -> (String, ratatui::style::Style) {
     let share = used * 100 / u64::from(window).max(1);
-    let full = ((share as usize * cells).div_ceil(100)).min(cells);
+    let full = ((share as usize * cells).div_ceil(100))
+        .max(usize::from(used > 0))
+        .min(cells);
+    let percent = if used > 0 && share == 0 {
+        "<1".into()
+    } else {
+        share.to_string()
+    };
     let style = match share {
         95.. => error(),
         80.. => warn(),
         _ => ok(),
     };
     (
-        format!("{}{} {share}%", "▰".repeat(full), "▱".repeat(cells - full)),
+        format!(
+            "{}{} {percent}%",
+            "▰".repeat(full),
+            "▱".repeat(cells - full)
+        ),
         style,
     )
 }
