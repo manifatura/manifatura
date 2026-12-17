@@ -2217,6 +2217,7 @@ mod tests {
             command_env: Default::default(),
             notices: Vec::new(),
             context_window: None,
+            headless: false,
         }
     }
 

@@ -4,6 +4,7 @@
 mod agent;
 mod cli;
 mod connect;
+mod headless;
 mod mcp;
 mod paths;
 mod pricing;
@@ -44,6 +45,19 @@ struct Cli {
     /// Keep a log, behind a button on the screen.
     #[arg(long)]
     logs: bool,
+    /// Run one turn headlessly without a terminal, printing the reply to stdout. Pass `-` to read
+    /// the prompt from stdin, or `""` with `--resume` to continue an interrupted/approved turn.
+    #[arg(short = 'p', long = "print", value_name = "PROMPT")]
+    print: Option<String>,
+    /// With `-p` or `waits`: emit newline-delimited JSON instead of plain text.
+    #[arg(long)]
+    json: bool,
+    /// Attach an image, PDF, or audio file/URL to a headless prompt (repeatable).
+    #[arg(long = "attach", value_name = "PATH_OR_URL")]
+    attach: Vec<String>,
+    /// With `-p`: enable auto mode for this headless run (guards still suspend for approval).
+    #[arg(long)]
+    auto: bool,
 }
 
 #[derive(Subcommand)]
@@ -62,6 +76,21 @@ enum Command {
     Models,
     /// Print rho's own instructions, to start a `system.md` of yours in rho's config directory.
     Prompt,
+    /// List pending durable approvals in this directory.
+    Waits,
+    /// Approve a pending headless tool call by wait token.
+    Approve {
+        /// Wait token printed when a headless turn suspended (`rho waits` lists them).
+        token: String,
+    },
+    /// Deny a pending headless tool call by wait token.
+    Deny {
+        /// Wait token printed when a headless turn suspended (`rho waits` lists them).
+        token: String,
+        /// Why the call was denied (shown to the model on resume).
+        #[arg(long, default_value = "denied by user")]
+        reason: String,
+    },
     /// `rho auth login`, as it was called before.
     #[command(hide = true)]
     Login,
@@ -85,6 +114,30 @@ fn main() -> Result<()> {
             println!("{}", agent::BASE.trim());
             Ok(())
         }
+        Some(Command::Waits) => runtime.block_on(async {
+            let cwd = std::env::current_dir()?;
+            let journal: Arc<dyn manifatura::durable::Journal> = Arc::new(
+                manifatura::durable::FileJournal::open(paths::journal_dir(&cwd))
+                    .context("opening the turn journal")?,
+            );
+            headless::waits(&journal, cli.json).await
+        }),
+        Some(Command::Approve { token }) => runtime.block_on(async {
+            let cwd = std::env::current_dir()?;
+            let journal: Arc<dyn manifatura::durable::Journal> = Arc::new(
+                manifatura::durable::FileJournal::open(paths::journal_dir(&cwd))
+                    .context("opening the turn journal")?,
+            );
+            headless::approve(&journal, &token).await
+        }),
+        Some(Command::Deny { token, reason }) => runtime.block_on(async {
+            let cwd = std::env::current_dir()?;
+            let journal: Arc<dyn manifatura::durable::Journal> = Arc::new(
+                manifatura::durable::FileJournal::open(paths::journal_dir(&cwd))
+                    .context("opening the turn journal")?,
+            );
+            headless::deny(&journal, &token, &reason).await
+        }),
         Some(Command::Models) => runtime.block_on(async {
             let connections = provider::Connections::load()?;
             if connections.get(provider::Kind::Vertex).is_some()
@@ -128,6 +181,54 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
         }
         return Ok(());
     }
+    if let Some(prompt) = cli.print {
+        let notices = paths::migrate(&cwd);
+        let config = paths::config()?;
+        let parse = |e: Option<String>| {
+            e.map(|e| agent::parse_effort(&e))
+                .transpose()
+                .map_err(anyhow::Error::msg)
+        };
+        let options = ChatOptions {
+            resume_latest: cli.r#continue,
+            resume: cli.resume.flatten(),
+            model: cli.model,
+            effort: parse(cli.effort)?,
+            default_model: config.model,
+            default_effort: parse(config.effort)?,
+            context_window: config.context_window,
+            rules: config.rules,
+            compat: config.compat,
+            skill_dirs: config.skill_dirs,
+            command_env: config.commands.env,
+            notices,
+            headless: true,
+        };
+        let mut mcp: Vec<_> = config.mcp.into_iter().collect();
+        if !mcp.is_empty() {
+            let overrides = paths::McpOverrides::new(&paths::config_dir(), &cwd)?;
+            for (name, entry) in &mut mcp {
+                overrides.apply(name, entry)?;
+            }
+        }
+        let code = runtime.block_on(headless::run(
+            cwd,
+            store,
+            journal,
+            options,
+            mcp,
+            headless::HeadlessOptions {
+                prompt,
+                json: cli.json,
+                attach: cli.attach,
+                auto: cli.auto,
+            },
+        ))?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     anyhow::ensure!(
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
         "rho needs a terminal"
@@ -159,6 +260,7 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
         skill_dirs: config.skill_dirs,
         command_env: config.commands.env,
         notices,
+        headless: false,
     };
     let ui_options = ui::UiOptions {
         logs: cli.logs,

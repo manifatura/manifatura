@@ -78,6 +78,9 @@ pub(crate) struct ChatOptions {
     pub(crate) command_env: paths::CommandEnv,
     /// What starting up changed, such as old config files folded into `config.toml`, for the screen.
     pub(crate) notices: Vec<String>,
+    /// Headless mode (`rho -p`): gated tools suspend into `Journal` via `Durable` instead of
+    /// blocking on interactive TUI approval modals.
+    pub(crate) headless: bool,
 }
 
 /// The agent and its session, set up once rho is connected.
@@ -334,7 +337,7 @@ pub(crate) async fn prepare(
 
     // rho's own repository, outside the workspace: git writes there unsandboxed, which only rho asks for.
     let snapshots = Snapshots::new(paths::snapshots_dir(&cwd)).unsandboxed(true);
-    let durable = Durable::new(journal.clone()).idempotent_tools([
+    let mut durable = Durable::new(journal.clone()).idempotent_tools([
         "read",
         "grep",
         "glob",
@@ -342,6 +345,9 @@ pub(crate) async fn prepare(
         "find_tools",
         "skill",
     ]);
+    if options.headless {
+        durable = durable.gate(crate::headless::policy_gate(policy.clone()));
+    }
     let media = media::MediaContext::default();
     let approvals = Approvals::new();
     let mcp_connections = crate::mcp::Connections::default();
@@ -384,7 +390,11 @@ pub(crate) async fn prepare(
         .hooks(live_skills.hooks())
         // A skill already in the context is not loaded again.
         .hooks(skills.hooks())
-        .hooks(durable.wrap(policy.tool_calls(&approvals)))
+        .hooks(if options.headless {
+            durable.hooks()
+        } else {
+            durable.wrap(policy.tool_calls(&approvals))
+        })
         .hooks(policy::redirects(&policy, &approvals))
         .hooks(exec.hooks())
         .hooks(snapshots.hooks())
