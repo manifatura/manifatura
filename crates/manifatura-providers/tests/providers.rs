@@ -224,6 +224,34 @@ async fn vertex_key_and_signed_parallel_calls_round_trip() {
 
 #[cfg(feature = "vertex")]
 #[tokio::test]
+async fn vertex_gemini_four_uses_levels_not_budgets() {
+    let (mock, url) = Mock::start(vec![sse(vec![])]).await;
+    let p = manifatura_providers::Vertex::key("secret").base_url(url);
+    let models = p.models().await.unwrap();
+    for (id, extra) in [
+        ("gemini-4-neon", true),
+        ("gemini-4-hydrogen", true),
+        ("gemini-4-carbon", false),
+        ("gemini-4-argon", false),
+    ] {
+        let model = models.iter().find(|m| m.id == id).unwrap();
+        assert!(model.reasoning.accepts(Effort::High));
+        assert_eq!(model.reasoning.accepts(Effort::XHigh), extra);
+    }
+    assert!(p.model_info("gemini-3.1-pro-preview-customtools").is_some());
+    assert!(p.model_info("gemini-2.5-flash-image").is_none());
+    let mut req = request();
+    req.model = "gemini-4-neon".into();
+    req.reasoning = Some(Effort::XHigh);
+    collect(&p, req).await;
+    assert_eq!(
+        mock.requests()[0].1["generationConfig"]["thinkingConfig"],
+        json!({"includeThoughts":true,"thinkingLevel":"XHIGH"})
+    );
+}
+
+#[cfg(feature = "vertex")]
+#[tokio::test]
 async fn vertex_input_limit_triggers_context_recovery() {
     let error = json!({"error":{"code":400,"message":"The input token count (101) exceeds the maximum number of tokens allowed (100)."}});
     let (_, url) = Mock::start(vec![Canned {

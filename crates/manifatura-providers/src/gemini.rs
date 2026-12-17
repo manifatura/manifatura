@@ -9,20 +9,43 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 pub const MODELS: &[&str] = &[
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
     "gemini-3.1-pro-preview",
     "gemini-3-flash-preview",
     "gemini-2.5-pro",
     "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
 ];
+
+fn uses_levels(id: &str) -> bool {
+    id.starts_with("gemini-3-") || id.starts_with("gemini-3.") || id.starts_with("gemini-4-")
+}
 
 pub fn info(id: &str) -> Option<ModelInfo> {
     use Effort::*;
-    if !MODELS.contains(&id) {
+    if id.contains("-image") || id.contains("-tts") || id.contains("-live") {
+        return None;
+    }
+    if !MODELS.iter().any(|base| {
+        id.strip_prefix(base)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    }) {
         return None;
     }
     let mut levels = vec![Low, Medium, High];
-    if id == "gemini-2.5-flash" {
+    if id.starts_with("gemini-2.5-flash") {
         levels.insert(0, Off);
+    } else if id.starts_with("gemini-4-neon") || id.starts_with("gemini-4-hydrogen") {
+        levels.push(XHigh);
     }
     Some(
         ModelInfo::new(id)
@@ -72,7 +95,7 @@ pub fn body(req: &ModelRequest) -> Value {
                     names.insert(id, name);
                     let mut part = json!({"functionCall":{"name":name,"args":input}});
                     // Imported history has no Google signature. A real signature below replaces this.
-                    if first_call && req.model.starts_with("gemini-3") {
+                    if first_call && uses_levels(&req.model) {
                         part["thoughtSignature"] = json!("skip_thought_signature_validator");
                     }
                     first_call = false;
@@ -119,7 +142,7 @@ pub fn body(req: &ModelRequest) -> Value {
     if let Some(effort) = req.reasoning
         && info(&req.model).is_some_and(|m| m.reasoning.accepts(effort))
     {
-        let config = if req.model.starts_with("gemini-3") {
+        let config = if uses_levels(&req.model) {
             json!({"includeThoughts":true,"thinkingLevel":effort.as_str().to_uppercase()})
         } else {
             let budget = match effort {
