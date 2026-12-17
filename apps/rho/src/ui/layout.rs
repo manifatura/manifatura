@@ -262,6 +262,7 @@ impl App {
         let (block, keys) = if let Some(super::Modal::Connect(
             dialog @ (crate::connect::Dialog::Key { .. }
             | crate::connect::Dialog::Url(_)
+            | crate::connect::Dialog::VertexTarget(_)
             | crate::connect::Dialog::ServerKey { .. }),
         )) = &self.modal
         {
@@ -316,6 +317,7 @@ impl App {
             Some(Modal::Connect(
                 crate::connect::Dialog::Key { .. }
                 | crate::connect::Dialog::Url(_)
+                | crate::connect::Dialog::VertexTarget(_)
                 | crate::connect::Dialog::ServerKey { .. },
             )) => {}
             Some(Modal::Connect(dialog)) => {
@@ -972,6 +974,7 @@ fn connect_list(
                                 *environment
                             }
                             (Way::Server, Some(Connection::Server(_))) => true,
+                            (Way::Adc, Some(Connection::Adc { .. })) => true,
                             _ => false,
                         };
                         let unset = way == Way::Environment
@@ -1004,6 +1007,7 @@ fn connect_list(
                         kind.env().unwrap_or_default()
                     ),
                     Some(Way::Server) => "Next: its URL, then its key if it takes one.".into(),
+                    Some(Way::Adc) => "Next: Google Cloud project/location.".into(),
                     _ => "Its models leave /models; the others stay connected.".into(),
                 };
                 (
@@ -1027,6 +1031,7 @@ fn connect_list(
                         let about = match kind {
                             Kind::OpenAi => "your ChatGPT plan or an API key",
                             Kind::Anthropic => "Claude, with an API key",
+                            Kind::Vertex => "Gemini, with a Cloud API key or ADC",
                             Kind::OpenRouter => "models from many providers, with one key",
                             Kind::Server => {
                                 "llama.cpp, vLLM, or any server that speaks Chat Completions"
@@ -1086,6 +1091,14 @@ fn input_block(
             ),
             masked(key),
             "",
+            "Enter save and connect · ← ways · Esc cancel",
+        ),
+        Dialog::VertexTarget(target) => (
+            "Google Vertex AI".into(),
+            "ADC",
+            "Enter project/location, for example my-project/global.".into(),
+            target.clone(),
+            "Without a location, rho uses global.",
             "Enter save and connect · ← ways · Esc cancel",
         ),
         Dialog::Url(url) => (

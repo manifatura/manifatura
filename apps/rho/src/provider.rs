@@ -94,15 +94,17 @@ pub(crate) enum Kind {
     OpenRouter,
     /// An OpenAI-compatible server: llama.cpp's `llama-server`, vLLM, or a hosted API.
     Server,
+    Vertex,
 }
 
 impl Kind {
     /// In the order `/connect` lists them.
-    pub const ALL: [Kind; 4] = [
+    pub const ALL: [Kind; 5] = [
         Kind::OpenAi,
         Kind::Anthropic,
         Kind::OpenRouter,
         Kind::Server,
+        Kind::Vertex,
     ];
 
     /// What its models are named under: `<name>/<model id>`.
@@ -112,6 +114,7 @@ impl Kind {
             Kind::Anthropic => "anthropic",
             Kind::OpenRouter => "openrouter",
             Kind::Server => "server",
+            Kind::Vertex => "google-vertex",
         }
     }
 
@@ -121,6 +124,7 @@ impl Kind {
             Kind::Anthropic => "Anthropic",
             Kind::OpenRouter => "OpenRouter",
             Kind::Server => "OpenAI-compatible server",
+            Kind::Vertex => "Google Vertex AI",
         }
     }
 
@@ -131,6 +135,7 @@ impl Kind {
             Kind::Anthropic => Some("ANTHROPIC_API_KEY"),
             Kind::OpenRouter => Some("OPENROUTER_API_KEY"),
             Kind::Server => None,
+            Kind::Vertex => Some("GOOGLE_CLOUD_API_KEY"),
         }
     }
 
@@ -141,6 +146,7 @@ impl Kind {
             Kind::Anthropic => "console.anthropic.com/settings/keys",
             Kind::OpenRouter => "openrouter.ai/settings/keys",
             Kind::Server => "the server's own settings",
+            Kind::Vertex => "Vertex AI express mode",
         }
     }
 }
@@ -183,6 +189,8 @@ impl Server {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub(crate) enum Access {
+    /// Google supplies the credentials; only the target is saved.
+    Adc { project: String, location: String },
     /// OpenAI's only: the ChatGPT plan rho is signed in to.
     ChatGpt,
     /// A key rho keeps.
@@ -217,9 +225,36 @@ fn env_key(kind: Kind) -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
+use manifatura::{auth::google::ApplicationDefault, providers::Vertex};
+
+pub(crate) fn vertex_target() -> (String, String) {
+    let get = |name| {
+        std::env::var(name)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    (
+        get("GOOGLE_CLOUD_PROJECT")
+            .or_else(|| get("GCLOUD_PROJECT"))
+            .unwrap_or_default(),
+        get("GOOGLE_CLOUD_LOCATION").unwrap_or_default(),
+    )
+}
+
+fn adc(project: &str, location: &str) -> Result<Vertex> {
+    Vertex::project(project, location, ApplicationDefault::default())
+        .map_err(|e| anyhow::anyhow!(e.message))
+}
+
 /// Connects `kind` through `access` from now on, keeping it for next time.
 pub(crate) fn connect(kind: Kind, access: Access) -> Result<()> {
     let access = match access {
+        Access::Adc { project, location } => {
+            ensure!(kind == Kind::Vertex, "ADC is only for Google Vertex AI");
+            adc(&project, &location)?;
+            Access::Adc { project, location }
+        }
         Access::Key { key } => {
             let key = key.trim().to_owned();
             ensure!(
@@ -297,6 +332,11 @@ fn save(change: impl FnOnce(&mut Saved) -> Result<()>) -> Result<()> {
 /// A connected provider.
 #[derive(Clone)]
 pub(crate) enum Connection {
+    Adc {
+        project: String,
+        location: String,
+        provider: Vertex,
+    },
     ChatGpt(SignIn),
     Key {
         kind: Kind,
@@ -310,6 +350,7 @@ impl Connection {
     pub fn kind(&self) -> Kind {
         match self {
             Self::ChatGpt(_) => Kind::OpenAi,
+            Self::Adc { .. } => Kind::Vertex,
             Self::Key { kind, .. } => *kind,
             Self::Server(_) => Kind::Server,
         }
@@ -319,6 +360,9 @@ impl Connection {
     pub fn how(&self) -> String {
         match self {
             Self::ChatGpt(_) => "ChatGPT plan".into(),
+            Self::Adc {
+                project, location, ..
+            } => format!("ADC · {project}/{location}"),
             Self::Key {
                 kind,
                 environment: true,
@@ -347,7 +391,19 @@ impl Connection {
                 .connect_timeout(CONNECT_TIMEOUT)
                 .read_timeout(READ_TIMEOUT)
         };
+        let vertex = |p: Vertex| {
+            Arc::new(
+                p.connect_timeout(CONNECT_TIMEOUT)
+                    .read_timeout(READ_TIMEOUT),
+            )
+        };
         match self {
+            Self::Adc { provider, .. } => vertex(provider.clone()),
+            Self::Key {
+                kind: Kind::Vertex,
+                key,
+                ..
+            } => vertex(Vertex::key(key)),
             Self::ChatGpt(login) => Arc::new(responses(login.provider())),
             Self::Key {
                 kind: Kind::OpenAi,
@@ -430,6 +486,16 @@ impl Connections {
         };
         let login = chatgpt();
         let signed_in = login.account().is_some();
+        let mut saved = saved;
+        if !saved.contains_key(Kind::Vertex.name()) && env_key(Kind::Vertex).is_none() {
+            let (project, location) = vertex_target();
+            if !project.is_empty() && !location.is_empty() {
+                saved.insert(
+                    Kind::Vertex.name().into(),
+                    Access::Adc { project, location },
+                );
+            }
+        }
         Ok(Self::resolve(&saved, env_key, login, signed_in))
     }
 
@@ -451,6 +517,14 @@ impl Connections {
                     .or_else(|| (kind == Kind::OpenAi && signed_in).then_some(Access::ChatGpt))
                     .unwrap_or(Access::Environment);
                 match access {
+                    Access::Adc { project, location } if kind == Kind::Vertex => {
+                        let provider = adc(&project, &location).ok()?;
+                        Some(Connection::Adc {
+                            project,
+                            location,
+                            provider,
+                        })
+                    }
                     Access::ChatGpt if kind == Kind::OpenAi && signed_in => {
                         login.take().map(Connection::ChatGpt)
                     }
@@ -528,7 +602,7 @@ impl Connections {
         // A plan or a server is not billed by the token: its calls cost nothing here.
         crate::pricing::global().set_unbilled(self.0.iter().filter_map(|(c, _)| match c {
             Connection::ChatGpt(_) | Connection::Server(_) => Some(c.kind().name().to_owned()),
-            Connection::Key { .. } => None,
+            Connection::Key { .. } | Connection::Adc { .. } => None,
         }));
         // OpenAI's catalog says little of a model's limits; the plan's windows are set as its models load.
         registry.set_override(
@@ -606,6 +680,33 @@ mod tests {
             .collect();
         let env = |kind: Kind| env.contains(&kind).then(|| format!("{}-env", kind.name()));
         Connections::resolve(&saved, env, chatgpt(), signed_in)
+    }
+
+    #[tokio::test]
+    async fn vertex_lists_locally_with_either_method_and_respects_disconnect() {
+        let env = [Kind::Vertex];
+        let adc = Access::Adc {
+            project: "test-project".into(),
+            location: "global".into(),
+        };
+        let saved: Access = serde_json::from_str(&serde_json::to_string(&adc).unwrap()).unwrap();
+        let project = resolve(&[("google-vertex", saved)], &env, false);
+        assert_eq!(
+            hows(&project),
+            ["Google Vertex AI · ADC · test-project/global"]
+        );
+        let key = resolve(&[], &env, false);
+        assert_eq!(hows(&key), ["Google Vertex AI · GOOGLE_CLOUD_API_KEY"]);
+        for c in [project, key] {
+            let (models, errors) = c.models(&Models::new()).await;
+            assert!(errors.is_empty());
+            assert!(
+                models
+                    .iter()
+                    .any(|m| m.slug == "google-vertex/gemini-3-flash-preview")
+            );
+        }
+        assert!(resolve(&[("google-vertex", Access::Off)], &env, false).is_empty());
     }
 
     fn hows(c: &Connections) -> Vec<String> {

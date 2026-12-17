@@ -8,13 +8,23 @@ pub(crate) enum Dialog {
     /// The providers, the selected one by its place in [`Kind::ALL`].
     Providers(usize),
     /// How to reach `kind`: the selected one of [`ways`].
-    Ways { kind: Kind, at: usize },
+    Ways {
+        kind: Kind,
+        at: usize,
+    },
     /// A key for `kind`, as typed.
-    Key { kind: Kind, key: String },
+    Key {
+        kind: Kind,
+        key: String,
+    },
     /// An OpenAI-compatible server's URL, as typed.
     Url(String),
+    VertexTarget(String),
     /// The key it takes, if any, as typed.
-    ServerKey { url: String, key: String },
+    ServerKey {
+        url: String,
+        key: String,
+    },
 }
 
 /// A way to reach a provider, or to stop.
@@ -23,6 +33,7 @@ pub(crate) enum Way {
     ChatGpt,
     Key,
     Environment,
+    Adc,
     Server,
     Disconnect,
 }
@@ -56,6 +67,13 @@ pub(crate) fn ways(kind: Kind, connected: bool) -> Vec<(Way, String, String)> {
                 env.to_owned(),
                 "read the key from the environment".to_owned(),
             ));
+            if kind == Kind::Vertex {
+                ways.push((
+                    Way::Adc,
+                    "Application Default Credentials".into(),
+                    "Google Cloud project and location".into(),
+                ));
+            }
             ways
         }
     };
@@ -116,6 +134,9 @@ impl Dialog {
                     list.join("\n")
                 )
             }
+            Self::VertexTarget(target) => {
+                format!("Google ADC · project/location, then Enter; Esc cancels\n{target}")
+            }
             Self::Url(url) => {
                 format!("OpenAI-compatible server · its URL, then Enter; Esc cancels\n{url}")
             }
@@ -136,7 +157,7 @@ impl Dialog {
         if let Event::Paste(text) = event {
             match self {
                 Self::Key { key, .. } | Self::ServerKey { key, .. } => key.push_str(text.trim()),
-                Self::Url(url) => url.push_str(text.trim()),
+                Self::Url(url) | Self::VertexTarget(url) => url.push_str(text.trim()),
                 _ => {}
             }
             return None;
@@ -154,7 +175,9 @@ impl Dialog {
         match self {
             Self::Providers(at) => {
                 let picked = match key.code {
-                    KeyCode::Char(c @ '1'..='4') => Some(c as usize - '1' as usize),
+                    KeyCode::Char(c @ '1'..='9') => {
+                        Some(c as usize - '1' as usize).filter(|i| *i < Kind::ALL.len())
+                    }
                     KeyCode::Enter | KeyCode::Right => Some(*at),
                     KeyCode::Up => {
                         *at = at.saturating_sub(1);
@@ -200,6 +223,15 @@ impl Dialog {
                     _ => None,
                 };
                 match picked.map(|i| offered[i].0) {
+                    Some(Way::Adc) => {
+                        let (project, location) = crate::provider::vertex_target();
+                        let target = if project.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{project}/{location}")
+                        };
+                        *self = Self::VertexTarget(target);
+                    }
                     Some(Way::ChatGpt) => return Some(Action::Connect(kind, Access::ChatGpt)),
                     Some(Way::Environment) => {
                         return Some(Action::Connect(kind, Access::Environment));
@@ -219,6 +251,38 @@ impl Dialog {
                         *self = Self::Url(url);
                     }
                     None => {}
+                }
+                None
+            }
+            Self::VertexTarget(target) => {
+                match key.code {
+                    KeyCode::Char(c) if typing => target.push(c),
+                    KeyCode::Backspace if target.pop().is_some() => {}
+                    KeyCode::Backspace | KeyCode::Left => {
+                        *self = Self::Ways {
+                            kind: Kind::Vertex,
+                            at: 2,
+                        }
+                    }
+                    KeyCode::Enter => {
+                        let (project, location) = target
+                            .trim()
+                            .split_once('/')
+                            .unwrap_or((target.trim(), "global"));
+                        return Some(Action::Connect(
+                            Kind::Vertex,
+                            Access::Adc {
+                                project: project.into(),
+                                location: if location.is_empty() {
+                                    "global"
+                                } else {
+                                    location
+                                }
+                                .into(),
+                            },
+                        ));
+                    }
+                    _ => {}
                 }
                 None
             }
@@ -321,6 +385,23 @@ mod tests {
 
     fn key(dialog: &mut Dialog, now: &Connections, code: KeyCode) -> Option<Action> {
         dialog.input(Event::Key(KeyEvent::from(code)), now)
+    }
+
+    #[test]
+    fn vertex_accepts_a_masked_key_or_an_adc_target() {
+        let now = Connections::default();
+        let mut dialog = Dialog::new();
+        key(&mut dialog, &now, KeyCode::Char('5'));
+        key(&mut dialog, &now, KeyCode::Char('1'));
+        dialog.input(Event::Paste("secret".into()), &now);
+        assert!(!dialog.prompt(&now).contains("secret"));
+        assert!(
+            matches!(key(&mut dialog,&now,KeyCode::Enter),Some(Action::Connect(Kind::Vertex,Access::Key{key})) if key=="secret")
+        );
+        let mut dialog = Dialog::VertexTarget("my-project/europe-west4".into());
+        assert!(
+            matches!(key(&mut dialog,&now,KeyCode::Enter),Some(Action::Connect(Kind::Vertex,Access::Adc{project,location})) if project=="my-project" && location=="europe-west4")
+        );
     }
 
     #[test]
