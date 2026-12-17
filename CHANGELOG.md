@@ -9,7 +9,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura
 
-- New features: `durable`, `providers-vertex`, `providers-gemini`, and `auth-google` (off by default).
+- New features: `durable`, `flow`, `providers-vertex`, `providers-gemini`, and `auth-google` (off by default).
 - New feature `actions` (default), `manifatura::actions`; `policy` and `durable` enable it, and `policy` no longer enables `kit`.
 - Added `examples/actions.rs`, the whole composition: `Actions` with a durable journal, durable gates and policy.
 
@@ -64,6 +64,10 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 - `docs/durable.md` says which hooks run again when a session resumes (`which_hooks_run_again_on_resume` checks it) and which test backs each resume promise.
 - Reworked onto `manifatura-actions`, before its first release: `Durable` is a `Journal` for the `Actions` runner, keeping calls in `Storage` (`MemoryStorage`, `FileStorage`, formerly `Journal`, `MemoryJournal`, `FileJournal`). `Durable::hooks` continues unanswered calls and checks the runner; `Durable::gates` makes `Gate`s and `DurableApprovals::gate_by` into `Authorize` hooks. A session keeps one batch, cleared when the next starts or by `Storage::clear_session`; each call is kept with its tool and input, and a different call under its id suspends (`changed_call`). Files carry a version. `Durable::new(storage, on_crash)` takes the app's decision for a call a crash left started, with no default. Removed `Durable::with`, `Durable::idempotent_tools`, `Durable::on_crash`, `Durable::wrap`, `Durable::gate`, `Storage::clear_batch` and `BatchKey::last_branch`; `testing::JournalChecks` is now `testing::StorageChecks`.
 - New, as `manifatura::durable` behind the `durable` feature (off by default): `Journal` trait (`MemoryJournal`, atomic fsync-backed `FileJournal`), `Durable` hooks bundle (`hooks()` and `wrap(inner)` for composing with `manifatura-policy`/`kit::Approvals`) with `CrashRecovery` / `idempotent_tools` / `Gate`, `DurableApprovals` for process-surviving human approvals, and `testing::JournalChecks` conformance suite (feature `testing`).
+
+### manifatura-flow
+
+- New, as `manifatura::flow` behind the `flow` feature (off by default): typed `Graph<S>` state machine, `FlowRunner` (`run`/`resume`, optional `max_transitions`), `node`, `agent_node` (deterministic child session reattachment + `manifatura-durable` suspension bubbling), `model_node` (single-shot structured routing), `wait_node`, `parallel` fan-out/fan-in, and free `Session::branch` step-level rewind.
 
 ### manifatura-kit
 

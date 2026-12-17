@@ -34,12 +34,14 @@ sandbox = ["dep:manifatura-sandbox"]
 policy = ["dep:manifatura-policy", "actions"]
 snapshots = ["dep:manifatura-snapshots"]
 durable = ["dep:manifatura-durable", "actions"]
+flow = ["dep:manifatura-flow"]
 testing = ["dep:manifatura-testing"]
 
 [dependencies]
 manifatura-actions = { workspace = true, optional = true }
 manifatura-core.workspace = true
 manifatura-durable = { workspace = true, optional = true }
+manifatura-flow = { workspace = true, optional = true }
 manifatura-auth = { workspace = true, optional = true }
 manifatura-kit = { workspace = true, optional = true }
 manifatura-mcp = { workspace = true, optional = true }
