@@ -224,6 +224,29 @@ async fn vertex_key_and_signed_parallel_calls_round_trip() {
 
 #[cfg(feature = "vertex")]
 #[tokio::test]
+async fn vertex_input_limit_triggers_context_recovery() {
+    let error = json!({"error":{"code":400,"message":"The input token count (101) exceeds the maximum number of tokens allowed (100)."}});
+    let (_, url) = Mock::start(vec![Canned {
+        status: 400,
+        ..sse(vec![error.to_string()])
+    }])
+    .await;
+    let (_, r) = collect(
+        &manifatura_providers::Vertex::key("secret").base_url(url),
+        request(),
+    )
+    .await;
+    assert!(matches!(
+        r.stop,
+        StopReason::Error(ProviderError {
+            kind: ErrorKind::ContextOverflow,
+            ..
+        })
+    ));
+}
+
+#[cfg(feature = "vertex")]
+#[tokio::test]
 async fn vertex_refreshes_project_credentials_after_401() {
     use manifatura_providers::vertex::{BearerFuture, Credentials, Vertex};
     struct Tokens;

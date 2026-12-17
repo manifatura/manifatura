@@ -121,6 +121,7 @@ pub(crate) fn classify(status: u16, body: &str) -> ProviderError {
         "context window",
         "too many tokens",
         "exceeds the context",
+        "exceeds the maximum number of tokens allowed",
         "request too large",
     ]
     .iter()
