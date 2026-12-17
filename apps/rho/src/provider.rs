@@ -13,9 +13,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use manifatura::auth::google::ApplicationDefault;
 use manifatura::auth::openai::{API_BASE, SignIn};
 use manifatura::providers::responses::{ReasoningSummary, Responses};
-use manifatura::providers::{Anthropic, ModelOverride, Models, OpenAi};
+use manifatura::providers::{Anthropic, ModelOverride, Models, OpenAi, Vertex};
 use manifatura::{Effort, ModelInfo, Provider};
 use serde::{Deserialize, Serialize};
 
@@ -225,7 +226,15 @@ fn env_key(kind: Kind) -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
-use manifatura::{auth::google::ApplicationDefault, providers::Vertex};
+/// Vertex takes the model ID as a single URL path segment.
+pub(crate) fn vertex_id(id: &str) -> bool {
+    id.strip_prefix("gemini-").is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    })
+}
 
 pub(crate) fn vertex_target() -> (String, String) {
     let get = |name| {
@@ -459,10 +468,20 @@ impl Connection {
                 .collect()),
             _ => {
                 let kind = self.kind();
-                let listed = provider
+                let mut listed = provider
                     .models()
                     .await
                     .map_err(|e| anyhow::anyhow!(e.message))?;
+                if kind == Kind::Vertex {
+                    for id in crate::pricing::global().vertex_models() {
+                        if !listed.iter().any(|m| m.id == id) {
+                            let info = provider
+                                .model_info(&id)
+                                .unwrap_or_else(|| ModelInfo::new(id));
+                            listed.push(info);
+                        }
+                    }
+                }
                 Ok(listed
                     .into_iter()
                     .map(|info| Model::listed(kind, info))
@@ -659,9 +678,11 @@ impl Connections {
         Ok(models)
     }
 
-    /// Whether `id` can be used: a model listed, or any model id under an OpenAI key, whose list may be refused.
+    /// OpenAI keys and Vertex also accept explicit IDs missing from the catalog.
     pub fn offers(&self, catalog: &[Model], id: &str) -> bool {
         catalog.iter().any(|model| model.slug == id)
+            || self.get(Kind::Vertex).is_some()
+                && id.strip_prefix("google-vertex/").is_some_and(vertex_id)
             || matches!(self.get(Kind::OpenAi), Some(Connection::Key { .. }))
                 && id
                     .strip_prefix("openai/")
@@ -698,12 +719,15 @@ mod tests {
         let key = resolve(&[], &env, false);
         assert_eq!(hows(&key), ["Google Vertex AI · GOOGLE_CLOUD_API_KEY"]);
         for c in [project, key] {
+            assert!(c.offers(&[], "google-vertex/gemini-4-neon"));
+            assert!(!c.offers(&[], "google-vertex/gemini-"));
+            assert!(!c.offers(&[], "google-vertex/gemini-4/other"));
             let (models, errors) = c.models(&Models::new()).await;
             assert!(errors.is_empty());
             assert!(
                 models
                     .iter()
-                    .any(|m| m.slug == "google-vertex/gemini-3-flash-preview")
+                    .any(|m| m.slug == "google-vertex/gemini-4-neon")
             );
         }
         assert!(resolve(&[("google-vertex", Access::Off)], &env, false).is_empty());

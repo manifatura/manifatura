@@ -87,11 +87,14 @@ fn main() -> Result<()> {
         }
         Some(Command::Models) => runtime.block_on(async {
             let connections = provider::Connections::load()?;
+            if connections.get(provider::Kind::Vertex).is_some() {
+                pricing::load(paths::cache_dir()).await;
+            }
             let registry = manifatura::providers::Models::new();
             connections.register(&registry);
             let (models, problems) = connections.models(&registry).await;
             for m in &models {
-                println!("{:<40}{}", m.slug, m.display_name);
+                println!("{:<39} {}", m.slug, m.display_name);
             }
             for problem in &problems {
                 eprintln!("could not list models: {problem}");

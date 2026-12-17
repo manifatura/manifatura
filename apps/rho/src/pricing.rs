@@ -20,7 +20,7 @@ pub(crate) const COST_KIND: &str = "rho.cost";
 const CATALOG_URL: &str = "https://models.dev/experimental/v2.0/api.json?type=chat";
 
 /// The catalog's providers rho connects to; the server's are never priced.
-const PROVIDERS: [&str; 3] = ["anthropic", "openai", "openrouter"];
+const PROVIDERS: [&str; 4] = ["anthropic", "openai", "openrouter", "google-vertex"];
 
 /// One price list, in millionths of a dollar per million tokens; `None` where the catalog gives no price.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -58,13 +58,16 @@ struct Facts<'a> {
 
 /// models.dev's prices, by `provider/model`.
 #[derive(Default)]
-pub(crate) struct Catalog(HashMap<String, ModelPrices>);
+pub(crate) struct Catalog {
+    prices: HashMap<String, ModelPrices>,
+    vertex: Vec<String>,
+}
 
 impl Catalog {
     /// The catalog from models.dev's JSON: every provider's models with a `cost`.
     pub(crate) fn parse(json: &str) -> Option<Catalog> {
         let all: Value = serde_json::from_str(json).ok()?;
-        let mut models = HashMap::new();
+        let mut catalog = Catalog::default();
         for (provider, entry) in all.as_object()? {
             // Only the providers rho connects to.
             if !PROVIDERS.contains(&provider.as_str()) {
@@ -74,19 +77,28 @@ impl Catalog {
                 continue;
             };
             for (id, model) in listed {
+                let id = id.strip_suffix("@default").unwrap_or(id);
+                if provider == "google-vertex"
+                    && model["type"] == "chat"
+                    && crate::provider::vertex_id(id)
+                    && !id.starts_with("gemini-robotics-")
+                {
+                    catalog.vertex.push(id.to_owned());
+                }
                 if let Some(prices) = model_prices(&model["cost"]) {
-                    let id = id.strip_suffix("@default").unwrap_or(id);
-                    models.insert(format!("{provider}/{id}"), prices);
+                    catalog.prices.insert(format!("{provider}/{id}"), prices);
                 }
             }
         }
-        Some(Catalog(models))
+        catalog.vertex.sort();
+        catalog.vertex.dedup();
+        Some(catalog)
     }
 
     /// What `call` cost in picodollars, by these prices; `None` when the model is not listed or a price it needs is
     /// missing or unreadable.
     fn price(&self, call: &ModelCall) -> Option<u64> {
-        let prices = self.0.get(&call.model)?;
+        let prices = self.prices.get(&call.model)?;
         let u = &call.usage;
         let facts = Facts {
             context: u.input + u.cache_read + u.cache_write,
@@ -367,6 +379,16 @@ pub(crate) async fn load(dir: PathBuf) {
 }
 
 impl Pricing {
+    pub(crate) fn vertex_models(&self) -> Vec<String> {
+        self.0
+            .catalog
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|catalog| catalog.vertex.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn set_catalog(&self, catalog: Catalog) {
         *self.0.catalog.write().unwrap() = Some(Arc::new(catalog));
     }
@@ -515,6 +537,19 @@ pub(crate) async fn fetch(dir: &Path) -> Result<Catalog, String> {
 mod tests {
     use super::*;
     use manifatura::{Timing, Usage};
+
+    #[test]
+    fn vertex_catalog_lists_chat_models_even_without_a_price() {
+        let catalog = Catalog::parse(r#"{"google-vertex":{"models":{
+            "gemini-4-neon":{"type":"chat","cost":{"text":{"input":{"price":1},"output":{"price":2}}}},
+            "gemini-4-hydrogen":{"type":"chat"},
+            "gemini-4-live-translate":{"type":"audio"},
+            "gemini-robotics-er-2-preview":{"type":"chat"},
+            "other":{"type":"chat"}
+        }}}"#).unwrap();
+        assert_eq!(catalog.vertex, ["gemini-4-hydrogen", "gemini-4-neon"]);
+        assert!(catalog.prices.contains_key("google-vertex/gemini-4-neon"));
+    }
 
     const CATALOG: &str = r#"{
       "anthropic": { "models": {
