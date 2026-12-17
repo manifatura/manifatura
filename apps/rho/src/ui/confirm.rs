@@ -20,6 +20,7 @@ pub(super) enum Action {
     Disconnect(Kind),
     Quit,
     Rewind { point: Point, restore: Restore },
+    ResumeCall { token: String },
 }
 
 /// What a key did in the confirmation.
@@ -113,6 +114,23 @@ impl Confirm {
             problem: None,
             action: Action::Rewind { point, restore },
             back,
+        }
+    }
+
+    pub(super) fn resume_call(token: String, tool: String, kind: String) -> Self {
+        let detail = if kind == "durable.interrupted" {
+            "This tool was running when rho stopped. Confirm to run it again, or cancel to skip it."
+        } else {
+            "This tool paused waiting for confirmation. Confirm to allow it, or cancel to skip it."
+        };
+        Self {
+            kind: "resume",
+            target: vec![Span::styled(tool, bright())],
+            details: vec![detail.to_owned()],
+            verb: "Run",
+            problem: None,
+            action: Action::ResumeCall { token },
+            back: None,
         }
     }
 
@@ -220,5 +238,24 @@ mod tests {
         assert!(text.contains("A new session will start."), "{text}");
         assert!(text.contains("Enter/y Delete"), "{text}");
         assert!(text.contains("n/Esc cancel"), "{text}");
+    }
+
+    #[test]
+    fn resume_call_modal_confirms_and_cancels() {
+        let confirm = Confirm::resume_call(
+            "tok-1".into(),
+            "exec_command".into(),
+            "durable.interrupted".into(),
+        );
+        assert!(matches!(confirm.key(key(KeyCode::Enter)), Key::Confirm));
+        assert!(matches!(confirm.key(key(KeyCode::Esc)), Key::Cancel));
+        let text: String = confirm
+            .lines(80, 10)
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("exec_command"), "{text}");
+        assert!(text.contains("Enter/y Run"), "{text}");
     }
 }

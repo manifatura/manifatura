@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use manifatura::durable::{Durable, Journal};
 use manifatura::kit::context::{ContextFile, ContextFiles};
 use manifatura::kit::task::{Progress, Task};
 use manifatura::kit::{self, Approvals, Summarizer};
@@ -108,6 +109,10 @@ pub(crate) struct Prepared {
     pub(crate) progress: Option<tokio::sync::mpsc::UnboundedReceiver<Progress>>,
     /// The files as each turn found them, for `/rewind`.
     pub(crate) snapshots: Snapshots,
+    /// Write-ahead tool-call journal for crash-resumable turns.
+    pub(crate) journal: Arc<dyn Journal>,
+    /// Durable turn coordinator wrapping policy/approvals.
+    pub(crate) durable: Durable,
     /// Where the tools act.
     pub(crate) env: Arc<Sandbox<Local>>,
     /// The sandbox, described.
@@ -166,6 +171,7 @@ impl Prepared {
 pub(crate) async fn prepare(
     cwd: PathBuf,
     store: Arc<JsonlStore>,
+    journal: Arc<dyn Journal>,
     options: ChatOptions,
     mcp: Vec<(String, crate::mcp::Entry)>,
     connections: Result<Connections>,
@@ -325,6 +331,14 @@ pub(crate) async fn prepare(
 
     // rho's own repository, outside the workspace: git writes there unsandboxed, which only rho asks for.
     let snapshots = Snapshots::new(paths::snapshots_dir(&cwd)).unsandboxed(true);
+    let durable = Durable::new(journal.clone()).idempotent_tools([
+        "read",
+        "grep",
+        "glob",
+        "web_fetch",
+        "find_tools",
+        "skill",
+    ]);
     let approvals = Approvals::new();
     let mcp_connections = crate::mcp::Connections::default();
     let summarizer = Arc::new(Summarizer::default());
@@ -366,7 +380,7 @@ pub(crate) async fn prepare(
         .hooks(live_skills.hooks())
         // A skill already in the context is not loaded again.
         .hooks(skills.hooks())
-        .hooks(policy.tool_calls(&approvals))
+        .hooks(durable.wrap(policy.tool_calls(&approvals)))
         .hooks(policy::redirects(&policy, &approvals))
         .hooks(exec.hooks())
         .hooks(snapshots.hooks())
@@ -408,6 +422,8 @@ pub(crate) async fn prepare(
         subagents,
         progress: Some(watched),
         snapshots,
+        journal,
+        durable,
         env,
         sandbox,
         servers,

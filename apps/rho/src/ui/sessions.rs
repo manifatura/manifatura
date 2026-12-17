@@ -117,10 +117,12 @@ impl App {
             for child in ready.store.list().await? {
                 if child.id.as_str().starts_with(&prefix) {
                     ready.store.delete(&child.id).await?;
+                    let _ = ready.journal.clear_session(&child.id).await;
                     ready.exec.kill_all(&child.id);
                 }
             }
             ready.store.delete(&id).await?;
+            let _ = ready.journal.clear_session(&id).await;
             ready.exec.kill_all(&id);
             Ok(())
         }
@@ -296,6 +298,16 @@ impl App {
                 self.adopt_choice(&session);
                 self.switch(id);
                 self.recall_rewind(&recalled).await;
+                if let Ok(snap) = session.inspect().await
+                    && (!snap.unanswered_calls.is_empty()
+                        || matches!(
+                            snap.last_role,
+                            Some(manifatura::Role::User | manifatura::Role::Tool)
+                        ))
+                {
+                    self.view
+                        .notice(Level::Warn, "Unfinished turn · /resume to continue");
+                }
                 true
             }
             Err(error) if matches!(&error, manifatura::Error::Store(e) if e.is_conflict()) => {

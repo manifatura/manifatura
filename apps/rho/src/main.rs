@@ -114,6 +114,10 @@ fn main() -> Result<()> {
 fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let store = Arc::new(JsonlStore::new(paths::sessions_dir(&cwd))?);
+    let journal: Arc<dyn manifatura::durable::Journal> = Arc::new(
+        manifatura::durable::FileJournal::open(paths::journal_dir(&cwd))
+            .context("opening the turn journal")?,
+    );
     if cli.resume == Some(None) {
         let sessions = runtime.block_on(recent_sessions(store.as_ref()))?;
         if sessions.is_empty() {
@@ -175,6 +179,7 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
     let start = ui::Start {
         cwd,
         store: store.clone(),
+        journal,
         options,
         ui: ui_options,
         mcp,

@@ -309,7 +309,19 @@ impl App {
         };
         match confirm.key(key) {
             confirm::Key::Ignore => self.modal = Some(Modal::Confirm(confirm)),
-            confirm::Key::Cancel => self.modal = confirm.back.take().map(|back| *back),
+            confirm::Key::Cancel => {
+                if let confirm::Action::ResumeCall { token } = confirm.action {
+                    self.answer_suspended_call(
+                        &token,
+                        manifatura::durable::WaitDecision::Deny {
+                            reason: "skipped by user after interruption".into(),
+                        },
+                    )
+                    .await;
+                } else {
+                    self.modal = confirm.back.take().map(|back| *back);
+                }
+            }
             confirm::Key::Confirm => match confirm.action.clone() {
                 confirm::Action::DeleteSession(id) => {
                     if let Some(reason) = self.delete_blocker(&id) {
@@ -323,6 +335,10 @@ impl App {
                 confirm::Action::Disconnect(kind) => self.disconnect_provider(kind),
                 confirm::Action::Quit => self.quit = true,
                 confirm::Action::Rewind { point, restore } => self.rewind_to(point, restore),
+                confirm::Action::ResumeCall { token } => {
+                    self.answer_suspended_call(&token, manifatura::durable::WaitDecision::Allow)
+                        .await;
+                }
             },
         }
     }

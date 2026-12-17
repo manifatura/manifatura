@@ -103,6 +103,7 @@ pub(crate) struct UiOptions {
 pub(crate) struct Start {
     pub(crate) cwd: PathBuf,
     pub(crate) store: Arc<manifatura::store::JsonlStore>,
+    pub(crate) journal: Arc<dyn manifatura::durable::Journal>,
     pub(crate) options: ChatOptions,
     pub(crate) ui: UiOptions,
     /// The MCP servers to start beside it.
@@ -346,6 +347,7 @@ async fn screen(
     let Start {
         cwd,
         store,
+        journal,
         options,
         ui,
         mcp,
@@ -357,6 +359,7 @@ async fn screen(
     let mut loading = Some(tokio::spawn(crate::agent::prepare(
         cwd,
         store,
+        journal,
         options,
         mcp,
         Connections::load(),
@@ -754,6 +757,16 @@ impl App {
             Event::ActionResult { name, .. } if name == STDIN_TOOL => self.forget_finished(),
             Event::TurnCompleted { result, .. } => {
                 self.abort = None;
+                if let Ok(manifatura::TurnStatus::Suspended { kind, data }) = &result
+                    && let Some(token) = data["token"].as_str()
+                {
+                    let tool = data["tool"].as_str().unwrap_or("tool").to_owned();
+                    self.modal = Some(Modal::Confirm(Confirm::resume_call(
+                        token.to_owned(),
+                        tool,
+                        kind.clone(),
+                    )));
+                }
                 if matches!(result, Err(e) if !matches!(e, manifatura::Error::Aborted)) {
                     self.overflowed().await;
                 }
@@ -1545,6 +1558,57 @@ impl App {
         }
     }
 
+    /// Continues an interrupted or paused turn on the active session without adding a user prompt.
+    pub(super) async fn resume_turn(&mut self) {
+        let Some(ready) = &self.ready else { return };
+        let session = ready.session();
+        match session.inspect().await {
+            Ok(snap)
+                if snap.unanswered_calls.is_empty()
+                    && !matches!(
+                        snap.last_role,
+                        Some(manifatura::Role::User | manifatura::Role::Tool)
+                    ) =>
+            {
+                self.toast("Nothing to resume");
+                return;
+            }
+            Err(error) => {
+                self.view.notice(Level::Error, Self::session_error(&error));
+                return;
+            }
+            Ok(_) => {}
+        }
+        self.pin().await;
+        let Some(ready) = &self.ready else { return };
+        match ready.session().resume().await {
+            Ok(turn) => {
+                self.undo = None;
+                self.abort = Some(turn.abort_handle());
+                tokio::spawn(async move {
+                    let _ = turn.wait().await;
+                });
+            }
+            Err(error) => self.view.notice(Level::Error, Self::session_error(&error)),
+        }
+    }
+
+    /// Answers a suspended durable wait token and immediately resumes the turn.
+    pub(super) async fn answer_suspended_call(
+        &mut self,
+        token: &str,
+        decision: manifatura::durable::WaitDecision,
+    ) {
+        let Some(ready) = &self.ready else { return };
+        if let Err(error) = ready.durable.answer(token, decision).await {
+            self.view.notice(
+                Level::Error,
+                format!("Could not resolve paused call: {error}"),
+            );
+            return;
+        }
+        self.resume_turn().await;
+    }
     /// Starts the skill `name` from `/skill:name request`: its instructions go to the agent ahead of the request, so it
     /// needs no step to load them. The transcript shows what was typed.
     async fn start_skill(&mut self, name: &str, request: &str, line: &str) {
@@ -2044,9 +2108,18 @@ mod tests {
         servers: Vec<(String, crate::mcp::Entry)>,
         connections: Connections,
     ) -> Prepared {
-        crate::agent::prepare(dir.to_path_buf(), store, options, servers, Ok(connections))
-            .await
-            .unwrap()
+        let journal: Arc<dyn manifatura::durable::Journal> =
+            Arc::new(manifatura::durable::MemoryJournal::new());
+        crate::agent::prepare(
+            dir.to_path_buf(),
+            store,
+            journal,
+            options,
+            servers,
+            Ok(connections),
+        )
+        .await
+        .unwrap()
     }
 
     /// An API key that is never sent.
@@ -4180,7 +4253,7 @@ mod tests {
             .map(|c| c.text)
             .collect()
         };
-        assert_eq!(names("/re"), ["/rename", "/rewind"]);
+        assert_eq!(names("/re"), ["/rename", "/resume", "/rewind"]);
         assert!(completions("/ren", &[], &[], &[])[0].runs);
         assert!(names("/rename title").is_empty());
         assert_eq!(names("/s"), ["/sessions", "/status", "/skills", "/sidebar"]);

@@ -57,6 +57,12 @@ pub(super) const COMMANDS: &[Command] = &[
     Command::new("/new", "", "start a new session", Needs::Idle),
     Command::new("/rename", "", "rename the current session", Needs::Idle),
     Command::new(
+        "/resume",
+        "",
+        "continue an interrupted or paused turn",
+        Needs::Idle,
+    ),
+    Command::new(
         "/sessions",
         "",
         "resume or delete this directory's sessions",
@@ -283,6 +289,7 @@ impl App {
             "/rules" => self.show_rules(),
             "/new" => self.new_session(),
             "/rename" => self.open_rename(),
+            "/resume" => self.resume_turn().await,
             "/sessions" => self.open_sessions().await,
             "/rewind" => self.open_rewind().await,
             "/mcp" => self.open_mcp(argument),

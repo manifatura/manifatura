@@ -72,6 +72,12 @@ pub(crate) fn snapshots_dir(cwd: &Path) -> PathBuf {
         .join(format!("{}.git", slug(cwd)))
 }
 
+/// Where this directory's durable tool-call journals are kept, beside the sessions.
+pub(crate) fn journal_dir(cwd: &Path) -> PathBuf {
+    base("XDG_DATA_HOME", ".local/share")
+        .join("rho/journals")
+        .join(slug(cwd))
+}
 /// Where the tokens of MCP servers signed in to are kept.
 pub(crate) fn mcp_tokens() -> PathBuf {
     base("XDG_DATA_HOME", ".local/share").join("rho/mcp-tokens.json")
