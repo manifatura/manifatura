@@ -100,42 +100,38 @@ pub(crate) fn check() -> io::Result<()> {
 
 /// The Seatbelt policy and its parameters (`-D` definitions).
 fn policy(s: &Settings<'_>) -> (String, Vec<(String, PathBuf)>) {
-    if s.read_only {
-        // No writable roots, service lookups, localhost, Unix sockets or host terminals.
-        let policy = format!(
-            r#"(version 1)
-(deny default)
-(allow process-exec process-fork file-read* sysctl-read)
-(allow signal process-info* (target same-sandbox))
-(allow file-write-data (require-all (path "/dev/null") (vnode-type CHARACTER-DEVICE)))
-{CLOSING_POLICY}"#
-        );
-        return (policy, Vec::new());
-    }
     let mut policy = String::from(BASE_POLICY);
     let mut params = Vec::new();
     let mut allow = Vec::new();
     let mut anchors = Vec::new();
+    if let Some(ws) = s.workspace {
+        let key = "WRITABLE_WORKSPACE".to_string();
+        params.push((key.clone(), ws.to_path_buf()));
+        anchors.push(format!(
+            "(deny file-write-unlink (require-all (literal (param \"{key}\")) (vnode-type DIRECTORY)))"
+        ));
+        if s.protected.is_empty() {
+            allow.push(format!("(subpath (param \"{key}\"))"));
+        } else {
+            // In the workspace, everything but the protected names, which also may not be
+            // created.
+            let mut parts = vec![format!("(subpath (param \"{key}\"))")];
+            for (j, name) in s.protected.iter().enumerate() {
+                let pkey = format!("{key}_PROTECTED_{j}");
+                params.push((pkey.clone(), ws.join(name)));
+                parts.push(format!("(require-not (literal (param \"{pkey}\")))"));
+                parts.push(format!("(require-not (subpath (param \"{pkey}\")))"));
+            }
+            allow.push(format!("(require-all {})", parts.join(" ")));
+        }
+    }
     for (i, root) in s.writable.iter().enumerate() {
         let key = format!("WRITABLE_ROOT_{i}");
         params.push((key.clone(), root.clone()));
         anchors.push(format!(
             "(deny file-write-unlink (require-all (literal (param \"{key}\")) (vnode-type DIRECTORY)))"
         ));
-        if i > 0 || s.protected.is_empty() {
-            allow.push(format!("(subpath (param \"{key}\"))"));
-            continue;
-        }
-        // In the workspace, everything but the protected names, which also may not be
-        // created.
-        let mut parts = vec![format!("(subpath (param \"{key}\"))")];
-        for (j, name) in s.protected.iter().enumerate() {
-            let pkey = format!("{key}_PROTECTED_{j}");
-            params.push((pkey.clone(), root.join(name)));
-            parts.push(format!("(require-not (literal (param \"{pkey}\")))"));
-            parts.push(format!("(require-not (subpath (param \"{pkey}\")))"));
-        }
-        allow.push(format!("(require-all {})", parts.join(" ")));
+        allow.push(format!("(subpath (param \"{key}\"))"));
     }
     policy.push_str(&format!(
         "\n(allow file-write*\n  {}\n)\n",

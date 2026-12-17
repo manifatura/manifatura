@@ -64,15 +64,14 @@ async fn run(env: &dyn Env, script: &str, unsandboxed: bool) -> (i32, String) {
     )
 }
 
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn read_only_commands_inspect_nested_worktrees_without_changing_them() {
+#[tokio::test(flavor = "multi_thread")]
+async fn read_only_workspace_commands_inspect_nested_worktrees_without_changing_them() {
     let ws = Ws::new("inspection");
     let env = ws.sandbox();
     let (code, out) = run(&env, "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; for repo in one two; do git init -q \"$repo\" && echo before > \"$repo/file\" && git -C \"$repo\" add file && git -C \"$repo\" -c user.name=test -c user.email=test@example.org commit -qm initial || exit 1; done", false).await;
     assert_eq!(code, 0, "{out}");
     let index = std::fs::read(ws.dir.join("two/.git/index")).unwrap();
-    let env = env.read_only().unwrap();
+    let env = env.workspace_writable(false);
     let (code, out) = run(
         &env,
         "git -C one diff --name-status HEAD && git -C two show HEAD:file",
@@ -91,18 +90,6 @@ async fn read_only_commands_inspect_nested_worktrees_without_changing_them() {
     assert!(env.write(Path::new("two/file"), b"after").await.is_err());
     assert_eq!(std::fs::read(ws.dir.join("two/file")).unwrap(), b"before\n");
     assert_eq!(std::fs::read(ws.dir.join("two/.git/index")).unwrap(), index);
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    assert_ne!(
-        run(
-            &env,
-            &format!("echo ping > /dev/tcp/127.0.0.1/{port}"),
-            false
-        )
-        .await
-        .0,
-        0
-    );
     assert!(
         env.exec(ExecSpec {
             unsandboxed: true,
@@ -110,19 +97,6 @@ async fn read_only_commands_inspect_nested_worktrees_without_changing_them() {
         })
         .await
         .is_err()
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn read_only_fails_closed_without_socket_isolation() {
-    assert_eq!(
-        Ws::new("unsupported")
-            .sandbox()
-            .read_only()
-            .unwrap_err()
-            .kind(),
-        std::io::ErrorKind::Unsupported
     );
 }
 
@@ -227,6 +201,44 @@ async fn exec_refuses_output_files_outside_writable_roots() {
         .expect("stderr inside protected dir must be refused");
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     assert!(!protected_err.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_writable_false_blocks_workspace_writes_but_allows_extra_writable() {
+    let ws = Ws::new("ro-ws");
+    std::fs::write(ws.dir.join("keep.txt"), "hello").unwrap();
+    let extra = ws.outside.join("cache");
+    std::fs::create_dir_all(&extra).unwrap();
+    let env = ws.sandbox().workspace_writable(false).writable(&extra);
+
+    // Commands can read the workspace, write to extra writable dirs, and cannot write to workspace.
+    let (code, out) = run(&env, "cat keep.txt", false).await;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out, "hello");
+
+    let (code, _) = run(&env, "echo nope > new.txt", false).await;
+    assert_ne!(code, 0, "workspace write must fail");
+    assert!(!ws.dir.join("new.txt").exists());
+
+    let cache_file = extra.join("item.txt");
+    let (code, out) = run(
+        &env,
+        &format!("echo ok > '{}'", cache_file.display()),
+        false,
+    )
+    .await;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(std::fs::read_to_string(&cache_file).unwrap(), "ok\n");
+
+    // Env's own writes follow the same rules.
+    assert!(env.write(Path::new("direct.txt"), b"x").await.is_err());
+    assert!(!ws.dir.join("direct.txt").exists());
+    env.write(&extra.join("direct.txt"), b"ok").await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(extra.join("direct.txt")).unwrap(),
+        "ok"
+    );
+    assert!(env.describe().contains("read-only workspace"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

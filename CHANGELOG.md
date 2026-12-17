@@ -37,6 +37,12 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura-sandbox
 
+#### Breaking
+
+- `Sandbox::read_only` is removed: use `Sandbox::workspace_writable(false)` instead, which works on both macOS and Linux while keeping `writable` and `network` settings.
+
+#### Changes
+
 - `Sandbox::exec` validates `stdout` and `stderr` paths against writable roots and protected directories for all sandboxed commands.
 
 ## 0.12.0

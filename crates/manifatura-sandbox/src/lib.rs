@@ -49,10 +49,9 @@ mod backend;
 /// What a backend needs to wrap a command.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub(crate) struct Settings<'a> {
-    /// Commands cannot write files or connect to services.
-    #[cfg(target_os = "macos")]
-    pub read_only: bool,
-    /// Where writes are allowed; the first is the workspace.
+    /// The workspace when it is writable; protected names apply under it.
+    pub workspace: Option<&'a Path>,
+    /// Other writable roots (scratch dir, `/tmp`, and paths added with [`Sandbox::writable`]).
     pub writable: &'a [PathBuf],
     /// Names at the top of the workspace that stay read-only.
     pub protected: &'a [String],
@@ -74,8 +73,11 @@ const PROTECTED: &[&str] = &[".git", ".agents"];
 /// only where it allows. Reads, listings and the working directory are the wrapped env's.
 pub struct Sandbox<E> {
     inner: E,
-    read_only: bool,
-    /// Where writes are allowed, canonical. The first is the workspace.
+    /// The workspace, canonical. Writable when `workspace_writable` is true.
+    workspace: PathBuf,
+    workspace_writable: bool,
+    /// Other writable roots, canonical: the env's scratch directory, `/tmp`, and any added with
+    /// [`writable`](Self::writable).
     writable: Vec<PathBuf>,
     /// Names at the top of the workspace that stay read-only.
     protected: Vec<String>,
@@ -86,7 +88,8 @@ pub struct Sandbox<E> {
 impl<E> std::fmt::Debug for Sandbox<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Sandbox")
-            .field("read_only", &self.read_only)
+            .field("workspace", &self.workspace)
+            .field("workspace_writable", &self.workspace_writable)
             .field("writable", &self.writable)
             .field("protected", &self.protected)
             .field("network", &self.network)
@@ -105,10 +108,8 @@ impl<E: Env> Sandbox<E> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             backend::check()?;
-            let mut writable = vec![
-                std::fs::canonicalize(inner.cwd())?,
-                std::fs::canonicalize(inner.temp_dir())?,
-            ];
+            let workspace = std::fs::canonicalize(inner.cwd())?;
+            let mut writable = vec![std::fs::canonicalize(inner.temp_dir())?];
             if let Ok(tmp) = std::fs::canonicalize(backend::TMP)
                 && !writable.contains(&tmp)
             {
@@ -116,7 +117,8 @@ impl<E: Env> Sandbox<E> {
             }
             Ok(Self {
                 inner,
-                read_only: false,
+                workspace,
+                workspace_writable: true,
                 writable,
                 protected: PROTECTED.iter().map(|s| s.to_string()).collect(),
                 network: false,
@@ -138,6 +140,16 @@ impl<E: Env> Sandbox<E> {
         if let Ok(p) = std::fs::canonicalize(path) {
             self.writable.push(p);
         }
+        self
+    }
+
+    /// Controls whether commands and file tools may write to the workspace (default: `true`).
+    ///
+    /// When `false`, the workspace stays read-only while the env's scratch directory, `/tmp`,
+    /// any paths added with [`writable`](Self::writable), and [`network`](Self::network) still
+    /// apply.
+    pub fn workspace_writable(mut self, allow: bool) -> Self {
+        self.workspace_writable = allow;
         self
     }
 
@@ -166,19 +178,6 @@ impl<E: Env> Sandbox<E> {
         &self.inner
     }
 
-    /// Confines commands to inspection, without network, terminals or escalation.
-    /// The host may still spool command output in the env's private scratch directory.
-    pub fn read_only(mut self) -> io::Result<Self> {
-        if !cfg!(target_os = "macos") {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "read-only execution requires a backend that isolates local service sockets",
-            ));
-        }
-        self.read_only = true;
-        Ok(self)
-    }
-
     /// Refuses a write or removal outside the writable roots or into a protected name.
     fn check_write(&self, path: &Path) -> io::Result<()> {
         let resolved = real_path(&self.inner.resolve(path));
@@ -194,26 +193,25 @@ impl<E: Env> Sandbox<E> {
         let Some(resolved) = resolved else {
             return denied("its path leaves its directory with `..`");
         };
-        if self.read_only {
-            return if resolved.starts_with(&self.writable[1]) {
-                Ok(())
-            } else {
-                denied("read-only access")
-            };
-        }
-        let Some(root) = self.writable.iter().find(|r| resolved.starts_with(r)) else {
-            return denied("only the workspace and scratch directories are writable");
-        };
-        if root == &self.writable[0]
-            && let Some(Component::Normal(first)) = resolved
-                .strip_prefix(root)
-                .ok()
-                .and_then(|r| r.components().next())
+        if let Some(Component::Normal(first)) = resolved
+            .strip_prefix(&self.workspace)
+            .ok()
+            .and_then(|r| r.components().next())
             && self.protected.iter().any(|p| first == p.as_str())
         {
             return denied(&format!("`{}` is read-only", first.to_string_lossy()));
         }
-        Ok(())
+        if self.workspace_writable && resolved.starts_with(&self.workspace) {
+            return Ok(());
+        }
+        if self.writable.iter().any(|r| resolved.starts_with(r)) {
+            return Ok(());
+        }
+        denied(if self.workspace_writable {
+            "only the workspace and scratch directories are writable"
+        } else {
+            "the workspace is read-only"
+        })
     }
 }
 
@@ -254,12 +252,14 @@ impl<E: Env> Env for Sandbox<E> {
     }
 
     fn describe(&self) -> String {
-        if self.read_only {
-            return format!("read-only sandbox ({BACKEND}, no network)");
-        }
         format!(
-            "sandbox ({}: writes to the workspace and scratch directories, {}) over {}",
+            "sandbox ({}: {}, {}) over {}",
             BACKEND,
+            if self.workspace_writable {
+                "writes to the workspace and scratch directories"
+            } else {
+                "read-only workspace, writes to scratch directories only"
+            },
             if self.network {
                 "with the network"
             } else {
@@ -274,12 +274,6 @@ impl<E: Env> Env for Sandbox<E> {
     }
 
     async fn exec(&self, mut spec: ExecSpec) -> io::Result<Box<dyn Process>> {
-        if self.read_only && (spec.unsandboxed || spec.tty.is_some()) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "read-only commands cannot escalate or open a terminal",
-            ));
-        }
         if spec.unsandboxed {
             if !self.allow_unsandboxed {
                 return Err(io::Error::new(
@@ -297,8 +291,7 @@ impl<E: Env> Env for Sandbox<E> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let settings = Settings {
-                #[cfg(target_os = "macos")]
-                read_only: self.read_only,
+                workspace: self.workspace_writable.then_some(self.workspace.as_path()),
                 writable: &self.writable,
                 protected: &self.protected,
                 network: self.network,
@@ -319,7 +312,7 @@ impl<E: Env> Env for Sandbox<E> {
     }
 
     /// Runs the program in the sandbox, as [`exec`](Env::exec) runs a command: writes only where the
-    /// sandbox allows, the network only when it is on, read-only when the sandbox is.
+    /// sandbox allows and uses the network only when it is on.
     async fn spawn(&self, mut spec: SpawnSpec) -> io::Result<Spawned> {
         if spec.argv.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty argv"));
@@ -327,8 +320,7 @@ impl<E: Env> Env for Sandbox<E> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let settings = Settings {
-                #[cfg(target_os = "macos")]
-                read_only: self.read_only,
+                workspace: self.workspace_writable.then_some(self.workspace.as_path()),
                 writable: &self.writable,
                 protected: &self.protected,
                 network: self.network,
