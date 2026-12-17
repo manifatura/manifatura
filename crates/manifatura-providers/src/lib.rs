@@ -31,6 +31,8 @@ pub mod responses;
 mod sse;
 #[cfg(feature = "vertex")]
 pub mod vertex;
+#[cfg(feature = "gemini")]
+pub use vertex::Gemini;
 #[cfg(feature = "vertex")]
 pub use vertex::Vertex;
 
@@ -535,6 +537,7 @@ impl Models {
 /// - `llamacpp`: llama.cpp's server at `LLAMACPP_URL` (default `http://localhost:8080`).
 /// - `openai`: OpenAI's API, when `OPENAI_API_KEY` is set.
 /// - `openrouter`: OpenRouter, when `OPENROUTER_API_KEY` is set.
+/// - `google`: Gemini Developer API with `GEMINI_API_KEY` and the `gemini` feature.
 /// - `anthropic`: Anthropic's API, when `ANTHROPIC_API_KEY` is set (with the `anthropic`
 ///   feature).
 ///
@@ -559,6 +562,10 @@ pub fn from_env() -> Result<Models, ModelsError> {
     #[cfg(feature = "anthropic")]
     if let Some(key) = env_key("ANTHROPIC_API_KEY") {
         m.set("anthropic", Anthropic::new(key));
+    }
+    #[cfg(feature = "gemini")]
+    if let Some(key) = env_key("GEMINI_API_KEY") {
+        m.set("google", Gemini::key(key));
     }
     if let Some(spec) = env_key("MANIFATURA_MODEL") {
         if !m.knows(&spec) {

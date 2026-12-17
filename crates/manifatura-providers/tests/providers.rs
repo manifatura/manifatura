@@ -160,6 +160,23 @@ async fn collect(p: &dyn Provider, req: ModelRequest) -> (Vec<StreamEvent>, Resp
 #[cfg(feature = "vertex")]
 #[tokio::test]
 async fn vertex_key_and_signed_parallel_calls_round_trip() {
+    google_round_trip("/publishers/google", |url| {
+        manifatura_providers::Vertex::key("secret").base_url(url)
+    })
+    .await;
+}
+
+#[cfg(feature = "gemini")]
+#[tokio::test]
+async fn gemini_studio_key_and_signed_parallel_calls_round_trip() {
+    google_round_trip("/v1beta", |url| {
+        manifatura_providers::Gemini::key("secret").base_url(format!("{url}/v1beta/"))
+    })
+    .await;
+}
+
+#[cfg(feature = "vertex")]
+async fn google_round_trip<P: Provider>(prefix: &str, provider: impl FnOnce(String) -> P) {
     let parts = json!([
         {"text":"plan","thought":true,"thoughtSignature":"a"},
         {"text":"checking","thoughtSignature":"b"},
@@ -173,7 +190,7 @@ async fn vertex_key_and_signed_parallel_calls_round_trip() {
         sse(vec![]),
     ])
     .await;
-    let p = manifatura_providers::Vertex::key("secret").base_url(url);
+    let p = provider(url);
     let mut req = request();
     req.model = "gemini-3-flash-preview".into();
     req.reasoning = Some(Effort::High);
@@ -207,9 +224,9 @@ async fn vertex_key_and_signed_parallel_calls_round_trip() {
         })
     ));
     let (head, body) = &mock.requests()[1];
-    assert!(head.starts_with(
-        "POST /publishers/google/models/gemini-3-flash-preview:streamGenerateContent?alt=sse "
-    ));
+    assert!(head.starts_with(&format!(
+        "POST {prefix}/models/gemini-3-flash-preview:streamGenerateContent?alt=sse "
+    )));
     assert!(head.contains("x-goog-api-key: secret"));
     assert_eq!(
         body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
@@ -248,6 +265,26 @@ async fn vertex_gemini_four_uses_levels_not_budgets() {
         mock.requests()[0].1["generationConfig"]["thinkingConfig"],
         json!({"includeThoughts":true,"thinkingLevel":"XHIGH"})
     );
+}
+
+#[cfg(feature = "vertex")]
+#[tokio::test]
+async fn vertex_blocked_key_suggests_ai_studio_without_retrying() {
+    let (mock, url) = Mock::start(vec![Canned {
+        status: 403,
+        ..sse(vec![
+            r#"{"error":{"details":[{"reason":"API_KEY_SERVICE_BLOCKED"}]}}"#.into(),
+        ])
+    }])
+    .await;
+    let p = manifatura_providers::Vertex::key("secret").base_url(url);
+    let (_, r) = collect(&p, request()).await;
+    let StopReason::Error(e) = r.stop else {
+        panic!("expected blocked key");
+    };
+    assert!(e.message.contains("AI Studio"));
+    assert!(e.message.contains("HTTP 403"));
+    assert_eq!(mock.requests().len(), 1);
 }
 
 #[cfg(feature = "vertex")]

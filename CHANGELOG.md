@@ -9,7 +9,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura
 
-- New features: `providers-vertex` and `auth-google` (off by default).
+- New features: `providers-vertex`, `providers-gemini`, and `auth-google` (off by default).
 
 ### manifatura-auth
 
@@ -17,6 +17,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura-providers
 
+- `Gemini`, behind the `gemini` feature (off by default): streams Gemini models from the Gemini Developer API (AI Studio) with `Gemini::key`, and registers as `google` in `from_env()` when `GEMINI_API_KEY` is set.
 - `Vertex`, behind the `vertex` feature (off by default): streams Gemini models on Google Vertex AI with a Cloud API key (`Vertex::key`) or refreshable project credentials (`Vertex::project`), signed tool-call replay, thinking levels, and context-limit classification.
 
 ## 0.12.0

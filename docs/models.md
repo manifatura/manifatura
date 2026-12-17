@@ -142,6 +142,18 @@ An effort changed mid-session goes as a per-message effort, a `role: "system"` m
 
 `Provider::models` lists the API's `/v1/models`, with the efforts `model_info` knows of each. The API requires an output limit: a request with none asks for the most the model can write (its `max_output`), and when that is unknown too, the call fails before it is sent, with `ErrorKind::InvalidRequest`. `Anthropic::header` adds a header to every request, such as `anthropic-beta`, and `Anthropic::base_url` points it at a proxy. When the model declines to answer (`refusal`), the call ends with `StopReason::Error`, kind `Other`.
 
+## Google Gemini (AI Studio)
+
+Enable `providers-gemini` and set `GEMINI_API_KEY` for `providers::from_env()` to register the Gemini Developer API as `google`. Select a model such as `google/gemini-2.5-flash`. To register it explicitly:
+
+```rust
+use manifatura::providers::{Gemini, Models};
+let gemini = Gemini::key(std::env::var("GEMINI_API_KEY").unwrap());
+let models = Models::new().with("google", gemini);
+```
+
+This provider streams from `generativelanguage.googleapis.com`. It does not use Vertex credentials.
+
 ## Google Vertex AI
 
 Enable `providers-vertex` for Gemini with a Vertex express mode key. Register it explicitly:

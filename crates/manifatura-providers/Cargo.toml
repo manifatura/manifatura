@@ -19,6 +19,7 @@ responses = []
 # Anthropic's Messages API, with prompt caching.
 anthropic = []
 vertex = []
+gemini = ["vertex"]
 
 [dependencies]
 futures-util.workspace = true

@@ -13,6 +13,7 @@
 //! | `providers-responses` | [`providers::responses`]: OpenAI's Responses API, with pluggable credentials |
 //! | `providers-anthropic` | [`providers::anthropic`]: Anthropic's Messages API, with prompt caching |
 //! | `providers-vertex` | `providers::Vertex`: Gemini on Google Vertex AI |
+//! | `providers-gemini` | `providers::Gemini`: Gemini Developer API (AI Studio) |
 //! | `auth-google` | `auth::google::ApplicationDefault`: Google Cloud credentials for Vertex |
 //! | `store-jsonl` (default) | [`store`] |
 //! | `tools` (default) | [`tools`]: file tools, managed shell commands and [`tools::Local`], the env on this machine |
@@ -41,7 +42,8 @@ pub use manifatura_kit as kit;
     feature = "providers-openai",
     feature = "providers-responses",
     feature = "providers-anthropic",
-    feature = "providers-vertex"
+    feature = "providers-vertex",
+    feature = "providers-gemini"
 ))]
 pub use manifatura_providers as providers;
 

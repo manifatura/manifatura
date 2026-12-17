@@ -1,4 +1,4 @@
-//! Native Gemini streaming on Google Vertex AI.
+//! Native Gemini streaming on Google Vertex AI and the Gemini Developer API.
 pub use crate::credentials::{BearerFuture, Credentials};
 use crate::{
     acc::Acc,
@@ -17,6 +17,8 @@ use tokio::sync::mpsc;
 
 #[derive(Clone)]
 enum Auth {
+    #[cfg(feature = "gemini")]
+    Studio(String),
     Key(String),
     Project {
         path: String,
@@ -75,7 +77,7 @@ impl Vertex {
         Ok(Self {
             base: format!("https://{prefix}aiplatform.googleapis.com/v1"),
             auth: Auth::Project {
-                path: format!("/projects/{project}/locations/{location}"),
+                path: format!("/projects/{project}/locations/{location}/publishers/google"),
                 credentials: Arc::new(credentials),
             },
             http: http::Http::default(),
@@ -105,11 +107,13 @@ impl Vertex {
     ) -> Response {
         let mut acc = Acc::default();
         let path = match &self.auth {
-            Auth::Key(_) => "",
+            #[cfg(feature = "gemini")]
+            Auth::Studio(_) => "",
+            Auth::Key(_) => "/publishers/google",
             Auth::Project { path, .. } => path,
         };
         let url = format!(
-            "{}{path}/publishers/google/models/{}:streamGenerateContent?alt=sse",
+            "{}{path}/models/{}:streamGenerateContent?alt=sse",
             self.base, req.model
         );
         let body = gemini::body(&req).to_string();
@@ -122,6 +126,8 @@ impl Vertex {
                 .header("content-type", "application/json")
                 .body(body.clone());
             let request = match &self.auth {
+                #[cfg(feature = "gemini")]
+                Auth::Studio(key) => request.header("x-goog-api-key", key),
                 Auth::Key(key) => request.header("x-goog-api-key", key),
                 Auth::Project { credentials, .. } => tokio::select! {
                     _=abort.aborted()=>return acc.finish(Some(StopReason::Aborted)),
@@ -141,7 +147,15 @@ impl Vertex {
                 {
                     refused = true
                 }
-                Err(SendError::Failed(e)) => return Response::failed(e),
+                Err(SendError::Failed(mut e)) => {
+                    if matches!(self.auth, Auth::Key(_))
+                        && e.message.starts_with("HTTP 403:")
+                        && e.message.contains("API_KEY_SERVICE_BLOCKED")
+                    {
+                        e.message.insert_str(0, "This key cannot access Vertex AI. For an AI Studio key, use Google Gemini (AI Studio) instead. ");
+                    }
+                    return Response::failed(e);
+                }
             }
         };
         let mut error = None;
@@ -157,7 +171,7 @@ impl Vertex {
             ReadEnd::Network(e) => Response::error(ErrorKind::Network, e),
             ReadEnd::Aborted | ReadEnd::Closed => acc.finish(Some(StopReason::Aborted)),
             _ if acc.stop.is_none() => {
-                Response::error(ErrorKind::Network, "incomplete Vertex stream")
+                Response::error(ErrorKind::Network, "incomplete Gemini stream")
             }
             _ => acc.finish(None),
         }
@@ -181,5 +195,52 @@ impl Provider for Vertex {
                 .filter_map(|id| gemini::info(id))
                 .collect())
         })
+    }
+}
+
+/// Gemini Developer API with an AI Studio key. Register under `google`.
+#[cfg(feature = "gemini")]
+#[derive(Clone, Debug)]
+pub struct Gemini(Vertex);
+
+#[cfg(feature = "gemini")]
+impl Gemini {
+    /// Authenticate with an AI Studio API key.
+    pub fn key(key: impl Into<String>) -> Self {
+        Self(Vertex {
+            base: "https://generativelanguage.googleapis.com/v1beta".into(),
+            auth: Auth::Studio(key.into()),
+            http: http::Http::default(),
+        })
+    }
+
+    /// Replace the versioned API root for a proxy or test server.
+    pub fn base_url(self, base: impl Into<String>) -> Self {
+        Self(self.0.base_url(base))
+    }
+
+    /// Limit connection setup time.
+    pub fn connect_timeout(self, d: Duration) -> Self {
+        Self(self.0.connect_timeout(d))
+    }
+
+    /// Limit the wait between reads.
+    pub fn read_timeout(self, d: Duration) -> Self {
+        Self(self.0.read_timeout(d))
+    }
+}
+
+#[cfg(feature = "gemini")]
+impl Provider for Gemini {
+    fn stream(&self, req: ModelRequest, abort: Abort) -> BoxStream<'static, StreamEvent> {
+        self.0.stream(req, abort)
+    }
+
+    fn model_info(&self, id: &str) -> Option<ModelInfo> {
+        self.0.model_info(id)
+    }
+
+    fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, ProviderError>> {
+        self.0.models()
     }
 }
