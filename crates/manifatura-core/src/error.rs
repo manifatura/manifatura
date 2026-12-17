@@ -26,8 +26,10 @@ pub enum Error {
     Compaction(CompactionError),
     /// Neither the agent nor the runtime names a model.
     NoModel,
-    /// [`Session::branch`](crate::Session::branch) named an entry the session doesn't have.
+    /// A branch or fork named an entry the session doesn't have.
     NoEntry(String),
+    /// A fork named an entry that is not a user message.
+    NotUserMessage(String),
     /// The turn was aborted.
     Aborted,
     /// The session takes no more jobs: its worker is gone (`None`), or something panicked
@@ -47,6 +49,7 @@ impl std::fmt::Display for Error {
                 f.write_str("no model configured: use Agent::model or RuntimeBuilder::model")
             }
             Error::NoEntry(id) => write!(f, "no entry {id}"),
+            Error::NotUserMessage(id) => write!(f, "entry {id} is not a user message"),
             Error::Aborted => f.write_str("turn aborted"),
             Error::Closed(None) => f.write_str("session closed"),
             Error::Closed(Some(p)) => write!(f, "session closed: {p}"),
