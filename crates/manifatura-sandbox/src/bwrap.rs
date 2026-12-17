@@ -68,7 +68,9 @@ pub(crate) fn wrap(s: &Settings<'_>, spec: &ExecSpec) -> Vec<String> {
         let r = path(root);
         push(&["--bind", &r, &r]);
     }
-    if let Some(ws) = s.writable.first() {
+    if let Some(ws) = s.workspace {
+        let r = path(ws);
+        push(&["--bind", &r, &r]);
         for name in s.protected {
             let p = ws.join(name);
             if p.exists() {
