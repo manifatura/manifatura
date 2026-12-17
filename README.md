@@ -68,7 +68,7 @@ manifatura needs Rust 1.91 or newer; `Local` runs commands on Linux and macOS. E
 ## Documentation
 
 - [Getting started](docs/getting-started.md), and [Philosophy](docs/philosophy.md): what the core is, and how to tell where a change belongs
-- Guides: [sessions](docs/sessions.md), [hooks](docs/hooks.md), [tools](docs/tools.md), [environments](docs/environments.md), [approvals](docs/approvals.md), [models](docs/models.md), [system prompts](docs/system-prompts.md), [skills](docs/skills.md), [child agents](docs/child-agents.md)
+- Guides: [sessions](docs/sessions.md), [hooks](docs/hooks.md), [tools](docs/tools.md), [environments](docs/environments.md), [approvals](docs/approvals.md), [durable execution](docs/durable.md), [models](docs/models.md), [system prompts](docs/system-prompts.md), [skills](docs/skills.md), [child agents](docs/child-agents.md)
 - [API reference](https://docs.rs/manifatura) on docs.rs
 
 ## Status
