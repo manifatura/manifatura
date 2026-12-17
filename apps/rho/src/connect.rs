@@ -354,7 +354,7 @@ pub(crate) fn terminal(now: &Connections) -> anyhow::Result<Action> {
     use std::io::{IsTerminal, stdout};
     anyhow::ensure!(
         std::io::stdin().is_terminal() && stdout().is_terminal(),
-        "rho auth login needs a terminal; alternatively set OPENAI_API_KEY, ANTHROPIC_API_KEY or OPENROUTER_API_KEY"
+        "rho auth login needs a terminal; alternatively set OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY or GOOGLE_CLOUD_API_KEY"
     );
     enable_raw_mode()?;
     let mut out = stdout();
