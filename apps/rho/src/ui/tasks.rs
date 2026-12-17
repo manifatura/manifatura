@@ -46,9 +46,9 @@ pub(crate) enum Ended {
 
 impl Ended {
     /// How a turn with this result ended.
-    pub(crate) fn of(result: &Result<(), Error>) -> Self {
+    pub(crate) fn of(result: &Result<manifatura::TurnStatus, Error>) -> Self {
         match result {
-            Ok(()) => Self::Completed,
+            Ok(_) => Self::Completed,
             Err(Error::Aborted) => Self::Aborted,
             Err(_) => Self::Failed,
         }

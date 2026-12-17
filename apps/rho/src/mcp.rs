@@ -547,7 +547,7 @@ mod tests {
         let runtime = Runtime::builder().provider(provider.clone()).build();
         // A subagent's session is known by its lineage, not by its id.
         let top = runtime.session(&agent, SessionId::from("top"));
-        let child = top.child(&agent).await.unwrap();
+        let child = top.child(&agent, SessionId::new()).await.unwrap();
         child.prompt("Review").await.unwrap().wait().await.unwrap();
         let requests = provider.requests();
         assert!(requests[0].tools.is_empty());
@@ -584,7 +584,7 @@ mod tests {
         let runtime = Runtime::builder().provider(provider.clone()).build();
         let top = runtime.session(&agent, SessionId::from("top"));
         top.prompt("Plan").await.unwrap().wait().await.unwrap();
-        let child = top.child(&researcher).await.unwrap();
+        let child = top.child(&researcher, SessionId::new()).await.unwrap();
         child
             .prompt("Research")
             .await

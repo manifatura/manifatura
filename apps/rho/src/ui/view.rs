@@ -2147,7 +2147,10 @@ impl View {
                     self.push(Item::Facts(line));
                 }
                 match result {
-                    Ok(()) => {}
+                    Ok(manifatura::TurnStatus::Suspended { kind, .. }) => {
+                        self.notice(Level::Warn, format!("paused: {kind}"));
+                    }
+                    Ok(_) => {}
                     Err(Error::Aborted) => self.notice(Level::Warn, "interrupted"),
                     Err(error) => self.notice(Level::Error, format!("error: {error}")),
                 }
@@ -2879,7 +2882,7 @@ mod tests {
         });
         view.apply(&Event::TurnCompleted {
             turn,
-            result: Ok(()),
+            result: Ok(manifatura::TurnStatus::Completed),
             usage: Usage::default(),
         });
         let items = view.take_committed();

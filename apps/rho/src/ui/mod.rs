@@ -1625,7 +1625,7 @@ impl App {
             result: if aborted {
                 Err(manifatura::Error::Aborted)
             } else {
-                Ok(())
+                Ok(manifatura::TurnStatus::Completed)
             },
             usage: Default::default(),
         });
