@@ -18,6 +18,16 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura-core
 
+#### Breaking
+
+- `Turn::wait()` now returns `Result<TurnOutcome, Error>` (`TurnOutcome::Replied(Reply)` | `TurnOutcome::Suspended(Suspended)`) instead of `Result<Reply, Error>`, and `Event::TurnCompleted.result` now carries `Result<TurnStatus, Error>` (`TurnStatus::Completed` | `TurnStatus::Suspended { kind, data }`).
+- `hook::ToolResult` is now `#[non_exhaustive]` and exposes read-only `state_writes` and `custom` records written by the tool (`hook::ToolResult::new` constructs one in tests).
+- `Session::child`, `HookCx::child`, and `ToolCx::child` now require an explicit `SessionId` (matching `Runtime::session`), dropping core's auto-generated child id format so callers control deterministic or fresh (`SessionId::new()`) ids uniformly.
+
+#### Changes
+
+- Added `Session::resume()`, `hook::UnfinishedCalls` (`UnfinishedDecision::Interrupt` default, `UnfinishedDecision::Continue(tools)`), `ToolDecision::Suspend`, and `HookCx::suspend` for re-entrant, process-surviving turns without adding durability opinions to core.
+- Added zero-I/O boundary getters on `HookCx` (`leaf`, `last_message_entry`, `last_branch`, `entry_count`) and read-only `Session::inspect()` (`SessionSnapshot`).
 - `Session::set_state` and `Session::append_custom` return `Err(Error::Store(_))` instead of silently writing `null` when serialization fails; `HookCx` and `ToolCx` `set_state` and `custom` panic on unserializable values (caught by the hook/tool panic boundary) instead of erasing existing state.
 
 ### manifatura-mcp

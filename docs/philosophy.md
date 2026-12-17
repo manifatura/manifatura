@@ -1,6 +1,6 @@
 # Philosophy
 
-manifatura is a loop, and the points where the outside world plugs into it. The loop sends a prompt to a model, runs the tools it calls, gives back their results and repeats until the model is done, recording everything as entries of a session. The points are a few traits (`Provider`, `Env`, `Store`, `Tool`) and hooks. Whatever is neither the loop nor one of these points is not core.
+manifatura is a loop, and the points where the outside world plugs into it. The loop runs steps between durable boundaries—sending a prompt to a model, running the tools it calls, giving back their results and repeating until the model is done, recording everything as entries of a session—and a turn may stop at any boundary and continue later in another process. The points are a few traits (`Provider`, `Env`, `Store`, `Tool`) and hooks. Whatever is neither the loop nor one of these points is not core.
 
 ## Facts out, hooks decide
 
@@ -27,7 +27,7 @@ When the loop announces something, it runs hooks: every point an app may watch o
 
 ## Unseen until used
 
-An app that doesn't use a feature never sees it. Providers, tools and integrations sit behind features. Data of an app or a tool rides on a session as custom records, not new fields. Test helpers are a crate of their own, `manifatura-testing`, built like kit on the public traits.
+An app that doesn't use a feature never sees it. Providers, tools and integrations sit behind features. App history and annotations ride on a session as custom records, not new fields; mutable or cross-session operational state (queues, leases, timers, mid-batch checkpoints) belongs in its own trait/store outside core. Test helpers are a crate of their own, `manifatura-testing`, built like kit on the public traits.
 
 ## Contracts you can run
 
@@ -39,7 +39,7 @@ Behaviour comes from putting pieces together, not from settings: `Sandbox<Local>
 
 ## Rust's own shapes
 
-An outcome is a `Result`: a turn ends in `Ok` or in why not, and a tool call in its result or a `ToolFailure`. A cause is an enum variant with typed fields, such as `Error::Stopped { kind, data }`, so a caller matches on it instead of reading a string. Absence is an `Option`, never a flag beside the details it would explain. `Display` is a line for logs; what a person or the model reads is the app's to word.
+An outcome is a `Result`: a turn ends in `Ok(TurnOutcome)` (`Replied` or `Suspended`) or in `Err(Error)` for actual failures and aborts, and a tool call in its result or a `ToolFailure`. A cause is an enum variant with typed fields, such as `Error::Stopped { kind, data }`, so a caller matches on it instead of reading a string. Absence is an `Option`, never a flag beside the details it would explain. `Display` is a line for logs; what a person or the model reads is the app's to word.
 
 ## Testing a change against this
 

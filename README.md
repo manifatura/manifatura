@@ -73,7 +73,7 @@ manifatura needs Rust 1.91 or newer; `Local` runs commands on Linux and macOS. E
 
 ## Status
 
-manifatura is young: 0.x releases may change the API. A session survives a restart, but a turn that was running when the process died does not.
+manifatura is young: 0.x releases may change the API. Sessions survive restarts, and core provides re-entrant turn boundaries (`Session::resume`, `ToolDecision::Suspend`, `hook::UnfinishedCalls`) for durable execution crates built on top.
 
 ## Used by
 

@@ -17,9 +17,11 @@ let agent = Agent::new("…").on(move |e: hook::TurnEnd, cx| {
         if cx.lineage().is_some() {
             return hook::Next::Done; // children review nothing
         }
-        match cx.child(&reviewer).prompt(e.message.text()).await {
+        match cx.child(&reviewer, SessionId::new()).prompt(e.message.text()).await {
             Ok(turn) => match turn.wait().await {
-                Ok(r) if r.text.trim() != "none" => hook::Next::Continue(r.text),
+                Ok(TurnOutcome::Replied(r)) if r.text.trim() != "none" => {
+                    hook::Next::Continue(r.text)
+                }
                 _ => hook::Next::Done,
             },
             Err(_) => hook::Next::Done,

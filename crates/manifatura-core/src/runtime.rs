@@ -14,7 +14,7 @@ use tokio::sync::{OnceCell, broadcast, mpsc, oneshot};
 
 use crate::agent::Agent;
 use crate::compact::{CompactReport, Compactor};
-use crate::context::Live;
+use crate::context::{Live, SessionSnapshot};
 use crate::env::{Env, no_env_arc};
 use crate::error::{Error, Panicked};
 use crate::event::Event;
@@ -25,7 +25,7 @@ use crate::record::{
     Entry, Lineage, MemoryStore, Origin, RECORD_VERSION, Record, SessionId, Store, StoreError,
     new_id,
 };
-use crate::turn::{self, TurnJob};
+use crate::turn::{self, TurnInput, TurnJob};
 use crate::types::{
     Effort, ErrorKind, Message, ModelRequest, Response, StreamEvent, ToolSpec, Usage,
 };
@@ -47,6 +47,90 @@ pub struct Reply {
 impl std::fmt::Display for Reply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text)
+    }
+}
+
+/// A turn paused cleanly by a hook ([`ToolDecision::Suspend`](crate::hook::ToolDecision::Suspend)
+/// or [`HookCx::suspend`](crate::HookCx::suspend)). Continue later with [`Session::resume`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct Suspended {
+    /// The turn's id, as in its events.
+    pub turn: String,
+    /// What suspended it, in the hook's own terms.
+    pub kind: String,
+    /// What goes with it, such as a wait token or pending call id.
+    pub data: Value,
+    /// Tokens used over the turn before it suspended.
+    pub usage: Usage,
+}
+
+/// The non-error result of a turn ([`Turn::wait`]).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum TurnOutcome {
+    /// The turn finished with a reply.
+    Replied(Reply),
+    /// A hook suspended the turn cleanly; continue later with [`Session::resume`].
+    Suspended(Suspended),
+}
+
+impl TurnOutcome {
+    /// The reply, if the turn finished with one.
+    pub fn reply(&self) -> Option<&Reply> {
+        match self {
+            Self::Replied(r) => Some(r),
+            Self::Suspended(_) => None,
+        }
+    }
+
+    /// Unwraps the reply, if the turn finished with one.
+    pub fn into_reply(self) -> Option<Reply> {
+        match self {
+            Self::Replied(r) => Some(r),
+            Self::Suspended(_) => None,
+        }
+    }
+
+    /// The suspension details, if the turn was suspended.
+    pub fn suspended(&self) -> Option<&Suspended> {
+        match self {
+            Self::Suspended(s) => Some(s),
+            Self::Replied(_) => None,
+        }
+    }
+
+    /// Unwraps the suspension details, if the turn was suspended.
+    pub fn into_suspended(self) -> Option<Suspended> {
+        match self {
+            Self::Suspended(s) => Some(s),
+            Self::Replied(_) => None,
+        }
+    }
+
+    /// The turn's id, as in its events.
+    pub fn turn(&self) -> &str {
+        match self {
+            Self::Replied(r) => &r.turn,
+            Self::Suspended(s) => &s.turn,
+        }
+    }
+
+    /// Tokens used over the turn.
+    pub fn usage(&self) -> &Usage {
+        match self {
+            Self::Replied(r) => &r.usage,
+            Self::Suspended(s) => &s.usage,
+        }
+    }
+}
+
+impl std::fmt::Display for TurnOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Replied(r) => r.fmt(f),
+            Self::Suspended(s) => write!(f, "suspended: {}", s.kind),
+        }
     }
 }
 
@@ -237,13 +321,15 @@ fn open(rt: &Arc<RtInner>, agent: &Agent, id: SessionId, lineage: Option<Lineage
     }
 }
 
-/// Opens a new session started from `parent`, whose lineage is `parent_lineage`, with its own
-/// lineage in its header. Its turns are aborted with `link`.
+/// Opens (or reopens, when `id` already exists in the store) a child session started from
+/// `parent`. Its turns are aborted with `link`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_child(
     rt: &Arc<RtInner>,
     parent: &SessionId,
     parent_lineage: Option<Lineage>,
     agent: &Agent,
+    id: SessionId,
     origin: Origin,
     turn: Option<String>,
     link: Option<Abort>,
@@ -259,18 +345,6 @@ pub(crate) fn open_child(
         origin,
         turn,
     };
-    let name: String = agent
-        .name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let id = SessionId::from(format!("{}.{name}-{}", parent.as_str(), &new_id()[..8]));
     let mut child = open(rt, agent, id, Some(lineage));
     child.link = link;
     child
@@ -394,6 +468,7 @@ impl Shared {
     pub(crate) fn child(
         &self,
         agent: &Agent,
+        id: SessionId,
         origin: Origin,
         turn: Option<String>,
         link: Option<Abort>,
@@ -403,6 +478,7 @@ impl Shared {
             &self.id,
             self.lineage().cloned(),
             agent,
+            id,
             origin,
             turn,
             link,
@@ -410,11 +486,13 @@ impl Shared {
     }
 
     /// Records that an append failed: the store may hold part of it.
-    /// Stores `entries`. A new session's first write claims it and puts its header first.
-    pub(crate) async fn store(&self, entries: &[Entry]) -> Result<(), StoreError> {
+    /// Stores `entries`. A new session's first write claims it and puts its header first,
+    /// returning `true` when that header was written.
+    pub(crate) async fn store(&self, entries: &[Entry]) -> Result<bool, StoreError> {
         let store = &self.rt.store;
         let Some(header) = self.header.lock().unwrap().take() else {
-            return store.append(&self.id, entries).await;
+            store.append(&self.id, entries).await?;
+            return Ok(false);
         };
         let written = async {
             if !self.claimed.load(Ordering::SeqCst) {
@@ -437,7 +515,7 @@ impl Shared {
             // Nothing reached the store: the next write starts it.
             *self.header.lock().unwrap() = Some(header);
         }
-        written
+        written.map(|()| true)
     }
 
     pub(crate) fn mark_stale(&self) {
@@ -584,6 +662,10 @@ impl Shared {
             abort: abort.clone(),
             state: live.state.clone(),
             tools: Arc::from([]),
+            leaf: live.leaf.clone(),
+            last_message_entry: live.last_message_entry().map(str::to_string),
+            last_branch: live.last_branch.clone(),
+            entry_count: live.entry_count,
         }
     }
 
@@ -651,6 +733,7 @@ struct Snapshot {
     messages: Vec<Message>,
     state: BTreeMap<String, Value>,
     leaf: Option<String>,
+    summary: SessionSnapshot,
 }
 
 /// Work for the session worker. Everything that touches the context runs here, in order.
@@ -728,13 +811,47 @@ impl Session {
         );
         let sent = self.tx.send(Job::Turn(TurnJob {
             id: id.clone(),
-            input,
+            input: TurnInput::Prompt(input),
             abort: abort.clone(),
             link: self.link.clone(),
             done,
         }));
         if sent.is_err() {
             self.shared.dropped(&id, &id);
+            return Err(Error::Closed(None));
+        }
+        Ok(Turn {
+            id,
+            done: done_rx,
+            result: None,
+            events,
+            abort,
+            finished: false,
+        })
+    }
+
+    /// Continues a session without appending a new user message.
+    ///
+    /// - When unanswered tool calls sit at the end of the current branch, core runs
+    ///   [`hook::UnfinishedCalls`](crate::hook::UnfinishedCalls) and then continues the loop.
+    /// - When the current branch ends on a `User`, `Tool`, or `System` message (for example, after
+    ///   a crash mid-stream or a pre-model suspension), core calls the model directly.
+    /// - When the current branch already ends on a finished `Assistant` reply (or is empty),
+    ///   returns that reply without calling the model.
+    pub async fn resume(&self) -> Result<Turn, Error> {
+        self.shared.init().await?;
+        let id = new_id();
+        let events = self.shared.events.subscribe();
+        let abort = Abort::new();
+        let (done, done_rx) = oneshot::channel();
+        let sent = self.tx.send(Job::Turn(TurnJob {
+            id: id.clone(),
+            input: TurnInput::Resume,
+            abort: abort.clone(),
+            link: self.link.clone(),
+            done,
+        }));
+        if sent.is_err() {
             return Err(Error::Closed(None));
         }
         Ok(Turn {
@@ -813,24 +930,25 @@ impl Session {
         rx.await.unwrap_or(Err(Error::Closed(None)))
     }
 
-    /// Opens a new session started from this one by the app, running `agent`: a child, whose
-    /// header records its [`Lineage`] (this session, its root, its depth). Its id is this one's,
-    /// a dot, the agent's name and a few random characters. It is an ordinary session: prompt
-    /// it, subscribe to it, open it again by id. A tool or a hook starts one with
-    /// [`ToolCx::child`](crate::ToolCx::child) or [`HookCx::child`](crate::HookCx::child).
+    /// Opens (or reopens, when `id` already exists in the store) a child session started from this
+    /// one by the app, running `agent`: a child whose header records its [`Lineage`] (this
+    /// session, its root, its depth). Reopening an existing child preserves its stored lineage and
+    /// history. Pass `SessionId::new()` for a fresh random id, or a deterministic id to reattach
+    /// across restarts. A tool or a hook starts one with [`ToolCx::child`](crate::ToolCx::child)
+    /// or [`HookCx::child`](crate::HookCx::child).
     ///
     /// ```no_run
     /// # async fn demo(session: manifatura_core::Session) -> Result<(), manifatura_core::Error> {
-    /// use manifatura_core::Agent;
+    /// use manifatura_core::{Agent, SessionId};
     ///
     /// let explore = Agent::new("Answer one question about the code.").name("explore");
-    /// let child = session.child(&explore).await?;
-    /// let reply = child.prompt("Where is the tree projected?").await?.wait().await?;
+    /// let child = session.child(&explore, SessionId::new()).await?;
+    /// let outcome = child.prompt("Where is the tree projected?").await?.wait().await?;
     /// # Ok(()) }
     /// ```
-    pub async fn child(&self, agent: &Agent) -> Result<Session, Error> {
+    pub async fn child(&self, agent: &Agent, id: SessionId) -> Result<Session, Error> {
         self.shared.init().await?;
-        Ok(self.shared.child(agent, Origin::App, None, None))
+        Ok(self.shared.child(agent, id, Origin::App, None, None))
     }
 
     /// Where this session comes from, when another session started it.
@@ -996,6 +1114,12 @@ impl Session {
         Ok(self.snapshot().await?.state)
     }
 
+    /// A read-only summary of the current branch (after any queued work): leaf, latest message
+    /// role and entry id, unanswered tool calls, latest branch entry, and total entry count.
+    pub async fn inspect(&self) -> Result<SessionSnapshot, Error> {
+        Ok(self.snapshot().await?.summary)
+    }
+
     async fn snapshot(&self) -> Result<Snapshot, Error> {
         self.shared.init().await?;
         let (done, rx) = oneshot::channel();
@@ -1009,9 +1133,9 @@ impl Session {
 /// One queued or running turn.
 pub struct Turn {
     id: String,
-    done: oneshot::Receiver<Result<Reply, Error>>,
+    done: oneshot::Receiver<Result<TurnOutcome, Error>>,
     /// The result, once `done` resolved while reading events.
-    result: Option<Result<Reply, Error>>,
+    result: Option<Result<TurnOutcome, Error>>,
     events: broadcast::Receiver<Event>,
     abort: Abort,
     finished: bool,
@@ -1082,8 +1206,8 @@ impl Turn {
         }
     }
 
-    /// Waits for the turn to finish. Failed and aborted turns are errors.
-    pub async fn wait(self) -> Result<Reply, Error> {
+    /// Waits for the turn to finish or suspend. Failed and aborted turns are errors.
+    pub async fn wait(self) -> Result<TurnOutcome, Error> {
         match self.result {
             Some(r) => r,
             None => self.done.await.unwrap_or(Err(Error::Closed(None))),
@@ -1223,6 +1347,7 @@ async fn worker(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Job>) {
                     messages: live.messages.clone(),
                     state: (*live.state).clone(),
                     leaf: live.leaf.clone(),
+                    summary: live.snapshot(),
                 }));
             }
             Job::Record { record, done } => {
@@ -1281,12 +1406,18 @@ async fn branch(shared: &Arc<Shared>, live: &mut Live, leaf: Option<String>) -> 
         return Err(Error::NoEntry(leaf.unwrap_or_default()));
     }
     let e = Entry::new(None, Record::Branch { leaf: leaf.clone() });
-    if let Err(err) = shared.store(std::slice::from_ref(&e)).await {
-        shared.mark_stale();
-        return Err(err.into());
-    }
+    let wrote_header = match shared.store(std::slice::from_ref(&e)).await {
+        Ok(wrote) => wrote,
+        Err(err) => {
+            shared.mark_stale();
+            return Err(err.into());
+        }
+    };
     entries.push(e);
     *live = Live::project_at(&entries, leaf.as_deref());
+    if wrote_header {
+        live.entry_count += 1;
+    }
     shared.publish_status(live);
     let cx = shared.cx(live, None, None, &Abort::new());
     let leaf = live.leaf.clone();
@@ -1299,7 +1430,9 @@ impl Job {
     fn fail(self, shared: &Shared, e: Error) {
         match self {
             Job::Turn(j) => {
-                shared.dropped(&j.id, &j.id);
+                if matches!(j.input, TurnInput::Prompt(_)) {
+                    shared.dropped(&j.id, &j.id);
+                }
                 let _ = j.done.send(Err(e));
             }
             Job::Compact { done, .. } => {

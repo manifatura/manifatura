@@ -178,6 +178,7 @@ pub(crate) struct Ops {
     pub notes: Vec<String>,
     pub compact: Option<(Arc<dyn Compactor>, Option<String>)>,
     pub stop: Option<Stopped>,
+    pub suspend: Option<(String, Value)>,
 }
 
 /// What a hook can see and do.
@@ -189,6 +190,10 @@ pub struct HookCx {
     pub(crate) abort: Abort,
     pub(crate) state: Arc<BTreeMap<String, Value>>,
     pub(crate) tools: Arc<[Tool]>,
+    pub(crate) leaf: Option<String>,
+    pub(crate) last_message_entry: Option<String>,
+    pub(crate) last_branch: Option<String>,
+    pub(crate) entry_count: usize,
 }
 
 impl std::fmt::Debug for HookCx {
@@ -243,9 +248,10 @@ impl HookCx {
     /// should go on. The child is stored like any session, and its events go to its own
     /// subscribers. A child runs its agent's hooks: a hook that starts children from an agent
     /// that has the same hook should stop at some depth ([`lineage`](Self::lineage)).
-    pub fn child(&self, agent: &Agent) -> Session {
+    pub fn child(&self, agent: &Agent, id: SessionId) -> Session {
         self.shared.child(
             agent,
+            id,
             Origin::Hook,
             self.turn.clone(),
             Some(self.abort.clone()),
@@ -271,6 +277,30 @@ impl HookCx {
     /// The 1-based model call within the turn, from the first `Step` on.
     pub fn step(&self) -> Option<usize> {
         self.step
+    }
+
+    /// The entry id the next tree record will follow, without reading the store. `None` on an
+    /// empty branch.
+    pub fn leaf(&self) -> Option<&str> {
+        self.leaf.as_deref()
+    }
+
+    /// The entry id of the latest message on the current branch, without reading the store.
+    /// During `ToolCall`, `ToolResult`, and `UnfinishedCalls`, this is the assistant message entry
+    /// id that owns the tool batch, even if custom or state records were appended after it.
+    pub fn last_message_entry(&self) -> Option<&str> {
+        self.last_message_entry.as_deref()
+    }
+
+    /// The entry id of the most recent [`Record::Branch`](crate::Record::Branch), without reading
+    /// the store.
+    pub fn last_branch(&self) -> Option<&str> {
+        self.last_branch.as_deref()
+    }
+
+    /// Total number of entries stored in this session log, without reading the store.
+    pub fn entry_count(&self) -> usize {
+        self.entry_count
     }
 
     /// The tools of this step, as the `Step` hooks left them (deferred ones included). Empty
@@ -404,6 +434,20 @@ impl HookCx {
             .unwrap()
             .stop
             .get_or_insert_with(|| Stopped::new(kind, data));
+    }
+
+    /// Suspends the running turn at the next safe point (before the next model call at the
+    /// latest), ending it cleanly as [`TurnOutcome::Suspended`](crate::TurnOutcome::Suspended)
+    /// with `kind` and `data`. To cut a running model call short, also abort the turn
+    /// ([`abort`](Self::abort)): it still ends as suspended. The first suspend of a turn wins (a
+    /// [`stop`](Self::stop) takes precedence over a suspend). Outside turns it does nothing.
+    pub fn suspend(&self, kind: impl Into<String>, data: Value) {
+        self.shared
+            .ops
+            .lock()
+            .unwrap()
+            .suspend
+            .get_or_insert_with(|| (kind.into(), data));
     }
 
     /// Every record in the session.

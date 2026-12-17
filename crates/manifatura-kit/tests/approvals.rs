@@ -181,7 +181,7 @@ async fn a_subagents_request_names_its_root() {
         .name("child")
         .tool(tool)
         .hooks(approvals.approve_by(|_| true, manifatura_kit::call_scope));
-    let child = parent.child(&agent).await.unwrap();
+    let child = parent.child(&agent, SessionId::new()).await.unwrap();
     let (_, mut events) = approvals.watch();
     let turn = child.prompt("go").await.unwrap();
     let ApprovalEvent::Requested(r) = events.recv().await.unwrap() else {

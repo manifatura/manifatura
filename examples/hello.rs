@@ -29,11 +29,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::io::stdout().flush()?;
         }
     }
-    let reply = turn.wait().await?;
+    let outcome = turn.wait().await?;
     println!();
     eprintln!(
         "tokens: {} in, {} out",
-        reply.usage.input, reply.usage.output
+        outcome.usage().input,
+        outcome.usage().output
     );
     Ok(())
 }

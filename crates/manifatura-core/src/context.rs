@@ -8,11 +8,30 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::agent::Estimator;
 use crate::record::{Entry, Record};
 use crate::types::{Content, Effort, Message, Role, ToolCall};
+
+/// A read-only summary of a session's current branch ([`Session::inspect`](crate::Session::inspect)).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct SessionSnapshot {
+    /// The entry id the next tree record will follow; `None` on an empty branch.
+    pub leaf: Option<String>,
+    /// The entry id of the latest message on the current branch, if any.
+    pub last_message_entry: Option<String>,
+    /// The role of the latest message on the current branch, if any.
+    pub last_role: Option<Role>,
+    /// Tool calls on the last assistant message that have no recorded result yet.
+    pub unanswered_calls: Vec<ToolCall>,
+    /// The entry id of the most recent [`Record::Branch`], if the session has ever branched.
+    pub last_branch: Option<String>,
+    /// Total number of entries stored in this session log.
+    pub entry_count: usize,
+}
 
 /// A session's effort choice: `None` until it makes one, `Some(None)` for the model's default.
 type Choice = Option<Option<Effort>>;
@@ -20,6 +39,10 @@ type Choice = Option<Option<Effort>>;
 #[derive(Default)]
 pub(crate) struct Live {
     pub leaf: Option<String>,
+    /// The entry id of the most recent `Record::Branch` in the session log.
+    pub last_branch: Option<String>,
+    /// Total number of entries stored in the session log.
+    pub entry_count: usize,
     pub messages: Vec<Message>,
     /// The entry id of each message; empty for messages the projection synthesised.
     pub ids: Vec<String>,
@@ -107,12 +130,18 @@ impl Live {
         for e in &path {
             live.apply(e);
         }
+        live.entry_count = entries.len();
+        live.last_branch = entries.iter().rev().find_map(|e| match &e.record {
+            Record::Branch { .. } => Some(e.id.clone()),
+            _ => None,
+        });
         live.effort_changes = effort_changes(entries, &path);
         live
     }
 
     /// Folds one entry into the context. Used both for projection and for every append.
     pub fn apply(&mut self, e: &Entry) {
+        self.entry_count += 1;
         if !e.record.is_meta() {
             self.leaf = Some(e.id.clone());
         }
@@ -163,8 +192,29 @@ impl Live {
                 }
             }
             Record::Label { name } => self.label = Some(name.clone()),
+            Record::Branch { .. } => self.last_branch = Some(e.id.clone()),
             // The projection's leaf; an append never applies one.
-            Record::Header { .. } | Record::Custom { .. } | Record::Branch { .. } => {}
+            Record::Header { .. } | Record::Custom { .. } => {}
+        }
+    }
+
+    /// The entry id of the latest message on the current branch, if any.
+    pub fn last_message_entry(&self) -> Option<&str> {
+        self.ids
+            .last()
+            .filter(|id| !id.is_empty())
+            .map(String::as_str)
+    }
+
+    /// A read-only projection summary for [`Session::inspect`](crate::Session::inspect).
+    pub fn snapshot(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            leaf: self.leaf.clone(),
+            last_message_entry: self.last_message_entry().map(str::to_string),
+            last_role: self.messages.last().map(|m| m.role),
+            unanswered_calls: self.unanswered(),
+            last_branch: self.last_branch.clone(),
+            entry_count: self.entry_count,
         }
     }
 

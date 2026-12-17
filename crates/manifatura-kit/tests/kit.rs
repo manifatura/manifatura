@@ -271,7 +271,15 @@ async fn on_overflow_compacts_once_per_turn() {
         s.prompt(m).await.unwrap().wait().await.unwrap();
     }
     assert_eq!(
-        s.prompt("c").await.unwrap().wait().await.unwrap().text,
+        s.prompt("c")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .into_reply()
+            .unwrap()
+            .text,
         "three"
     );
     let last = p.requests()[4].clone();
@@ -741,7 +749,15 @@ async fn retry_retries_a_passing_failure() {
         &Agent::new("x").hooks(quick_retry().hooks()),
         SessionId::new(),
     );
-    let r = s.prompt("go").await.unwrap().wait().await.unwrap();
+    let r = s
+        .prompt("go")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .into_reply()
+        .unwrap();
     assert_eq!(r.text, "ok");
     assert_eq!(p.requests().len(), 3);
 }
@@ -805,7 +821,15 @@ async fn retry_honours_the_wait_the_provider_asked_for_up_to_max() {
     let agent = Agent::new("x").hooks(quick_retry().hooks());
     let s = runtime(&p).session(&agent, SessionId::new());
     assert_eq!(
-        s.prompt("go").await.unwrap().wait().await.unwrap().text,
+        s.prompt("go")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .into_reply()
+            .unwrap()
+            .text,
         "ok"
     );
 
@@ -829,7 +853,7 @@ fn gated(gate: Arc<tokio::sync::Notify>) -> Tool {
     })
 }
 
-fn stopped_at(r: &Result<Reply, Error>, limit: usize) -> bool {
+fn stopped_at(r: &Result<TurnOutcome, Error>, limit: usize) -> bool {
     matches!(r, Err(Error::Stopped(s)) if s.kind == "max_steps" && s.data == json!({ "limit": limit }))
 }
 
@@ -853,7 +877,15 @@ async fn max_steps_stops_the_turn_before_the_call_past_the_limit() {
         .text("two");
     let s = runtime(&p).session(&agent, SessionId::new());
     for want in ["one", "two"] {
-        let r = s.prompt("go").await.unwrap().wait().await.unwrap();
+        let r = s
+            .prompt("go")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .into_reply()
+            .unwrap();
         assert_eq!(r.text, want);
     }
 }
@@ -881,7 +913,10 @@ async fn a_persons_steer_starts_the_step_count_again_and_a_hooks_does_not() {
             gate.notify_one();
         }
     }
-    assert_eq!(turn.wait().await.unwrap().text, "done");
+    assert_eq!(
+        turn.wait().await.unwrap().into_reply().unwrap().text,
+        "done"
+    );
 
     // The same through `HookCx::steer`: the turn stops at the limit.
     let gate = Arc::new(tokio::sync::Notify::new());

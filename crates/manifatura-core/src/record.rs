@@ -22,7 +22,7 @@ pub const RECORD_VERSION: u32 = 1;
 /// A session's id: any string, or a new time-ordered one from [`SessionId::new`].
 ///
 /// A [`Store`] may refuse an id that is not [path-safe](Self::is_path_safe), as one that keeps
-/// sessions in files does. The ids manifatura makes ([`new`](Self::new), a child's) are.
+/// sessions in files does. The ids [`new`](Self::new) makes are.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SessionId(String);

@@ -38,7 +38,7 @@ Context use (`context_tokens` in events, hooks and `SessionStatus`) is what the 
 | `ActionStarted`, `ActionLog`, `ActionResult` | A tool call started, logged a line, finished: what the tool did (`outcome`, its result or a `ToolFailure`), what the model got (`sent`), and how long it ran. |
 | `Custom` | A hook or a tool recorded custom data; a tool's names its `call_id`, and comes before its result. |
 | `Compacted` | A compaction was written. |
-| `TurnCompleted` | The turn ended, with its `result`: `Ok(())`, or the same `Error` `turn.wait()` gives. |
+| `TurnCompleted` | The turn ended, with its `result`: `Ok(TurnStatus::Completed)`, `Ok(TurnStatus::Suspended { kind, data })`, or the same `Error` `turn.wait()` gives. |
 
 Between turns, `StatusChanged` follows `set_model`, `set_reasoning` and `set_label`, `BranchChanged` follows `branch`, and `SessionClosed` says something panicked outside a turn, so the session takes no more work. Every event of something recorded names its `entry`. State writes send no event: read `state` when you show it.
 
@@ -72,7 +72,7 @@ while let Ok(event) = events.recv().await {
 
 A client that falls behind the events (`RecvError::Lagged`) calls `watch` again and redraws. Opening a session is the same call, so there is one path, not two.
 
-`turn.wait()` returns a `Reply` (the final text, message and usage) or an `Error`:
+`turn.wait()` returns a `TurnOutcome` (`TurnOutcome::Replied(Reply)` or `TurnOutcome::Suspended(Suspended)`) or an `Error`. A suspended or interrupted session can continue without appending a new user message via `session.resume()`, and `session.inspect()` returns a read-only `SessionSnapshot` (`leaf`, `last_message_entry`, `last_role`, `unanswered_calls`, `last_branch`, `entry_count`):
 
 | Error | Meaning |
 | --- | --- |

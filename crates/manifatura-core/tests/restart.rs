@@ -51,7 +51,15 @@ async fn a_session_reopened_after_a_partly_stored_batch_goes_on_from_what_was_ke
     // The state writes that weren't kept aren't there.
     assert_eq!(s.state::<i64>("a").await.unwrap(), None);
 
-    let r = s.prompt("next").await.unwrap().wait().await.unwrap();
+    let r = s
+        .prompt("next")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .into_reply()
+        .unwrap();
     assert_eq!(r.text, "went on");
     let sent = &p.requests()[0].messages;
     let n = sent.len();

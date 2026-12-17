@@ -668,12 +668,13 @@ impl ToolCx {
     /// The call waits for what it awaits: a child prompted here holds the tool batch until it
     /// replies. The child is stored like any session, and its events go to its own
     /// subscribers, not this session's.
-    pub fn child(&self, agent: &Agent) -> Session {
+    pub fn child(&self, agent: &Agent, id: SessionId) -> Session {
         open_child(
             self.runtime.inner(),
             &self.session,
             self.lineage.clone(),
             agent,
+            id,
             Origin::Tool {
                 call: self.call_id.clone(),
             },
