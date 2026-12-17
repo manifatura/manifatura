@@ -477,11 +477,19 @@ impl McpServer {
 
     /// The server's tools, as deferred `<server>__<tool>` tools (unless `eager`).
     pub async fn tools(self: &Arc<Self>) -> Result<Vec<Tool>, String> {
-        let listed = self
-            .client
-            .peer()
-            .list_all_tools()
+        let timeout = self
+            .config
+            .timeout
+            .map(Duration::from_secs)
+            .unwrap_or(START_TIMEOUT);
+        let listed = tokio::time::timeout(timeout, self.client.peer().list_all_tools())
             .await
+            .map_err(|_| {
+                self.fail(&format!(
+                    "tools/list: no answer within {} s",
+                    timeout.as_secs()
+                ))
+            })?
             .map_err(|e| self.fail(&format!("tools/list: {e}")))?;
         Ok(listed
             .into_iter()
@@ -1001,5 +1009,40 @@ mod protocol {
         .expect("a call after the server exited ends")
         .unwrap();
         assert!(r.is_error, "{}", r.output);
+    }
+
+    #[tokio::test]
+    async fn listing_tools_times_out_when_server_stalls() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (sr, mut sw) = tokio::io::split(server);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(sr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg["method"].as_str() == Some("initialize") {
+                    let mut out = serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "protocolVersion": msg["params"]["protocolVersion"],
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "stall", "version": "1" }
+                        }
+                    }))
+                    .unwrap();
+                    out.push(b'\n');
+                    sw.write_all(&out).await.unwrap();
+                }
+                // Deliberately ignore `tools/list` to simulate a stalled server.
+            }
+        });
+        let (cr, cw) = tokio::io::split(client);
+        let cfg = ServerConfig {
+            timeout: Some(1),
+            ..Default::default()
+        };
+        let s = McpServer::connect("stall", cfg, cr, cw).await.unwrap();
+        let err = s.tools().await.unwrap_err();
+        assert!(err.contains("no answer within 1 s"), "{err}");
     }
 }
