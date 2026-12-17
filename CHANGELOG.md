@@ -5,6 +5,20 @@ All notable changes are recorded here. The project follows [Semantic Versioning]
 Each release lists its changes by crate, with breaking changes first under **Breaking**. New entries start from [`.github/release-notes.md`](.github/release-notes.md).
 
 
+## Unreleased
+
+### manifatura
+
+- New features: `providers-vertex` and `auth-google` (off by default).
+
+### manifatura-auth
+
+- `google::ApplicationDefault`, behind the `google` feature (off by default): discovers and refreshes Google Application Default Credentials for Vertex AI projects.
+
+### manifatura-providers
+
+- `Vertex`, behind the `vertex` feature (off by default): streams Gemini models on Google Vertex AI with a Cloud API key (`Vertex::key`) or refreshable project credentials (`Vertex::project`), signed tool-call replay, thinking levels, and context-limit classification.
+
 ## 0.12.0
 
 ### manifatura-core
