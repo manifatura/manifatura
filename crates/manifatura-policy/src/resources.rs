@@ -81,9 +81,10 @@ impl Resources {
     /// The simple commands of the shell line in the input field `field`
     /// ([`shell::parse`]), each matched by a pattern of the words it starts with
     /// (`git commit`; a trailing `*` or `:*` is ignored). A line with parts that cannot be
-    /// known before it runs is not read whole. The grant for a command is its program and,
-    /// for programs that have them, its subcommand ([`shell::suggest`]), and none for programs
-    /// that would allow anything (`rm`, `sudo`, `bash`, `python`, `curl`, …).
+    /// known before it runs, or that redirects output to a file, is not read whole. The grant
+    /// for a command is its program and, for programs that have them, its subcommand
+    /// ([`shell::suggest`]), and none for programs that would allow anything (`rm`, `sudo`,
+    /// `bash`, `python`, `curl`, …).
     pub fn shell(field: impl Into<String>) -> Self {
         let field = field.into();
         Self {
@@ -92,8 +93,9 @@ impl Resources {
                     return (Vec::new(), false);
                 };
                 let parsed = shell::parse(line);
+                let writes = parsed.commands.iter().any(|c| c.writes);
                 let commands = parsed.commands.iter().map(|c| render(&c.words)).collect();
-                (commands, !parsed.opaque)
+                (commands, !parsed.opaque && !writes)
             }),
             matches: Arc::new(|pattern, command| {
                 let prefix = shell_prefix(pattern);
@@ -233,24 +235,79 @@ fn split(text: &str) -> Vec<String> {
 
 /// Whether the glob `pattern` matches `path`: `*` and `?` within a segment, `**` across them.
 fn glob_matches(pattern: &str, path: &str) -> bool {
-    fn go(p: &[char], s: &[char]) -> bool {
-        match p {
-            [] => s.is_empty(),
-            ['*', '*', '/', rest @ ..] => {
-                // Zero or more whole segments.
-                go(rest, s) || (0..s.len()).any(|i| s[i] == '/' && go(rest, &s[i + 1..]))
-            }
-            ['*', '*', rest @ ..] => (0..=s.len()).any(|i| go(rest, &s[i..])),
-            ['*', rest @ ..] => (0..=s.len())
-                .take_while(|&i| i == 0 || s[i - 1] != '/')
-                .any(|i| go(rest, &s[i..])),
-            ['?', rest @ ..] => s.first().is_some_and(|&c| c != '/') && go(rest, &s[1..]),
-            [c, rest @ ..] => s.first() == Some(c) && go(rest, &s[1..]),
-        }
-    }
     let p: Vec<char> = pattern.chars().collect();
     let s: Vec<char> = path.chars().collect();
-    go(&p, &s)
+    let n = s.len();
+    let mut dp = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    dp[0] = true;
+
+    let mut pi = 0;
+    while pi < p.len() {
+        next.fill(false);
+        match &p[pi..] {
+            ['*', '*', '/', ..] => {
+                // Zero or more whole segments.
+                let mut open = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        next[j] = true;
+                        open = true;
+                    }
+                    if open && j < n && s[j] == '/' {
+                        next[j + 1] = true;
+                    }
+                }
+                pi += 3;
+            }
+            ['*', '*', ..] => {
+                let mut open = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        open = true;
+                    }
+                    if open {
+                        next[j] = true;
+                    }
+                }
+                pi += 2;
+            }
+            ['*', ..] => {
+                let mut open = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        open = true;
+                    }
+                    if open {
+                        next[j] = true;
+                    }
+                    if j < n && s[j] == '/' {
+                        open = false;
+                    }
+                }
+                pi += 1;
+            }
+            ['?', ..] => {
+                for j in 0..n {
+                    if dp[j] && s[j] != '/' {
+                        next[j + 1] = true;
+                    }
+                }
+                pi += 1;
+            }
+            [c, ..] => {
+                for j in 0..n {
+                    if dp[j] && s[j] == *c {
+                        next[j + 1] = true;
+                    }
+                }
+                pi += 1;
+            }
+            [] => break,
+        }
+        std::mem::swap(&mut dp, &mut next);
+    }
+    dp[n]
 }
 
 #[cfg(test)]
@@ -273,5 +330,17 @@ mod tests {
         assert!(glob_matches("src/**/*.rs", "src/a/b/lib.rs"));
         assert!(glob_matches("**", "any/thing"));
         assert!(glob_matches("a?c", "abc") && !glob_matches("a?c", "a/c"));
+    }
+
+    #[test]
+    fn pathological_globs_finish_in_polynomial_time() {
+        let pattern = "*a".repeat(30) + "*b";
+        let path = "a".repeat(60);
+        assert!(!glob_matches(&pattern, &path));
+
+        let deep = "**/".repeat(25) + "x";
+        let deep_path = "a/".repeat(40) + "y";
+        assert!(!glob_matches(&deep, &deep_path));
+        assert!(glob_matches(&deep, &("a/".repeat(40) + "x")));
     }
 }
