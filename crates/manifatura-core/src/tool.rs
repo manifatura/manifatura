@@ -720,9 +720,16 @@ impl ToolCx {
 
     /// Writes session state. The write is recorded with the tool batch; parallel writes to one
     /// key resolve in tool-call order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `value` fails to serialize to JSON.
     pub fn set_state(&self, key: impl Into<String>, value: impl Serialize) {
-        let v = serde_json::to_value(value).unwrap_or(Value::Null);
-        self.writes.lock().unwrap().push((key.into(), v));
+        let key = key.into();
+        let v = serde_json::to_value(value).unwrap_or_else(|e| {
+            panic!("session state value for `{key}` failed to serialize to JSON: {e}")
+        });
+        self.writes.lock().unwrap().push((key, v));
     }
 
     /// Removes a state key. Recorded like [`set_state`](Self::set_state).
@@ -733,9 +740,15 @@ impl ToolCx {
     /// Records custom data in the session tree, after the batch's tool results. It is emitted
     /// as [`Event::Custom`](crate::Event::Custom) when the call ends, before its result. It never enters the context: for what a tool
     /// knows about its call that the model does not need, such as a diff for a transcript.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `data` fails to serialize to JSON.
     pub fn custom(&self, kind: impl Into<String>, data: impl Serialize) {
-        let v = serde_json::to_value(data).unwrap_or(Value::Null);
-        self.custom.lock().unwrap().push((kind.into(), v));
+        let kind = kind.into();
+        let v = serde_json::to_value(data)
+            .unwrap_or_else(|e| panic!("custom record `{kind}` failed to serialize to JSON: {e}"));
+        self.custom.lock().unwrap().push((kind, v));
     }
 
     /// Emits an `action.log` event for this call.
