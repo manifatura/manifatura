@@ -727,6 +727,44 @@ async fn fork_copies_only_the_ancestry_before_the_user_message() {
 }
 
 #[tokio::test]
+async fn reopened_fork_keeps_only_the_selected_branch_state_and_custom_records() {
+    let store = mem();
+    let p = ScriptedProvider::new().text("first").text("second");
+    let rt = runtime(&p, store.clone());
+    let agent = Agent::new("x").on(|e: hook::Input, cx: HookCx| {
+        cx.set_state("selection", &e.text);
+        cx.custom("snapshot", json!(e.text));
+        std::future::ready(Some(e))
+    });
+    let s = rt.session(&agent, SessionId::new());
+    s.prompt("selected").await.unwrap().wait().await.unwrap();
+    let selected = message_id(&s.entries().await.unwrap(), "selected");
+    s.branch(None).await.unwrap();
+    s.prompt("sibling").await.unwrap().wait().await.unwrap();
+
+    let id = SessionId::new();
+    drop(s.fork(selected, id.clone()).await.unwrap());
+    let reopened = runtime(&ScriptedProvider::new(), store).session(&agent, id);
+    assert_eq!(
+        reopened
+            .state::<String>("selection")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("selected")
+    );
+    let records = reopened.entries().await.unwrap();
+    let snapshots: Vec<_> = records
+        .iter()
+        .filter_map(|e| match &e.record {
+            Record::Custom { kind, data } if kind == "snapshot" => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snapshots, [&json!("selected")]);
+}
+
+#[tokio::test]
 async fn fork_at_first_user_message_starts_an_independent_root() {
     let rt = runtime(&ScriptedProvider::new().text("reply"), mem());
     let agent = Agent::new("x");

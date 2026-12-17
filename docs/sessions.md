@@ -172,7 +172,9 @@ fork.prompt("Try a different approach.").await?.wait().await?;
 
 The fork copies the history **before** that message, even if the message is on another branch. Forking at the first user message gives you an empty conversation. The fork uses the same agent and current model and reasoning settings but has its own history, no label and no parent session. It does not send the selected message or change files.
 
-The files can go back too. With the `snapshots` feature (the `manifatura-snapshots` crate), a hook snapshots the working directory as each turn starts, as a git tree in a repository of its own (never the project's `.git`; what `.gitignore` leaves out is left out), and records it in the session:
+The fork copies state and custom records from the selected message's ancestors, not from sibling branches. Copying a snapshot reference does not restore files or give the fork a separate working directory.
+
+With the `snapshots` feature (the `manifatura-snapshots` crate), a hook snapshots the working directory as each turn starts, as a git tree in a repository of its own (never the project's `.git`; what `.gitignore` leaves out is left out), and records it in the session:
 
 ```rust
 use manifatura::snapshots::{Snapshots, before};
