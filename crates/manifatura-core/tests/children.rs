@@ -49,7 +49,10 @@ fn delegate(agent: Agent) -> Tool {
         move |input, cx: ToolCx| {
             let agent = agent.clone();
             async move {
-                let child = cx.child(&agent);
+                let child = cx.child(
+                    &agent,
+                    SessionId::from(format!("{}.helper-{}", cx.session_id(), cx.call_id())),
+                );
                 let reply = child
                     .prompt(input["task"].as_str().unwrap_or_default())
                     .await?
@@ -114,14 +117,26 @@ async fn the_app_starts_children_and_lineage_follows_the_tree() {
     };
     let rt = runtime(&p, Arc::new(MemoryStore::new()));
     let top = rt.session(&Agent::new("main"), SessionId::from("top"));
-    let child = top.child(&Agent::new("child").name("a b/c")).await.unwrap();
-    assert!(child.id().as_str().starts_with("top.a-b-c-"));
+    let child = top
+        .child(
+            &Agent::new("child").name("a b/c"),
+            SessionId::from("top.child-1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(child.id().as_str(), "top.child-1");
     child.prompt("hi").await.unwrap().wait().await.unwrap();
     let lineage = child.lineage().await.unwrap().unwrap();
     assert_eq!(lineage.origin, Origin::App);
     assert_eq!(lineage.turn, None);
 
-    let grandchild = child.child(&Agent::new("child")).await.unwrap();
+    let grandchild = child
+        .child(
+            &Agent::new("child"),
+            SessionId::from("top.child-1.grandchild"),
+        )
+        .await
+        .unwrap();
     grandchild.prompt("hi").await.unwrap().wait().await.unwrap();
     let lineage = grandchild.lineage().await.unwrap().unwrap();
     assert_eq!(&lineage.parent, child.id());
@@ -142,7 +157,7 @@ async fn a_hook_starts_a_child_and_stops_at_a_depth() {
                 if cx.lineage().is_some() {
                     return hook::Next::Done;
                 }
-                let child = cx.child(&Agent::new("child").name("reviewer"));
+                let child = cx.child(&Agent::new("child").name("reviewer"), SessionId::new());
                 let review = child
                     .prompt(e.message.text())
                     .await
@@ -201,7 +216,7 @@ async fn aborting_the_parent_turn_aborts_the_child() {
             move |_, cx: ToolCx| {
                 let result = result.clone();
                 async move {
-                    let child = cx.child(&Agent::new("slow"));
+                    let child = cx.child(&Agent::new("slow"), SessionId::new());
                     let r = child.prompt("wait").await.unwrap().wait().await;
                     *result.lock().unwrap() = Some(format!("{r:?}"));
                     Ok("stopped")

@@ -321,36 +321,10 @@ fn open(rt: &Arc<RtInner>, agent: &Agent, id: SessionId, lineage: Option<Lineage
     }
 }
 
-/// Opens a new session started from `parent`, whose lineage is `parent_lineage`, with its own
-/// lineage in its header. Its turns are aborted with `link`.
-pub(crate) fn open_child(
-    rt: &Arc<RtInner>,
-    parent: &SessionId,
-    parent_lineage: Option<Lineage>,
-    agent: &Agent,
-    origin: Origin,
-    turn: Option<String>,
-    link: Option<Abort>,
-) -> Session {
-    let name: String = agent
-        .name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let id = SessionId::from(format!("{}.{name}-{}", parent.as_str(), &new_id()[..8]));
-    open_child_with_id(rt, parent, parent_lineage, agent, id, origin, turn, link)
-}
-
-/// Opens (or reopens, when `id` already exists in the store) a child session with an explicit
-/// [`SessionId`]. Its turns are aborted with `link`.
+/// Opens (or reopens, when `id` already exists in the store) a child session started from
+/// `parent`. Its turns are aborted with `link`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn open_child_with_id(
+pub(crate) fn open_child(
     rt: &Arc<RtInner>,
     parent: &SessionId,
     parent_lineage: Option<Lineage>,
@@ -494,31 +468,12 @@ impl Shared {
     pub(crate) fn child(
         &self,
         agent: &Agent,
-        origin: Origin,
-        turn: Option<String>,
-        link: Option<Abort>,
-    ) -> Session {
-        open_child(
-            &self.rt,
-            &self.id,
-            self.lineage().cloned(),
-            agent,
-            origin,
-            turn,
-            link,
-        )
-    }
-
-    /// Opens (or reopens) a child session started from this one with an explicit [`SessionId`].
-    pub(crate) fn child_with_id(
-        &self,
-        agent: &Agent,
         id: SessionId,
         origin: Origin,
         turn: Option<String>,
         link: Option<Abort>,
     ) -> Session {
-        open_child_with_id(
+        open_child(
             &self.rt,
             &self.id,
             self.lineage().cloned(),
@@ -975,34 +930,25 @@ impl Session {
         rx.await.unwrap_or(Err(Error::Closed(None)))
     }
 
-    /// Opens a new session started from this one by the app, running `agent`: a child, whose
-    /// header records its [`Lineage`] (this session, its root, its depth). Its id is this one's,
-    /// a dot, the agent's name and a few random characters. It is an ordinary session: prompt
-    /// it, subscribe to it, open it again by id. A tool or a hook starts one with
-    /// [`ToolCx::child`](crate::ToolCx::child) or [`HookCx::child`](crate::HookCx::child).
+    /// Opens (or reopens, when `id` already exists in the store) a child session started from this
+    /// one by the app, running `agent`: a child whose header records its [`Lineage`] (this
+    /// session, its root, its depth). Reopening an existing child preserves its stored lineage and
+    /// history. Pass `SessionId::new()` for a fresh random id, or a deterministic id to reattach
+    /// across restarts. A tool or a hook starts one with [`ToolCx::child`](crate::ToolCx::child)
+    /// or [`HookCx::child`](crate::HookCx::child).
     ///
     /// ```no_run
     /// # async fn demo(session: manifatura_core::Session) -> Result<(), manifatura_core::Error> {
-    /// use manifatura_core::Agent;
+    /// use manifatura_core::{Agent, SessionId};
     ///
     /// let explore = Agent::new("Answer one question about the code.").name("explore");
-    /// let child = session.child(&explore).await?;
+    /// let child = session.child(&explore, SessionId::new()).await?;
     /// let outcome = child.prompt("Where is the tree projected?").await?.wait().await?;
     /// # Ok(()) }
     /// ```
-    pub async fn child(&self, agent: &Agent) -> Result<Session, Error> {
+    pub async fn child(&self, agent: &Agent, id: SessionId) -> Result<Session, Error> {
         self.shared.init().await?;
-        Ok(self.shared.child(agent, Origin::App, None, None))
-    }
-
-    /// Opens (or reopens, when `id` already exists in the store) a child session started from this
-    /// one with an explicit [`SessionId`]. Reopening an existing child preserves its stored
-    /// [`Lineage`] and history.
-    pub async fn child_with_id(&self, agent: &Agent, id: SessionId) -> Result<Session, Error> {
-        self.shared.init().await?;
-        Ok(self
-            .shared
-            .child_with_id(agent, id, Origin::App, None, None))
+        Ok(self.shared.child(agent, id, Origin::App, None, None))
     }
 
     /// Where this session comes from, when another session started it.

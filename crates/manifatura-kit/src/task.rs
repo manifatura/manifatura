@@ -439,12 +439,27 @@ impl Task {
         }
         let agent = (sub.build)(parent_agent).name(sub.name.clone());
         let parent = origin.session;
+        let safe_name = safe_id_part(&sub.name);
         let child = match origin.spawn {
-            Spawn::Call(cx) => cx.child(&agent),
-            Spawn::App(session) => match session.child(&agent).await {
-                Ok(child) => child,
-                Err(e) => return fail(format!("could not start subagent `{name}`: {e}")),
-            },
+            Spawn::Call(cx) => {
+                let id = SessionId::from(format!(
+                    "{}.{safe_name}-{}",
+                    parent.as_str(),
+                    safe_id_part(cx.call_id())
+                ));
+                cx.child(&agent, id)
+            }
+            Spawn::App(session) => {
+                let id = SessionId::from(format!(
+                    "{}.{safe_name}-{}",
+                    parent.as_str(),
+                    &new_id()[..8]
+                ));
+                match session.child(&agent, id).await {
+                    Ok(child) => child,
+                    Err(e) => return fail(format!("could not start subagent `{name}`: {e}")),
+                }
+            }
         };
         let child_id = child.id().clone();
 
@@ -616,4 +631,16 @@ fn cut(text: &str, max: usize) -> String {
         &text[..end],
         text.len() - end
     )
+}
+
+fn safe_id_part(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }

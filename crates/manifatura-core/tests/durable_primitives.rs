@@ -410,7 +410,7 @@ async fn hook_cx_boundary_getters_and_tool_result_writes_stay_in_sync() {
 }
 
 #[tokio::test]
-async fn deterministic_child_with_id_reattaches_across_restarts() {
+async fn deterministic_child_reattaches_across_restarts() {
     let store = mem();
     let parent_id = SessionId::from("workflow-1");
     let child_id = SessionId::from("workflow-1.step-review");
@@ -419,10 +419,7 @@ async fn deterministic_child_with_id_reattaches_across_restarts() {
     let p1 = ScriptedProvider::new().text("part 1");
     let rt1 = runtime(&p1, store.clone());
     let parent1 = rt1.session(&Agent::new("coord"), parent_id.clone());
-    let child1 = parent1
-        .child_with_id(&child_agent, child_id.clone())
-        .await
-        .unwrap();
+    let child1 = parent1.child(&child_agent, child_id.clone()).await.unwrap();
     assert_eq!(child1.id(), &child_id);
     let r1 = child1
         .prompt("review diff")
@@ -448,10 +445,7 @@ async fn deterministic_child_with_id_reattaches_across_restarts() {
     let p2 = ScriptedProvider::new();
     let rt2 = runtime(&p2, store.clone());
     let parent2 = rt2.session(&Agent::new("coord"), parent_id);
-    let child2 = parent2
-        .child_with_id(&child_agent, child_id.clone())
-        .await
-        .unwrap();
+    let child2 = parent2.child(&child_agent, child_id.clone()).await.unwrap();
     assert_eq!(child2.lineage().await.unwrap(), Some(lineage1));
     let history = child2.history().await.unwrap();
     assert_eq!(history.len(), 2);

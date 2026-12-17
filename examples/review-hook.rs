@@ -34,7 +34,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cx.clear_state("review.rounds");
                 return hook::Next::Done;
             }
-            let review = match cx.child(&reviewer).prompt(e.message.text()).await {
+            let review = match cx
+                .child(&reviewer, SessionId::new())
+                .prompt(e.message.text())
+                .await
+            {
                 Ok(turn) => turn.wait().await,
                 Err(e) => Err(e),
             };

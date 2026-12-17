@@ -122,7 +122,7 @@ The second argument, `HookCx`, reads the session and asks the loop for changes:
 | `stop(kind, data)` | Ends the turn at the next safe point, as `Error::Stopped` with the hook's own `kind` and `data`. With `abort()` too, it stops what is running now, and the turn still ends as stopped. The first stop of a turn wins. |
 | `suspend(kind, data)` | Pauses the turn cleanly at the next safe point as `TurnOutcome::Suspended` with `kind` and `data`. Continue later with `Session::resume()`. |
 | `leaf()`, `last_message_entry()`, `last_branch()`, `entry_count()` | Zero-I/O boundary facts on the current branch without reloading the store. |
-| `child(agent)`, `child_with_id(agent, id)` | Starts (or reopens, with an explicit id) another agent in a child session ([Agents that start agents](child-agents.md)). |
+| `child(agent, id)` | Opens (or reopens, when `id` exists) another agent in a child session ([Agents that start agents](child-agents.md)). |
 | `agent()`, `lineage()`, `root()` | The session's agent, and where the session comes from when another one started it. |
 | `env()`, `abort()`, `status()`, `entries()` | The env, the abort signal, the model and context use, the session's entries. |
 | `authorize(what)`, `run(event)` | Asks the hooks whether `what` may happen, or runs the hooks for a hook event of your own ([Asking hooks from a tool](#asking-hooks-from-a-tool)). |
@@ -278,11 +278,13 @@ let agent = Agent::new("…").on(move |e: hook::TurnEnd, cx| {
         if cx.lineage().is_some() {
             return hook::Next::Done; // a child reviews nothing
         }
-        let Ok(turn) = cx.child(&reviewer).prompt(e.message.text()).await else {
+        let Ok(turn) = cx.child(&reviewer, SessionId::new()).prompt(e.message.text()).await else {
             return hook::Next::Done;
         };
         match turn.wait().await {
-            Ok(review) if review.text.trim() != "none" => hook::Next::Continue(review.text),
+            Ok(TurnOutcome::Replied(review)) if review.text.trim() != "none" => {
+                hook::Next::Continue(review.text)
+            }
             _ => hook::Next::Done,
         }
     }

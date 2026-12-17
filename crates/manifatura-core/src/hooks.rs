@@ -248,20 +248,8 @@ impl HookCx {
     /// should go on. The child is stored like any session, and its events go to its own
     /// subscribers. A child runs its agent's hooks: a hook that starts children from an agent
     /// that has the same hook should stop at some depth ([`lineage`](Self::lineage)).
-    pub fn child(&self, agent: &Agent) -> Session {
+    pub fn child(&self, agent: &Agent, id: SessionId) -> Session {
         self.shared.child(
-            agent,
-            Origin::Hook,
-            self.turn.clone(),
-            Some(self.abort.clone()),
-        )
-    }
-
-    /// Opens (or reopens, when `id` already exists in the store) a child session with an explicit
-    /// [`SessionId`], started by this hook and running `agent`. Its turns are aborted when this
-    /// turn is.
-    pub fn child_with_id(&self, agent: &Agent, id: SessionId) -> Session {
-        self.shared.child_with_id(
             agent,
             id,
             Origin::Hook,

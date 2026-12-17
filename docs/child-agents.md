@@ -8,22 +8,23 @@ A child is an ordinary session, prompted, subscribed to and reopened like any ot
 
 | From | Call | Its `Origin` |
 | --- | --- | --- |
-| The app | `session.child(&agent).await?` or `session.child_with_id(&agent, id).await?` | `Origin::App` |
-| A tool | `cx.child(&agent)` or `cx.child_with_id(&agent, id)` on its `ToolCx` | `Origin::Tool { call }` |
-| A hook | `cx.child(&agent)` or `cx.child_with_id(&agent, id)` on its `HookCx` | `Origin::Hook` |
+| The app | `session.child(&agent, id).await?` | `Origin::App` |
+| A tool | `cx.child(&agent, id)` on its `ToolCx` | `Origin::Tool { call }` |
+| A hook | `cx.child(&agent, id)` on its `HookCx` | `Origin::Hook` |
 
 Its id is its parent's, a dot, the agent's name and a few random characters (`1a2b…-c3d4.explore-9f8e7d6c`). Its header records its `Lineage`: the parent, the top-level session it descends from (`root`), how deep it is (`depth`, 1 for a child of a top-level session), what started it (`origin`) and in which of the parent's turns (`turn`). `lineage()` on a `Session`, a `HookCx` or a `ToolCx` reads it, `root()` gives the top-level session, `SessionMeta::lineage` has it for every session a store lists, and `manifatura::lineage(&entries)` reads it from a session's entries. A child started from a tool or a hook is aborted with the turn that started it.
 
 ```rust
 // From the app: an explorer answers one question, outside the conversation.
 let explore = Agent::new("Answer one question about the code.").name("explore");
-let outcome = session.child(&explore).await?.prompt(question).await?.wait().await?;
+let outcome = session.child(&explore, SessionId::new()).await?.prompt(question).await?.wait().await?;
 
 // From a tool: the same, with the call's abort and lineage.
 let ask = Tool::new("ask_expert", "Ask an expert one question.").run(move |q: Question, cx: ToolCx| {
     let expert = expert.clone();
     async move {
-        let reply = cx.child(&expert).prompt(q.text).await?.wait().await?.into_reply();
+        let id = SessionId::from(format!("{}.{}", cx.session_id(), cx.call_id()));
+        let reply = cx.child(&expert, id).prompt(q.text).await?.wait().await?.into_reply();
         Ok(reply.map(|r| r.text).unwrap_or_default())
     }
 });
