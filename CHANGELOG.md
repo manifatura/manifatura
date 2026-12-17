@@ -11,10 +11,6 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 - New features: `durable`, `providers-vertex`, `providers-gemini`, and `auth-google` (off by default).
 
-### manifatura-durable
-
-- Added `manifatura-durable` (behind the `durable` feature on `manifatura`): `Journal` trait (`MemoryJournal`, atomic fsync-backed `FileJournal`), `Durable` hooks bundle (`hooks()` and `wrap(inner)` for composing with `manifatura-policy`/`kit::Approvals`) with `CrashRecovery` / `idempotent_tools` / `Gate`, `DurableApprovals` for process-surviving human approvals, and `testing::JournalChecks` conformance suite (feature `testing`).
-
 ### manifatura-auth
 
 - `google::ApplicationDefault`, behind the `google` feature (off by default): discovers and refreshes Google Application Default Credentials for Vertex AI projects.
@@ -24,15 +20,25 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 #### Breaking
 
+- Replaced `Content::Image { media_type, data }` with `Content::Media { media_type, source: MediaSource }` (`MediaSource::Base64` | `MediaSource::Url`), with convenience constructors `Content::image`, `Content::image_url`, `Content::media`, and `Content::media_url`.
 - `Turn::wait()` now returns `Result<TurnOutcome, Error>` (`TurnOutcome::Replied(Reply)` | `TurnOutcome::Suspended(Suspended)`) instead of `Result<Reply, Error>`, and `Event::TurnCompleted.result` now carries `Result<TurnStatus, Error>` (`TurnStatus::Completed` | `TurnStatus::Suspended { kind, data }`).
 - `hook::ToolResult` is now `#[non_exhaustive]` and exposes read-only `state_writes` and `custom` records written by the tool (`hook::ToolResult::new` constructs one in tests).
 - `Session::child`, `HookCx::child`, and `ToolCx::child` now require an explicit `SessionId` (matching `Runtime::session`), dropping core's auto-generated child id format so callers control deterministic or fresh (`SessionId::new()`) ids uniformly.
 
 #### Changes
 
+- Added `OutputFormat` (`JsonObject`, `JsonSchema { name, schema, strict }`), `ModelRequest::output`, and `ModelInfo::structured_output`.
 - Added `Session::resume()`, `hook::UnfinishedCalls` (`UnfinishedDecision::Interrupt` default, `UnfinishedDecision::Continue(tools)`), `ToolDecision::Suspend`, and `HookCx::suspend` for re-entrant, process-surviving turns without adding durability opinions to core.
 - Added zero-I/O boundary getters on `HookCx` (`leaf`, `last_message_entry`, `last_branch`, `entry_count`) and read-only `Session::inspect()` (`SessionSnapshot`).
 - `Session::set_state` and `Session::append_custom` return `Err(Error::Store(_))` instead of silently writing `null` when serialization fails; `HookCx` and `ToolCx` `set_state` and `custom` panic on unserializable values (caught by the hook/tool panic boundary) instead of erasing existing state.
+
+### manifatura-durable
+
+- New, as `manifatura::durable` behind the `durable` feature (off by default): `Journal` trait (`MemoryJournal`, atomic fsync-backed `FileJournal`), `Durable` hooks bundle (`hooks()` and `wrap(inner)` for composing with `manifatura-policy`/`kit::Approvals`) with `CrashRecovery` / `idempotent_tools` / `Gate`, `DurableApprovals` for process-surviving human approvals, and `testing::JournalChecks` conformance suite (feature `testing`).
+
+### manifatura-kit
+
+- Added `generate` (`generate_text`, `generate_json`, `generate_object<T>`, `Generated<T>`, `GenerateError`) for single-shot, non-loop structured generation on any `Provider`.
 
 ### manifatura-mcp
 
@@ -45,6 +51,8 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura-providers
 
+- Added native `OutputFormat` serialization across OpenAI Chat (`response_format` + `Compat::structured_outputs`), OpenAI Responses (`text.format`), Anthropic (`output_config.format`), and Gemini/Vertex (`generationConfig.responseMimeType` + `responseJsonSchema`), returning `ErrorKind::InvalidRequest` when unsupported; added `ModelOverride::structured_output`.
+- Mapped `Content::Media` (`MediaSource::Base64` and `MediaSource::Url`) for images, PDFs, and audio across all four adapters, returning `ErrorKind::InvalidRequest` for unsupported MIME types instead of silently dropping them.
 - `Gemini`, behind the `gemini` feature (off by default): streams Gemini models from the Gemini Developer API (AI Studio) with `Gemini::key`, and registers as `google` in `from_env()` when `GEMINI_API_KEY` is set.
 - `Vertex`, behind the `vertex` feature (off by default): streams Gemini models on Google Vertex AI with a Cloud API key (`Vertex::key`) or refreshable project credentials (`Vertex::project`), signed tool-call replay, thinking levels, and context-limit classification.
 - SSE event buffering is capped at 16 MiB so an unterminated or oversized event fails the stream instead of growing without bound.

@@ -15,8 +15,9 @@ use std::sync::Arc;
 
 use futures_util::stream::BoxStream;
 use manifatura_core::{
-    Abort, Content, ErrorKind, Grammar, Message, ModelRequest, Phase, Provider, ProviderError,
-    Response, Role, StopReason, StreamEvent, TEXT_INPUT, ToolFormat, ToolSpec, system_note_text,
+    Abort, Content, ErrorKind, Grammar, MediaSource, Message, ModelRequest, OutputFormat, Phase,
+    Provider, ProviderError, Response, Role, StopReason, StreamEvent, TEXT_INPUT, ToolFormat,
+    ToolSpec, system_note_text,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -191,7 +192,7 @@ fn text_of(input: &Value) -> String {
 
 impl Responses {
     /// The request body for `req`.
-    pub(crate) fn body(&self, req: &ModelRequest) -> Value {
+    pub(crate) fn body(&self, req: &ModelRequest) -> Result<Value, ProviderError> {
         let ns = self.namespace.as_ref().map(|(n, _)| n.as_str());
         let text_tools: HashSet<&str> = req
             .tools
@@ -206,7 +207,7 @@ impl Responses {
         };
         let mut input = Vec::new();
         for m in &req.messages {
-            replay.push(&mut input, m);
+            replay.push(&mut input, m)?;
         }
         let mut b = json!({
             "model": req.model,
@@ -250,7 +251,28 @@ impl Responses {
         {
             b["max_output_tokens"] = json!(n);
         }
-        b
+        if let Some(output) = &req.output {
+            b["text"]["format"] = match output {
+                OutputFormat::JsonObject => json!({ "type": "json_object" }),
+                OutputFormat::JsonSchema {
+                    name,
+                    schema,
+                    strict,
+                } => json!({
+                    "type": "json_schema",
+                    "name": name,
+                    "schema": schema,
+                    "strict": strict,
+                }),
+                _ => {
+                    return Err(ProviderError::new(
+                        ErrorKind::InvalidRequest,
+                        "unsupported OutputFormat variant",
+                    ));
+                }
+            };
+        }
+        Ok(b)
     }
 }
 
@@ -265,7 +287,7 @@ struct Replay<'a> {
 }
 
 impl Replay<'_> {
-    fn push(&mut self, out: &mut Vec<Value>, m: &Message) {
+    fn push(&mut self, out: &mut Vec<Value>, m: &Message) -> Result<(), ProviderError> {
         match m.role {
             Role::Tool => {
                 for c in &m.content {
@@ -336,26 +358,66 @@ impl Replay<'_> {
             }
             Role::User | Role::System => {
                 // System notes go as user text: some routes reject system-role items.
-                let parts: Vec<Value> = m
-                .content
-                .iter()
-                .filter_map(|c| match c {
-                    Content::Text { text, .. } if m.role == Role::System => {
-                        Some(json!({ "type": "input_text", "text": system_note_text(text) }))
+                let mut parts = Vec::new();
+                for c in &m.content {
+                    match c {
+                        Content::Text { text, .. } if m.role == Role::System => {
+                            parts.push(
+                                json!({ "type": "input_text", "text": system_note_text(text) }),
+                            );
+                        }
+                        Content::Text { text, .. } => {
+                            parts.push(json!({ "type": "input_text", "text": text }));
+                        }
+                        Content::Media { media_type, source } => {
+                            parts.push(responses_media_part(media_type, source)?);
+                        }
+                        _ => {}
                     }
-                    Content::Text { text, .. } => Some(json!({ "type": "input_text", "text": text })),
-                    Content::Image { media_type, data } => Some(json!({
-                        "type": "input_image", "image_url": format!("data:{media_type};base64,{data}")
-                    })),
-                    _ => None,
-                })
-                .collect();
+                }
                 if !parts.is_empty() {
                     out.push(json!({ "type": "message", "role": "user", "content": parts }));
                 }
             }
         }
+        Ok(())
     }
+}
+
+fn responses_media_part(media_type: &str, source: &MediaSource) -> Result<Value, ProviderError> {
+    if media_type.starts_with("image/") {
+        let url = match source {
+            MediaSource::Base64(data) => format!("data:{media_type};base64,{data}"),
+            MediaSource::Url(url) => url.clone(),
+            _ => {
+                return Err(ProviderError::new(
+                    ErrorKind::InvalidRequest,
+                    "unsupported MediaSource variant",
+                ));
+            }
+        };
+        return Ok(json!({ "type": "input_image", "image_url": url }));
+    }
+    if media_type == "application/pdf" {
+        return match source {
+            MediaSource::Base64(data) => Ok(json!({
+                "type": "input_file",
+                "file_data": format!("data:{media_type};base64,{data}")
+            })),
+            MediaSource::Url(url) => Ok(json!({
+                "type": "input_file",
+                "file_url": url
+            })),
+            _ => Err(ProviderError::new(
+                ErrorKind::InvalidRequest,
+                "unsupported MediaSource variant",
+            )),
+        };
+    }
+    Err(ProviderError::new(
+        ErrorKind::InvalidRequest,
+        format!("OpenAI Responses API does not support media type `{media_type}`"),
+    ))
 }
 
 /// The kind of a failure the API reports by code.
@@ -383,7 +445,10 @@ fn kind_of(code: &str) -> ErrorKind {
 
 impl Responses {
     async fn run(self, req: ModelRequest, abort: Abort, tx: mpsc::Sender<StreamEvent>) {
-        let body = self.body(&req).to_string();
+        let body = match self.body(&req) {
+            Ok(b) => b.to_string(),
+            Err(e) => return http::finish(&tx, Response::failed(e)).await,
+        };
         let url = format!("{}/responses", self.base);
         let mut refused = false;
         let resp = loop {
@@ -642,7 +707,7 @@ mod tests {
 
     #[test]
     fn plain_body() {
-        let b = Responses::new("http://x").body(&req());
+        let b = Responses::new("http://x").body(&req()).unwrap();
         assert_eq!(b["store"], false);
         assert_eq!(b["stream"], true);
         assert_eq!(b["instructions"], "sys");
@@ -665,24 +730,28 @@ mod tests {
     #[test]
     fn a_reasoning_summary_is_sent_only_when_asked_for() {
         let r = req().reasoning(manifatura_core::Effort::High);
-        let b = Responses::new("http://x").body(&r);
+        let b = Responses::new("http://x").body(&r).unwrap();
         assert_eq!(b["reasoning"], json!({ "effort": "high" }));
         let b = Responses::new("http://x")
             .reasoning_summary(ReasoningSummary::Auto)
-            .body(&r);
+            .body(&r)
+            .unwrap();
         assert_eq!(
             b["reasoning"],
             json!({ "effort": "high", "summary": "auto" })
         );
         let b = Responses::new("http://x")
             .reasoning_summary(ReasoningSummary::Concise)
-            .body(&req());
+            .body(&req())
+            .unwrap();
         assert_eq!(b["reasoning"], json!({ "summary": "concise" }));
     }
 
     #[test]
     fn tool_choice_off_keeps_the_tools() {
-        let b = Responses::new("http://x").body(&req().tool_choice(ToolChoice::Off));
+        let b = Responses::new("http://x")
+            .body(&req().tool_choice(ToolChoice::Off))
+            .unwrap();
         assert_eq!(b["tool_choice"], "none");
         assert_eq!(b["tools"][0]["name"], "read");
     }
@@ -692,7 +761,8 @@ mod tests {
         let b = Responses::new("http://x")
             .namespace("ws", "Workspace tools")
             .max_output_tokens(false)
-            .body(&req());
+            .body(&req())
+            .unwrap();
         assert!(b.get("max_output_tokens").is_none());
         assert_eq!(b["tools"][0]["type"], "namespace");
         assert_eq!(b["tools"][0]["name"], "ws");
@@ -745,7 +815,8 @@ mod tests {
         ]);
         let b = Responses::new("http://x")
             .namespace("ws", "Workspace tools")
-            .body(&req);
+            .body(&req)
+            .unwrap();
         let tools = b["tools"].as_array().unwrap();
         assert_eq!(
             tools.len(),
@@ -770,6 +841,38 @@ mod tests {
         assert_eq!(input[3]["type"], "custom_tool_call_output");
         assert_eq!(input[3]["call_id"], "c1");
         assert_eq!(input[4]["type"], "function_call_output");
+    }
+
+    #[test]
+    fn structured_output_and_media_serialize_in_responses_format() {
+        let schema = json!({"type": "object"});
+        let r = ModelRequest::new(
+            "gpt-5",
+            vec![Message::new(
+                Role::User,
+                vec![
+                    Content::image("image/png", "AAAA"),
+                    Content::image_url("image/png", "https://example.com/a.png"),
+                    Content::media("application/pdf", "JVBERi0="),
+                    Content::media_url("application/pdf", "https://example.com/a.pdf"),
+                ],
+            )],
+        )
+        .output(OutputFormat::json_schema("plan", schema.clone()));
+        let b = Responses::new("http://x").body(&r).unwrap();
+        assert_eq!(
+            b["text"]["format"],
+            json!({"type": "json_schema", "name": "plan", "schema": schema, "strict": true})
+        );
+        let content = b["input"][0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "input_image");
+        assert_eq!(content[1]["image_url"], "https://example.com/a.png");
+        assert_eq!(content[2]["type"], "input_file");
+        assert_eq!(
+            content[2]["file_data"],
+            "data:application/pdf;base64,JVBERi0="
+        );
+        assert_eq!(content[3]["file_url"], "https://example.com/a.pdf");
     }
 
     #[test]

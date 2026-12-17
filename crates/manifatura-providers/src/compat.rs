@@ -20,7 +20,7 @@ pub use crate::cache::CacheTtl;
 ///     .cache(CacheMarkers::ForModels(vec!["anthropic/".into()]));
 /// assert_eq!(c, Compat::openrouter());
 /// ```
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Compat {
@@ -34,6 +34,28 @@ pub struct Compat {
     pub cache: CacheMarkers,
     /// How long marked prompts stay cached; the server's own default when `None`.
     pub cache_ttl: Option<CacheTtl>,
+    /// Whether the server accepts OpenAI-style `response_format` for structured outputs.
+    /// `true` by default; set to `false` for older OpenAI-compatible servers so structured
+    /// output requests fail loudly with `InvalidRequest` instead of sending unsupported fields.
+    #[serde(default = "default_true")]
+    pub structured_outputs: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Compat {
+    fn default() -> Self {
+        Self {
+            max_tokens: MaxTokensField::default(),
+            effort: EffortParam::default(),
+            replay: ReasoningReplay::default(),
+            cache: CacheMarkers::default(),
+            cache_ttl: None,
+            structured_outputs: true,
+        }
+    }
 }
 
 impl Compat {
@@ -78,6 +100,12 @@ impl Compat {
     /// How long marked prompts stay cached.
     pub fn cache_ttl(mut self, ttl: CacheTtl) -> Self {
         self.cache_ttl = Some(ttl);
+        self
+    }
+
+    /// Whether the server accepts `response_format` for structured outputs.
+    pub fn structured_outputs(mut self, supported: bool) -> Self {
+        self.structured_outputs = supported;
         self
     }
 }

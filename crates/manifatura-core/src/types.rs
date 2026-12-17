@@ -29,6 +29,17 @@ pub enum Role {
     Tool,
 }
 
+/// Where non-text media bytes come from in [`Content::Media`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MediaSource {
+    /// Base64-encoded bytes inline.
+    Base64(String),
+    /// A URL the provider can fetch directly (avoids storing large blobs in append-only logs).
+    Url(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 /// One block of a message.
@@ -72,12 +83,12 @@ pub enum Content {
         #[serde(default, skip_serializing_if = "is_false")]
         is_error: bool,
     },
-    /// Base64-encoded image data.
-    Image {
-        /// The image's MIME type, e.g. `image/png`.
+    /// Non-text media content (images, PDFs, audio clips).
+    Media {
+        /// The MIME type, e.g. `image/png`, `application/pdf`, `audio/wav`.
         media_type: String,
-        /// The image, base64-encoded.
-        data: String,
+        /// Where the bytes come from.
+        source: MediaSource,
     },
     /// The reasoning effort changed here, mid-conversation. The runtime puts one in a
     /// [`Role::System`] message of a request, right after the message the change followed, in
@@ -132,6 +143,32 @@ impl Content {
             text: text.into(),
             phase: None,
         }
+    }
+
+    /// Inline base64-encoded media (images, PDFs, audio).
+    pub fn media(media_type: impl Into<String>, base64: impl Into<String>) -> Self {
+        Content::Media {
+            media_type: media_type.into(),
+            source: MediaSource::Base64(base64.into()),
+        }
+    }
+
+    /// URL-referenced media (images, PDFs, audio).
+    pub fn media_url(media_type: impl Into<String>, url: impl Into<String>) -> Self {
+        Content::Media {
+            media_type: media_type.into(),
+            source: MediaSource::Url(url.into()),
+        }
+    }
+
+    /// Inline base64-encoded image shorthand for [`Content::media`].
+    pub fn image(media_type: impl Into<String>, base64: impl Into<String>) -> Self {
+        Self::media(media_type, base64)
+    }
+
+    /// URL-referenced image shorthand for [`Content::media_url`].
+    pub fn image_url(media_type: impl Into<String>, url: impl Into<String>) -> Self {
+        Self::media_url(media_type, url)
     }
 }
 
@@ -514,6 +551,44 @@ impl ToolChoice {
     }
 }
 
+/// Structured output format requested from the model ([`ModelRequest::output`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OutputFormat {
+    /// Ask the model to reply with any valid JSON object.
+    JsonObject,
+    /// Ask the model to reply with JSON matching `schema`.
+    JsonSchema {
+        /// Schema identifier (required by OpenAI Chat and Responses APIs).
+        name: String,
+        /// JSON Schema describing the expected output.
+        schema: Value,
+        /// Ask the provider to enforce strict schema adherence when supported.
+        #[serde(default)]
+        strict: bool,
+    },
+}
+
+impl OutputFormat {
+    /// A strict JSON Schema output format named `name`.
+    pub fn json_schema(name: impl Into<String>, schema: Value) -> Self {
+        Self::JsonSchema {
+            name: name.into(),
+            schema,
+            strict: true,
+        }
+    }
+
+    /// Sets whether strict schema adherence is requested (no-op for [`OutputFormat::JsonObject`]).
+    pub fn strict(mut self, strict: bool) -> Self {
+        if let Self::JsonSchema { strict: s, .. } = &mut self {
+            *s = strict;
+        }
+        self
+    }
+}
+
 /// One model call, as a provider receives it.
 ///
 /// Build one with [`ModelRequest::new`] and the setters for what the call uses, so a call
@@ -550,6 +625,9 @@ pub struct ModelRequest {
     /// for one call; a provider that cannot keep a model from calling tools may ignore it.
     #[serde(default, skip_serializing_if = "ToolChoice::is_auto")]
     pub tool_choice: ToolChoice,
+    /// Structured output constraint for this call; `None` requests ordinary text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<OutputFormat>,
 }
 
 impl ModelRequest {
@@ -564,6 +642,7 @@ impl ModelRequest {
             max_tokens: None,
             reasoning: None,
             tool_choice: ToolChoice::Auto,
+            output: None,
         }
     }
 
@@ -594,6 +673,12 @@ impl ModelRequest {
     /// Whether the model may call the tools.
     pub fn tool_choice(mut self, choice: ToolChoice) -> Self {
         self.tool_choice = choice;
+        self
+    }
+
+    /// Constrains the model's reply to a structured [`OutputFormat`].
+    pub fn output(mut self, format: OutputFormat) -> Self {
+        self.output = Some(format);
         self
     }
 }

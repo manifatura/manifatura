@@ -48,7 +48,7 @@ async fn ask(call: ToolCall) -> kit::Answer {
 
 ## What's in it
 
-- **[Typed hooks](docs/hooks.md)** at fifteen points in the loop: rewrite, deny or answer a tool call, change the tools for the next model call, keep the turn going.
+- **[Typed hooks](docs/hooks.md)** at sixteen points in the loop: rewrite, deny, suspend or answer a tool call, continue unfinished calls, change the tools for the next model call, keep the turn going.
 - **[Sessions as a tree](docs/sessions.md)**, in a store you choose: resume, branch from any entry, compact when you ask.
 - **[Any model](docs/models.md)**: OpenAI, Anthropic, OpenRouter, llama.cpp and other OpenAI-compatible servers, or a `Provider` of your own.
 - **[Tools](docs/tools.md)** for files and commands, your own from a closure, and MCP servers', all acting through an [`Env`](docs/environments.md): locally, in a sandbox or on another machine.

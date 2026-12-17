@@ -116,7 +116,10 @@ impl Vertex {
             "{}{path}/models/{}:streamGenerateContent?alt=sse",
             self.base, req.model
         );
-        let body = gemini::body(&req).to_string();
+        let body = match gemini::body(&req) {
+            Ok(b) => b.to_string(),
+            Err(e) => return Response::failed(e),
+        };
         let mut refused = false;
         let response = loop {
             let request = self

@@ -2,8 +2,8 @@
 use crate::acc::{Acc, Block};
 use crate::http;
 use manifatura_core::{
-    Content, Effort, ErrorKind, ModelInfo, ModelRequest, ProviderError, Reasoning, Role,
-    StopReason, StreamEvent, Usage, system_note_text,
+    Content, Effort, ErrorKind, MediaSource, ModelInfo, ModelRequest, OutputFormat, ProviderError,
+    Reasoning, Role, StopReason, StreamEvent, Usage, system_note_text,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -50,13 +50,14 @@ pub fn info(id: &str) -> Option<ModelInfo> {
     Some(
         ModelInfo::new(id)
             .images(true)
+            .structured_output(true)
             .context_window(1_048_576)
             .max_output(65_536)
             .reasoning(Reasoning::Efforts(levels)),
     )
 }
 
-pub fn body(req: &ModelRequest) -> Value {
+pub fn body(req: &ModelRequest) -> Result<Value, ProviderError> {
     let mut contents = Vec::new();
     let mut names = HashMap::new();
     for msg in &req.messages {
@@ -73,9 +74,20 @@ pub fn body(req: &ModelRequest) -> Value {
                     json!({"text":system_note_text(text)})
                 }
                 Content::Text { text, .. } => json!({"text":text}),
-                Content::Image { media_type, data } => {
-                    json!({"inlineData":{"mimeType":media_type,"data":data}})
-                }
+                Content::Media { media_type, source } => match source {
+                    MediaSource::Base64(data) => {
+                        json!({"inlineData":{"mimeType":media_type,"data":data}})
+                    }
+                    MediaSource::Url(url) => {
+                        json!({"fileData":{"mimeType":media_type,"fileUri":url}})
+                    }
+                    _ => {
+                        return Err(ProviderError::new(
+                            ErrorKind::InvalidRequest,
+                            "unsupported MediaSource variant",
+                        ));
+                    }
+                },
                 Content::Thinking {
                     text,
                     native: Some(n),
@@ -155,7 +167,24 @@ pub fn body(req: &ModelRequest) -> Value {
         };
         body["generationConfig"]["thinkingConfig"] = config;
     }
-    body
+    if let Some(output) = &req.output {
+        match output {
+            OutputFormat::JsonObject => {
+                body["generationConfig"]["responseMimeType"] = json!("application/json");
+            }
+            OutputFormat::JsonSchema { schema, .. } => {
+                body["generationConfig"]["responseMimeType"] = json!("application/json");
+                body["generationConfig"]["responseJsonSchema"] = schema.clone();
+            }
+            _ => {
+                return Err(ProviderError::new(
+                    ErrorKind::InvalidRequest,
+                    "unsupported OutputFormat variant",
+                ));
+            }
+        }
+    }
+    Ok(body)
 }
 
 pub fn chunk(
@@ -268,4 +297,37 @@ pub fn chunk(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manifatura_core::Message;
+
+    #[test]
+    fn structured_output_and_media_serialize_for_gemini_and_vertex() {
+        let schema = json!({"type": "object", "properties": {"score": {"type": "integer"}}});
+        let req = ModelRequest::new(
+            "gemini-2.5-pro",
+            vec![Message::new(
+                Role::User,
+                vec![
+                    Content::image("image/png", "AAAA"),
+                    Content::media_url("application/pdf", "gs://bucket/spec.pdf"),
+                    Content::media("audio/mp3", "SUQz"),
+                ],
+            )],
+        )
+        .output(OutputFormat::json_schema("score", schema.clone()));
+        let b = body(&req).unwrap();
+        assert_eq!(
+            b["generationConfig"]["responseMimeType"],
+            "application/json"
+        );
+        assert_eq!(b["generationConfig"]["responseJsonSchema"], schema);
+        let parts = b["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[1]["fileData"]["fileUri"], "gs://bucket/spec.pdf");
+        assert_eq!(parts[2]["inlineData"]["mimeType"], "audio/mp3");
+    }
 }
