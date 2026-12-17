@@ -27,6 +27,7 @@
 //! | `snapshots` | [`snapshots`]: the files as each turn found them, in a git repository of their own, to restore later |
 //! | `durable` | [`durable`]: crash-resumable turns, write-ahead tool journaling, idempotency policies and process-surviving approvals |
 //! | `flow` | [`flow`]: deterministic typed state-machine workflows with agent steps, parallel branches, wait gates and session-tree rewind |
+//! | `otel` | [`otel`]: OpenTelemetry GenAI spans and optional metrics built on hooks, with automatic parent-child lineage linking |
 //! | `sandbox` | [`sandbox`]: an env whose commands run in a sandbox (macOS Seatbelt, Linux bubblewrap), writing only to the workspace, without the network |
 //! | `auth` | [`auth`]: signing in to a model vendor, such as OpenAI's Sign in with ChatGPT for the user's plan |
 //! | `testing` | [`testing`]: a scripted provider, a failing store, an in-memory env, and conformance checks for envs, stores, runners and (with `actions`) journals |
@@ -85,6 +86,9 @@ pub use manifatura_durable as durable;
 
 #[cfg(feature = "flow")]
 pub use manifatura_flow as flow;
+
+#[cfg(feature = "otel")]
+pub use manifatura_otel as otel;
 
 pub use schemars;
 pub use serde_json;

@@ -9,7 +9,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura
 
-- New features: `durable`, `flow`, `providers-vertex`, `providers-gemini`, and `auth-google` (off by default).
+- New features: `durable`, `flow`, `otel`, `providers-vertex`, `providers-gemini`, and `auth-google` (off by default).
 - New feature `actions` (default), `manifatura::actions`; `policy` and `durable` enable it, and `policy` no longer enables `kit`.
 - Added `examples/actions.rs`, the whole composition: `Actions` with a durable journal, durable gates and policy.
 
@@ -90,6 +90,10 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 ### manifatura-mcp
 
 - `McpServer::tools` times out after `ServerConfig::timeout` (or 30 s when unset) instead of waiting indefinitely on a stalled server.
+
+### manifatura-otel
+
+- New, as `manifatura::otel` behind the `otel` feature (off by default): OpenTelemetry GenAI `OtelHooks` bundle emitting `invoke_agent`, `chat`, and `execute_tool` spans with automatic parent-child lineage linking, privacy-safe content opt-in (`record_content`), and optional GenAI metrics (`with_meter`).
 
 ### manifatura-policy
 

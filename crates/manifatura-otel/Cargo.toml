@@ -1,0 +1,27 @@
+[package]
+name = "manifatura-otel"
+description = "OpenTelemetry GenAI tracing and metrics hooks for manifatura."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/manifatura-otel"
+
+[dependencies]
+manifatura-core.workspace = true
+opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+manifatura-actions.workspace = true
+manifatura-testing.workspace = true
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["testing"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
