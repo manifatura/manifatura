@@ -16,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 use manifatura::auth::google::ApplicationDefault;
 use manifatura::auth::openai::{API_BASE, SignIn};
 use manifatura::providers::responses::{ReasoningSummary, Responses};
-use manifatura::providers::{Anthropic, ModelOverride, Models, OpenAi, Vertex};
+use manifatura::providers::{Anthropic, Gemini, ModelOverride, Models, OpenAi, Vertex};
 use manifatura::{Effort, ModelInfo, Provider};
 use serde::{Deserialize, Serialize};
 
@@ -96,16 +96,18 @@ pub(crate) enum Kind {
     /// An OpenAI-compatible server: llama.cpp's `llama-server`, vLLM, or a hosted API.
     Server,
     Vertex,
+    Gemini,
 }
 
 impl Kind {
     /// In the order `/connect` lists them.
-    pub const ALL: [Kind; 5] = [
+    pub const ALL: [Kind; 6] = [
         Kind::OpenAi,
         Kind::Anthropic,
         Kind::OpenRouter,
         Kind::Server,
         Kind::Vertex,
+        Kind::Gemini,
     ];
 
     /// What its models are named under: `<name>/<model id>`.
@@ -116,6 +118,7 @@ impl Kind {
             Kind::OpenRouter => "openrouter",
             Kind::Server => "server",
             Kind::Vertex => "google-vertex",
+            Kind::Gemini => "google",
         }
     }
 
@@ -126,6 +129,7 @@ impl Kind {
             Kind::OpenRouter => "OpenRouter",
             Kind::Server => "OpenAI-compatible server",
             Kind::Vertex => "Google Vertex AI",
+            Kind::Gemini => "Google Gemini (AI Studio)",
         }
     }
 
@@ -137,6 +141,7 @@ impl Kind {
             Kind::OpenRouter => Some("OPENROUTER_API_KEY"),
             Kind::Server => None,
             Kind::Vertex => Some("GOOGLE_CLOUD_API_KEY"),
+            Kind::Gemini => Some("GEMINI_API_KEY"),
         }
     }
 
@@ -148,6 +153,7 @@ impl Kind {
             Kind::OpenRouter => "openrouter.ai/settings/keys",
             Kind::Server => "the server's own settings",
             Kind::Vertex => "Vertex AI express mode",
+            Kind::Gemini => "Google AI Studio",
         }
     }
 }
@@ -226,8 +232,8 @@ fn env_key(kind: Kind) -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
-/// Vertex takes the model ID as a single URL path segment.
-pub(crate) fn vertex_id(id: &str) -> bool {
+/// Both Google APIs take the model ID as a single URL path segment.
+pub(crate) fn gemini_id(id: &str) -> bool {
     id.strip_prefix("gemini-").is_some_and(|name| {
         !name.is_empty()
             && name
@@ -413,6 +419,15 @@ impl Connection {
                 key,
                 ..
             } => vertex(Vertex::key(key)),
+            Self::Key {
+                kind: Kind::Gemini,
+                key,
+                ..
+            } => Arc::new(
+                Gemini::key(key)
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .read_timeout(READ_TIMEOUT),
+            ),
             Self::ChatGpt(login) => Arc::new(responses(login.provider())),
             Self::Key {
                 kind: Kind::OpenAi,
@@ -472,8 +487,8 @@ impl Connection {
                     .models()
                     .await
                     .map_err(|e| anyhow::anyhow!(e.message))?;
-                if kind == Kind::Vertex {
-                    for id in crate::pricing::global().vertex_models() {
+                if matches!(kind, Kind::Vertex | Kind::Gemini) {
+                    for id in crate::pricing::global().gemini_models(kind.name()) {
                         if !listed.iter().any(|m| m.id == id) {
                             let info = provider
                                 .model_info(&id)
@@ -678,11 +693,12 @@ impl Connections {
         Ok(models)
     }
 
-    /// OpenAI keys and Vertex also accept explicit IDs missing from the catalog.
+    /// OpenAI keys and both Google APIs also accept explicit IDs missing from the catalog.
     pub fn offers(&self, catalog: &[Model], id: &str) -> bool {
         catalog.iter().any(|model| model.slug == id)
             || self.get(Kind::Vertex).is_some()
-                && id.strip_prefix("google-vertex/").is_some_and(vertex_id)
+                && id.strip_prefix("google-vertex/").is_some_and(gemini_id)
+            || self.get(Kind::Gemini).is_some() && id.strip_prefix("google/").is_some_and(gemini_id)
             || matches!(self.get(Kind::OpenAi), Some(Connection::Key { .. }))
                 && id
                     .strip_prefix("openai/")
@@ -701,6 +717,20 @@ mod tests {
             .collect();
         let env = |kind: Kind| env.contains(&kind).then(|| format!("{}-env", kind.name()));
         Connections::resolve(&saved, env, chatgpt(), signed_in)
+    }
+
+    #[tokio::test]
+    async fn studio_lists_only_google_models_and_respects_disconnect() {
+        let env = [Kind::Gemini];
+        let c = resolve(&[], &env, false);
+        assert_eq!(hows(&c), ["Google Gemini (AI Studio) · GEMINI_API_KEY"]);
+        assert!(c.offers(&[], "google/gemini-new"));
+        assert!(!c.offers(&[], "google/gemini-new/other"));
+        assert!(!c.offers(&[], "google-vertex/gemini-new"));
+        let (models, errors) = c.models(&Models::new()).await;
+        assert!(errors.is_empty());
+        assert!(models.iter().any(|m| m.slug == "google/gemini-2.5-flash"));
+        assert!(resolve(&[("google", Access::Off)], &env, false).is_empty());
     }
 
     #[tokio::test]

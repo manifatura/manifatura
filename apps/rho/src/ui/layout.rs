@@ -1032,6 +1032,7 @@ fn connect_list(
                             Kind::OpenAi => "your ChatGPT plan or an API key",
                             Kind::Anthropic => "Claude, with an API key",
                             Kind::Vertex => "Gemini, with a Cloud API key or ADC",
+                            Kind::Gemini => "Gemini Developer API with an AI Studio key",
                             Kind::OpenRouter => "models from many providers, with one key",
                             Kind::Server => {
                                 "llama.cpp, vLLM, or any server that speaks Chat Completions"

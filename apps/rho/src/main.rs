@@ -87,7 +87,9 @@ fn main() -> Result<()> {
         }
         Some(Command::Models) => runtime.block_on(async {
             let connections = provider::Connections::load()?;
-            if connections.get(provider::Kind::Vertex).is_some() {
+            if connections.get(provider::Kind::Vertex).is_some()
+                || connections.get(provider::Kind::Gemini).is_some()
+            {
                 pricing::load(paths::cache_dir()).await;
             }
             let registry = manifatura::providers::Models::new();

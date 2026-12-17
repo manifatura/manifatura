@@ -354,7 +354,7 @@ pub(crate) fn terminal(now: &Connections) -> anyhow::Result<Action> {
     use std::io::{IsTerminal, stdout};
     anyhow::ensure!(
         std::io::stdin().is_terminal() && stdout().is_terminal(),
-        "rho auth login needs a terminal; alternatively set OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY or GOOGLE_CLOUD_API_KEY"
+        "rho auth login needs a terminal; alternatively set OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY or GOOGLE_CLOUD_API_KEY"
     );
     enable_raw_mode()?;
     let mut out = stdout();
@@ -385,6 +385,19 @@ mod tests {
 
     fn key(dialog: &mut Dialog, now: &Connections, code: KeyCode) -> Option<Action> {
         dialog.input(Event::Key(KeyEvent::from(code)), now)
+    }
+
+    #[test]
+    fn studio_accepts_a_masked_key() {
+        let now = Connections::default();
+        let mut dialog = Dialog::new();
+        key(&mut dialog, &now, KeyCode::Char('6'));
+        key(&mut dialog, &now, KeyCode::Char('1'));
+        dialog.input(Event::Paste("secret".into()), &now);
+        assert!(!dialog.prompt(&now).contains("secret"));
+        assert!(
+            matches!(key(&mut dialog,&now,KeyCode::Enter),Some(Action::Connect(Kind::Gemini,Access::Key{key})) if key=="secret")
+        );
     }
 
     #[test]
