@@ -18,6 +18,7 @@ openai = []
 responses = []
 # Anthropic's Messages API, with prompt caching.
 anthropic = []
+vertex = []
 
 [dependencies]
 futures-util.workspace = true

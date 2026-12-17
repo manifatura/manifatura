@@ -157,6 +157,71 @@ async fn collect(p: &dyn Provider, req: ModelRequest) -> (Vec<StreamEvent>, Resp
     panic!("stream ended without Done");
 }
 
+#[cfg(feature = "vertex")]
+#[tokio::test]
+async fn vertex_key_and_signed_parallel_calls_round_trip() {
+    let parts = json!([
+        {"text":"plan","thought":true,"thoughtSignature":"a"},
+        {"text":"checking","thoughtSignature":"b"},
+        {"functionCall":{"name":"lookup","args":{"id":1}},"thoughtSignature":"c"},
+        {"functionCall":{"name":"lookup","args":{"id":2}}}
+    ]);
+    let event = json!({"candidates":[{"content":{"parts":parts},"finishReason":"STOP"}],
+        "usageMetadata":{"promptTokenCount":17,"cachedContentTokenCount":5,"thoughtsTokenCount":7,"candidatesTokenCount":8}});
+    let (mock, url) = Mock::start(vec![
+        sse(vec!["dat".into(), format!("a: {event}\n\n")]),
+        sse(vec![]),
+    ])
+    .await;
+    let p = manifatura_providers::Vertex::key("secret").base_url(url);
+    let mut req = request();
+    req.model = "gemini-3-flash-preview".into();
+    req.reasoning = Some(Effort::High);
+    let (_, r) = collect(&p, req.clone()).await;
+    assert_eq!(r.stop, StopReason::ToolUse);
+    assert_eq!(
+        (r.usage.input, r.usage.cache_read, r.usage.output),
+        (12, 5, 15)
+    );
+    let calls = r.message.tool_calls();
+    assert_ne!(calls[0].id, calls[1].id);
+    req.messages
+        .push(serde_json::from_value(serde_json::to_value(r.message).unwrap()).unwrap());
+    req.messages.push(Message::new(
+        Role::Tool,
+        calls
+            .into_iter()
+            .map(|c| Content::ToolResult {
+                call_id: c.id,
+                output: "ok".into(),
+                is_error: false,
+            })
+            .collect(),
+    ));
+    let (_, r) = collect(&p, req).await;
+    assert!(matches!(
+        r.stop,
+        StopReason::Error(ProviderError {
+            kind: ErrorKind::Network,
+            ..
+        })
+    ));
+    let (head, body) = &mock.requests()[1];
+    assert!(head.starts_with(
+        "POST /publishers/google/models/gemini-3-flash-preview:streamGenerateContent?alt=sse "
+    ));
+    assert!(head.contains("x-goog-api-key: secret"));
+    assert_eq!(
+        body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "HIGH"
+    );
+    assert_eq!(body["contents"][4]["parts"], parts);
+    assert_eq!(
+        body["contents"][5]["parts"][1]["functionResponse"]["name"],
+        "lookup"
+    );
+}
+
 #[tokio::test]
 async fn openai_streams_text_and_split_tool_calls() {
     let d = |v: Value| format!("data: {v}\n\n");

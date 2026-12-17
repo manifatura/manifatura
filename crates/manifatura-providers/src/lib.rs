@@ -19,12 +19,18 @@ pub mod anthropic;
 pub mod cache;
 #[cfg(feature = "openai")]
 pub mod compat;
+#[cfg(feature = "vertex")]
+mod gemini;
 mod http;
 #[cfg(feature = "openai")]
 pub mod openai;
 #[cfg(feature = "responses")]
 pub mod responses;
 mod sse;
+#[cfg(feature = "vertex")]
+pub mod vertex;
+#[cfg(feature = "vertex")]
+pub use vertex::Vertex;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
