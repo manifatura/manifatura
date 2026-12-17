@@ -25,7 +25,7 @@ impl Estimator for Chars {
                 Content::Thinking { text, .. } => text.len(),
                 Content::ToolCall { name, input, .. } => name.len() + input.to_string().len(),
                 Content::ToolResult { output, .. } => output.len(),
-                Content::Image { .. } => IMAGE_CHARS,
+                Content::Media { .. } => IMAGE_CHARS,
                 // Effort changes, and kinds of content added later.
                 _ => 0,
             })

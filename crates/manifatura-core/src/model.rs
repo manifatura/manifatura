@@ -52,6 +52,9 @@ pub struct ModelInfo {
     /// Whether it reads images.
     #[serde(default)]
     pub images: bool,
+    /// Whether it supports structured JSON Schema outputs ([`OutputFormat`](crate::OutputFormat)).
+    #[serde(default)]
+    pub structured_output: bool,
 }
 
 impl ModelInfo {
@@ -66,6 +69,7 @@ impl ModelInfo {
             max_output: None,
             reasoning: Reasoning::Unknown,
             images: false,
+            structured_output: false,
         }
     }
 
@@ -96,6 +100,12 @@ impl ModelInfo {
     /// Whether it reads images.
     pub fn images(mut self, images: bool) -> Self {
         self.images = images;
+        self
+    }
+
+    /// Whether it supports structured JSON Schema outputs.
+    pub fn structured_output(mut self, supported: bool) -> Self {
+        self.structured_output = supported;
         self
     }
 

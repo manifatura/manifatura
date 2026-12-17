@@ -18,6 +18,7 @@
 //! | [`max_steps`], [`MaxSteps`] | Ends a turn that makes more than `n` model calls since the last prompt or steer |
 //! | [`system_delta`] | Keeps the first system prompt; later changes become notes |
 //! | [`Titler`] | Asks a model for a session's title from its first request, kept as its label |
+//! | [`generate`] | Single-shot non-loop calls: [`generate_text`], [`generate_json`], and typed [`generate_object`] |
 //! | [`task`] | The `task` tool: hands a self-contained task to a subagent in a child session |
 //! | [`agents`] | Agents written as Markdown files, and building an agent from another |
 //! | [`tokens::Chars`] | A token [`Estimator`](manifatura_core::Estimator) that counts characters |
@@ -45,6 +46,7 @@ mod catalog;
 pub mod compaction;
 pub mod context;
 mod failures;
+pub mod generate;
 mod repair;
 mod retry;
 mod steps;
@@ -61,6 +63,7 @@ pub use approve::{
 pub use catalog::{CALL_TOOL, SEARCH_TOOL, catalog, catalog_with, unwrap_call};
 pub use compaction::Summarizer;
 pub use failures::tool_failures;
+pub use generate::{GenerateError, Generated, generate_json, generate_object, generate_text};
 pub use repair::{repair, repair_input};
 pub use retry::{Retry, retry};
 pub use steps::{MaxSteps, max_steps};

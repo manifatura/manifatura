@@ -36,8 +36,9 @@ use std::sync::{Arc, RwLock};
 
 use futures_util::future::BoxFuture;
 use manifatura_core::{
-    Abort, Content, Effort, ErrorKind, Message, ModelInfo, ModelRequest, Provider, ProviderError,
-    Reasoning, Response, Role, StopReason, StreamEvent, ToolChoice, Usage, system_note_text,
+    Abort, Content, Effort, ErrorKind, MediaSource, Message, ModelInfo, ModelRequest, OutputFormat,
+    Provider, ProviderError, Reasoning, Response, Role, StopReason, StreamEvent, ToolChoice, Usage,
+    system_note_text,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -203,7 +204,8 @@ fn listed(m: &Value) -> Option<ModelInfo> {
     let mut info = ModelInfo::new(id)
         .name(m["display_name"].as_str().unwrap_or(id))
         .reasoning(reasoning)
-        .images(true);
+        .images(true)
+        .structured_output(true);
     info.context_window = n("max_input_tokens").or(known.as_ref().and_then(|k| k.context_window));
     info.max_output = n("max_tokens").or(known.as_ref().and_then(|k| k.max_output));
     Some(info)
@@ -247,7 +249,8 @@ pub fn model_info(model: &str) -> Option<ModelInfo> {
                 ModelInfo::new(model)
                     .context_window(200_000)
                     .max_output(64_000)
-                    .images(true),
+                    .images(true)
+                    .structured_output(true),
             );
         }
         _ => return None,
@@ -257,7 +260,8 @@ pub fn model_info(model: &str) -> Option<ModelInfo> {
             .context_window(window)
             .max_output(output)
             .reasoning(Reasoning::Efforts(levels.to_vec()))
-            .images(true),
+            .images(true)
+            .structured_output(true),
     )
 }
 
@@ -300,11 +304,11 @@ fn effort_messages(req: &ModelRequest) -> Option<Vec<(Effort, Effort)>> {
 
 impl Anthropic {
     /// The request body for `req`.
-    pub(crate) fn body(&self, req: &ModelRequest) -> Value {
+    pub(crate) fn body(&self, req: &ModelRequest) -> Result<Value, ProviderError> {
         let changes = effort_messages(req);
         let mut messages = Vec::new();
         for m in &req.messages {
-            push_message(&mut messages, m, changes.is_some());
+            push_message(&mut messages, m, changes.is_some())?;
         }
         let mut b = json!({
             "model": req.model,
@@ -344,13 +348,35 @@ impl Anthropic {
             Some(Effort::Off) => b["thinking"] = json!({ "type": "disabled" }),
             Some(e) => {
                 b["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
-                b["output_config"] = json!({ "effort": effort(e) });
+                b["output_config"]["effort"] = json!(effort(e));
+            }
+        }
+        if let Some(output) = &req.output {
+            match output {
+                OutputFormat::JsonSchema { schema, .. } => {
+                    b["output_config"]["format"] = json!({
+                        "type": "json_schema",
+                        "schema": schema,
+                    });
+                }
+                OutputFormat::JsonObject => {
+                    return Err(ProviderError::new(
+                        ErrorKind::InvalidRequest,
+                        "Anthropic Messages API requires OutputFormat::JsonSchema (schemaless JsonObject is not supported)",
+                    ));
+                }
+                _ => {
+                    return Err(ProviderError::new(
+                        ErrorKind::InvalidRequest,
+                        "unsupported OutputFormat variant",
+                    ));
+                }
             }
         }
         if self.cache {
             mark_cache(&mut b, CacheTtl::marker(self.cache_ttl));
         }
-        b
+        Ok(b)
     }
 }
 
@@ -393,20 +419,24 @@ fn mark_cache(b: &mut Value, mark: Value) {
 
 /// Appends `m` as API blocks, joining it to the previous message when the roles match (tool
 /// results and system notes both go as the user's).
-fn push_message(out: &mut Vec<Value>, m: &Message, effort_messages: bool) {
+fn push_message(
+    out: &mut Vec<Value>,
+    m: &Message,
+    effort_messages: bool,
+) -> Result<(), ProviderError> {
     if let [Content::EffortChange { to: Some(to), .. }] = m.content.as_slice() {
         if effort_messages {
             out.push(json!({ "role": "system", "content": [], "output_config": { "effort": effort(*to) } }));
         }
-        return;
+        return Ok(());
     }
     let (role, blocks) = match m.role {
         Role::Assistant => ("assistant", assistant_blocks(m)),
         Role::Tool => ("user", tool_result_blocks(m)),
-        Role::User | Role::System => ("user", user_blocks(m)),
+        Role::User | Role::System => ("user", user_blocks(m)?),
     };
     if blocks.is_empty() {
-        return;
+        return Ok(());
     }
     match out.last_mut() {
         Some(prev) if prev["role"] == role => {
@@ -416,6 +446,7 @@ fn push_message(out: &mut Vec<Value>, m: &Message, effort_messages: bool) {
         }
         _ => out.push(json!({ "role": role, "content": blocks })),
     }
+    Ok(())
 }
 
 fn assistant_blocks(m: &Message) -> Vec<Value> {
@@ -473,22 +504,55 @@ fn tool_result_blocks(m: &Message) -> Vec<Value> {
         .collect()
 }
 
-fn user_blocks(m: &Message) -> Vec<Value> {
-    m.content
-        .iter()
-        .filter_map(|c| match c {
-            Content::Text { text, .. } if text.is_empty() => None,
+fn user_blocks(m: &Message) -> Result<Vec<Value>, ProviderError> {
+    let mut out = Vec::new();
+    for c in &m.content {
+        match c {
+            Content::Text { text, .. } if text.is_empty() => {}
             Content::Text { text, .. } if m.role == Role::System => {
-                Some(json!({ "type": "text", "text": system_note_text(text) }))
+                out.push(json!({ "type": "text", "text": system_note_text(text) }));
             }
-            Content::Text { text, .. } => Some(json!({ "type": "text", "text": text })),
-            Content::Image { media_type, data } => Some(json!({
-                "type": "image",
-                "source": { "type": "base64", "media_type": media_type, "data": data }
-            })),
-            _ => None,
-        })
-        .collect()
+            Content::Text { text, .. } => {
+                out.push(json!({ "type": "text", "text": text }));
+            }
+            Content::Media { media_type, source } => {
+                out.push(anthropic_media_block(media_type, source)?);
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn anthropic_media_block(media_type: &str, source: &MediaSource) -> Result<Value, ProviderError> {
+    let block_type = if media_type.starts_with("image/") {
+        "image"
+    } else if media_type == "application/pdf" {
+        "document"
+    } else {
+        return Err(ProviderError::new(
+            ErrorKind::InvalidRequest,
+            format!("Anthropic Messages API does not support media type `{media_type}`"),
+        ));
+    };
+    let src = match source {
+        MediaSource::Base64(data) => json!({
+            "type": "base64",
+            "media_type": media_type,
+            "data": data,
+        }),
+        MediaSource::Url(url) => json!({
+            "type": "url",
+            "url": url,
+        }),
+        _ => {
+            return Err(ProviderError::new(
+                ErrorKind::InvalidRequest,
+                "unsupported MediaSource variant",
+            ));
+        }
+    };
+    Ok(json!({ "type": block_type, "source": src }))
 }
 
 /// Takes the counts `u` has: `message_start` has them all, `message_delta` the running ones.
@@ -567,7 +631,10 @@ impl Anthropic {
             );
             return http::finish(&tx, Response::failed(error)).await;
         }
-        let body = self.body(&req).to_string();
+        let body = match self.body(&req) {
+            Ok(b) => b.to_string(),
+            Err(e) => return http::finish(&tx, Response::failed(e)).await,
+        };
         let beta = effort_messages(&req).is_some();
         let url = format!("{}/messages", self.base);
         let client = self.http.client();
@@ -787,7 +854,7 @@ mod tests {
 
     #[test]
     fn body_replays_the_conversation() {
-        let b = Anthropic::new("k").cache(false).body(&req());
+        let b = Anthropic::new("k").cache(false).body(&req()).unwrap();
         assert_eq!(b["max_tokens"], 100);
         assert_eq!(b["system"][0]["text"], "sys");
         assert_eq!(b["tools"][1]["input_schema"]["required"][0], "input");
@@ -817,15 +884,23 @@ mod tests {
 
     #[test]
     fn effort_maps_to_adaptive_thinking() {
-        let b = Anthropic::new("k").body(&req().reasoning(Effort::High));
+        let b = Anthropic::new("k")
+            .body(&req().reasoning(Effort::High))
+            .unwrap();
         assert_eq!(b["thinking"]["type"], "adaptive");
         assert_eq!(b["output_config"]["effort"], "high");
-        let b = Anthropic::new("k").body(&req().reasoning(Effort::Ultra));
+        let b = Anthropic::new("k")
+            .body(&req().reasoning(Effort::Ultra))
+            .unwrap();
         assert_eq!(b["output_config"]["effort"], "max");
-        let b = Anthropic::new("k").body(&req().reasoning(Effort::Off));
+        let b = Anthropic::new("k")
+            .body(&req().reasoning(Effort::Off))
+            .unwrap();
         assert_eq!(b["thinking"], json!({"type": "disabled"}));
         assert!(b.get("output_config").is_none());
-        let b = Anthropic::new("k").body(&req().tool_choice(ToolChoice::Off));
+        let b = Anthropic::new("k")
+            .body(&req().tool_choice(ToolChoice::Off))
+            .unwrap();
         assert_eq!(b["tool_choice"], json!({"type": "none"}));
     }
 
@@ -853,7 +928,8 @@ mod tests {
     fn an_effort_change_goes_as_a_message_where_the_model_takes_one() {
         let b = Anthropic::new("k")
             .cache(true)
-            .body(&changed("claude-opus-5-5", Some(Effort::High)));
+            .body(&changed("claude-opus-5-5", Some(Effort::High)))
+            .unwrap();
         assert_eq!(
             b["output_config"]["effort"], "high",
             "the effort it started at"
@@ -875,7 +951,7 @@ mod tests {
             changed("claude-fable-5", Some(Effort::High)),
             changed("claude-opus-5-5", None),
         ] {
-            let b = Anthropic::new("k").body(&req);
+            let b = Anthropic::new("k").body(&req).unwrap();
             assert_eq!(b["output_config"]["effort"], "low");
             assert_eq!(b["messages"].as_array().unwrap().len(), 3);
         }
@@ -885,8 +961,55 @@ mod tests {
     fn sonnet_5_5_stops_thinking_between_tools() {
         let mut r = req().reasoning(Effort::Off);
         r.model = "claude-sonnet-5-5".into();
-        let b = Anthropic::new("k").body(&r);
+        let b = Anthropic::new("k").body(&r).unwrap();
         assert_eq!(b["thinking"], json!({"type": "between_tools"}));
+    }
+
+    #[test]
+    fn structured_output_and_media_serialize_and_reject_unsupported() {
+        let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+        let r = ModelRequest::new(
+            "claude-sonnet-5-5",
+            vec![Message::new(
+                Role::User,
+                vec![
+                    Content::image("image/png", "AAAA"),
+                    Content::image_url("image/jpeg", "https://example.com/a.jpg"),
+                    Content::media("application/pdf", "JVBERi0="),
+                    Content::media_url("application/pdf", "https://example.com/doc.pdf"),
+                ],
+            )],
+        )
+        .reasoning(Effort::High)
+        .output(OutputFormat::json_schema("check", schema.clone()));
+        let b = Anthropic::new("k").cache(false).body(&r).unwrap();
+        assert_eq!(b["output_config"]["effort"], "high");
+        assert_eq!(
+            b["output_config"]["format"],
+            json!({"type": "json_schema", "schema": schema})
+        );
+        let content = b["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["source"]["type"], "base64");
+        assert_eq!(content[1]["source"]["type"], "url");
+        assert_eq!(content[2]["type"], "document");
+        assert_eq!(content[3]["type"], "document");
+        assert_eq!(content[3]["source"]["url"], "https://example.com/doc.pdf");
+
+        let err = Anthropic::new("k")
+            .body(&ModelRequest::new("claude-sonnet-5-5", vec![]).output(OutputFormat::JsonObject))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidRequest);
+        let err = Anthropic::new("k")
+            .body(&ModelRequest::new(
+                "claude-sonnet-5-5",
+                vec![Message::new(
+                    Role::User,
+                    vec![Content::media("audio/wav", "AA")],
+                )],
+            ))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidRequest);
     }
 
     #[test]

@@ -12,8 +12,8 @@ use std::sync::{Arc, RwLock};
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use manifatura_core::{
-    Abort, Content, Effort, ErrorKind, Message, ModelInfo, ModelRequest, Provider, ProviderError,
-    Reasoning, Response, Role, StopReason, StreamEvent, system_note_text,
+    Abort, Content, Effort, ErrorKind, MediaSource, Message, ModelInfo, ModelRequest, OutputFormat,
+    Provider, ProviderError, Reasoning, Response, Role, StopReason, StreamEvent, system_note_text,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -259,13 +259,13 @@ impl Provider for OpenAi {
     }
 }
 
-pub(crate) fn body(req: &ModelRequest, compat: &Compat) -> Value {
+pub(crate) fn body(req: &ModelRequest, compat: &Compat) -> Result<Value, ProviderError> {
     let mut msgs = Vec::new();
     if !req.system.is_empty() {
         msgs.push(json!({ "role": "system", "content": req.system }));
     }
     for m in &req.messages {
-        push_message(&mut msgs, m, compat.replay);
+        push_message(&mut msgs, m, compat.replay)?;
     }
     if compat.cache.applies(&req.model) {
         mark_cache(&mut msgs, CacheTtl::marker(compat.cache_ttl));
@@ -303,7 +303,36 @@ pub(crate) fn body(req: &ModelRequest, compat: &Compat) -> Value {
             _ => {}
         }
     }
-    b
+    if let Some(output) = &req.output {
+        if !compat.structured_outputs {
+            return Err(ProviderError::new(
+                ErrorKind::InvalidRequest,
+                "structured outputs are disabled in this provider's Compat settings",
+            ));
+        }
+        b["response_format"] = match output {
+            OutputFormat::JsonObject => json!({ "type": "json_object" }),
+            OutputFormat::JsonSchema {
+                name,
+                schema,
+                strict,
+            } => json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": name,
+                    "schema": schema,
+                    "strict": strict,
+                }
+            }),
+            _ => {
+                return Err(ProviderError::new(
+                    ErrorKind::InvalidRequest,
+                    "unsupported OutputFormat variant",
+                ));
+            }
+        };
+    }
+    Ok(b)
 }
 
 /// Marks the system prompt and the latest message with a text part for the cache: the prompt
@@ -338,7 +367,11 @@ fn mark_cache(msgs: &mut [Value], marker: Value) {
     }
 }
 
-fn push_message(out: &mut Vec<Value>, m: &Message, replay: ReasoningReplay) {
+fn push_message(
+    out: &mut Vec<Value>,
+    m: &Message,
+    replay: ReasoningReplay,
+) -> Result<(), ProviderError> {
     match m.role {
         Role::Tool => {
             for c in &m.content {
@@ -382,7 +415,7 @@ fn push_message(out: &mut Vec<Value>, m: &Message, replay: ReasoningReplay) {
                 _ => Vec::new(),
             };
             if text.is_empty() && calls.is_empty() && details.is_empty() {
-                return;
+                return Ok(());
             }
             let mut v = json!({ "role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) } });
             if !calls.is_empty() {
@@ -396,23 +429,23 @@ fn push_message(out: &mut Vec<Value>, m: &Message, replay: ReasoningReplay) {
         // System notes go in as user text: many local chat templates allow only one leading
         // system message.
         Role::User | Role::System => {
-            let parts: Vec<Value> = m
-                .content
-                .iter()
-                .filter_map(|c| match c {
+            let mut parts = Vec::new();
+            for c in &m.content {
+                match c {
                     Content::Text { text, .. } if m.role == Role::System => {
-                        Some(json!({ "type": "text", "text": system_note_text(text) }))
+                        parts.push(json!({ "type": "text", "text": system_note_text(text) }));
                     }
-                    Content::Text { text, .. } => Some(json!({ "type": "text", "text": text })),
-                    Content::Image { media_type, data } => Some(json!({
-                        "type": "image_url",
-                        "image_url": { "url": format!("data:{media_type};base64,{data}") }
-                    })),
-                    _ => None,
-                })
-                .collect();
+                    Content::Text { text, .. } => {
+                        parts.push(json!({ "type": "text", "text": text }));
+                    }
+                    Content::Media { media_type, source } => {
+                        parts.push(openai_media_part(media_type, source)?);
+                    }
+                    _ => {}
+                }
+            }
             if parts.is_empty() {
-                return;
+                return Ok(());
             }
             // Plain strings are the most widely supported form.
             let content = if parts.iter().all(|p| p["type"] == "text") {
@@ -429,6 +462,51 @@ fn push_message(out: &mut Vec<Value>, m: &Message, replay: ReasoningReplay) {
             out.push(json!({ "role": "user", "content": content }));
         }
     }
+    Ok(())
+}
+
+fn openai_media_part(media_type: &str, source: &MediaSource) -> Result<Value, ProviderError> {
+    if media_type.starts_with("image/") {
+        let url = match source {
+            MediaSource::Base64(data) => format!("data:{media_type};base64,{data}"),
+            MediaSource::Url(url) => url.clone(),
+            _ => {
+                return Err(ProviderError::new(
+                    ErrorKind::InvalidRequest,
+                    "unsupported MediaSource variant",
+                ));
+            }
+        };
+        return Ok(json!({
+            "type": "image_url",
+            "image_url": { "url": url }
+        }));
+    }
+    if let Some(sub) = media_type.strip_prefix("audio/") {
+        let format = match sub {
+            "mpeg" | "mp3" => "mp3",
+            "wav" | "x-wav" => "wav",
+            other => other,
+        };
+        return match source {
+            MediaSource::Base64(data) => Ok(json!({
+                "type": "input_audio",
+                "input_audio": { "data": data, "format": format }
+            })),
+            MediaSource::Url(_) => Err(ProviderError::new(
+                ErrorKind::InvalidRequest,
+                "OpenAI Chat Completions audio requires inline base64 data",
+            )),
+            _ => Err(ProviderError::new(
+                ErrorKind::InvalidRequest,
+                "unsupported MediaSource variant",
+            )),
+        };
+    }
+    Err(ProviderError::new(
+        ErrorKind::InvalidRequest,
+        format!("OpenAI Chat Completions does not support media type `{media_type}`"),
+    ))
 }
 
 /// Folds a streamed `reasoning_details` item into those so far: a piece of an item already
@@ -469,7 +547,10 @@ fn detail_text(item: &Value) -> Option<&str> {
 
 impl OpenAi {
     async fn run(self, req: ModelRequest, abort: Abort, tx: mpsc::Sender<StreamEvent>) {
-        let body = body(&req, &self.compat).to_string();
+        let body = match body(&req, &self.compat) {
+            Ok(b) => b.to_string(),
+            Err(e) => return http::finish(&tx, Response::failed(e)).await,
+        };
         let url = format!("{}/chat/completions", self.base);
         let client = self.http.client();
         let resp = http::send(
@@ -659,12 +740,12 @@ mod tests {
         let c = Compat::default();
         let mut req =
             ModelRequest::new("m", vec![Message::user("hi")]).tool_choice(ToolChoice::Off);
-        assert!(body(&req, &c).get("tool_choice").is_none());
+        assert!(body(&req, &c).unwrap().get("tool_choice").is_none());
         req.tools
             .push(ToolSpec::new("t", "d", json!({"type": "object"})));
-        assert_eq!(body(&req, &c)["tool_choice"], "none");
+        assert_eq!(body(&req, &c).unwrap()["tool_choice"], "none");
         req.tool_choice = ToolChoice::Auto;
-        assert!(body(&req, &c).get("tool_choice").is_none());
+        assert!(body(&req, &c).unwrap().get("tool_choice").is_none());
     }
 
     #[test]
@@ -672,20 +753,20 @@ mod tests {
         let req = ModelRequest::new("m", vec![Message::user("hi")])
             .max_tokens(100)
             .reasoning(Effort::High);
-        let b = body(&req, &Compat::default());
+        let b = body(&req, &Compat::default()).unwrap();
         assert_eq!(
             (b["max_tokens"].clone(), b["reasoning_effort"].clone()),
             (json!(100), json!("high"))
         );
-        let b = body(&req, &Compat::openai());
+        let b = body(&req, &Compat::openai()).unwrap();
         assert_eq!(b["max_completion_tokens"], 100);
-        let b = body(&req, &Compat::openrouter());
+        let b = body(&req, &Compat::openrouter()).unwrap();
         assert_eq!(b["reasoning"], json!({ "effort": "high" }));
         assert!(b.get("reasoning_effort").is_none());
-        let b = body(&req, &Compat::default().effort(EffortParam::Omit));
+        let b = body(&req, &Compat::default().effort(EffortParam::Omit)).unwrap();
         assert!(b.get("reasoning_effort").is_none() && b.get("reasoning").is_none());
         // No effort chosen: nothing sent.
-        let b = body(&ModelRequest::new("m", vec![]), &Compat::openrouter());
+        let b = body(&ModelRequest::new("m", vec![]), &Compat::openrouter()).unwrap();
         assert!(b.get("reasoning").is_none());
     }
 
@@ -711,7 +792,7 @@ mod tests {
             ],
         )
         .system("sys");
-        let b = body(&req, &Compat::openrouter());
+        let b = body(&req, &Compat::openrouter()).unwrap();
         let msgs = b["messages"].as_array().unwrap();
         assert_eq!(msgs[0]["content"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(msgs[2]["reasoning_details"], details);
@@ -720,7 +801,7 @@ mod tests {
             json!({ "type": "text", "text": "again", "cache_control": { "type": "ephemeral" } })
         );
         assert!(msgs[1]["content"].is_string());
-        let ttl = body(&req, &Compat::openrouter().cache_ttl(CacheTtl::OneHour));
+        let ttl = body(&req, &Compat::openrouter().cache_ttl(CacheTtl::OneHour)).unwrap();
         assert_eq!(
             ttl["messages"][0]["content"][0]["cache_control"],
             json!({ "type": "ephemeral", "ttl": "1h" })
@@ -728,13 +809,59 @@ mod tests {
         // Other models cache by themselves.
         let mut other = req.clone();
         other.model = "openai/gpt-x".into();
-        let b = body(&other, &Compat::openrouter());
+        let b = body(&other, &Compat::openrouter()).unwrap();
         assert!(b["messages"][0]["content"].is_string());
         // A server that needs none gets none.
         assert!(
-            body(&req, &Compat::default())["messages"][2]
+            body(&req, &Compat::default()).unwrap()["messages"][2]
                 .get("reasoning_details")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn structured_output_and_media_serialize_and_respect_compat() {
+        let schema = json!({"type": "object"});
+        let req = ModelRequest::new(
+            "m",
+            vec![Message::new(
+                Role::User,
+                vec![
+                    Content::image("image/png", "AAAA"),
+                    Content::image_url("image/png", "https://example.com/x.png"),
+                    Content::media("audio/wav", "UklGRg=="),
+                ],
+            )],
+        )
+        .output(OutputFormat::json_schema("answer", schema.clone()));
+
+        let b = body(&req, &Compat::openai()).unwrap();
+        assert_eq!(
+            b["response_format"],
+            json!({
+                "type": "json_schema",
+                "json_schema": { "name": "answer", "schema": schema, "strict": true }
+            })
+        );
+        let parts = b["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["image_url"]["url"], "data:image/png;base64,AAAA");
+        assert_eq!(parts[1]["image_url"]["url"], "https://example.com/x.png");
+        assert_eq!(parts[2]["type"], "input_audio");
+        assert_eq!(parts[2]["input_audio"]["format"], "wav");
+
+        let err = body(&req, &Compat::default().structured_outputs(false)).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidRequest);
+
+        let pdf_req = ModelRequest::new(
+            "m",
+            vec![Message::new(
+                Role::User,
+                vec![Content::media("application/pdf", "AA")],
+            )],
+        );
+        assert_eq!(
+            body(&pdf_req, &Compat::openai()).unwrap_err().kind,
+            ErrorKind::InvalidRequest
         );
     }
 

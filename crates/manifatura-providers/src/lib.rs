@@ -88,6 +88,8 @@ pub struct ModelOverride {
     pub reasoning: Option<Reasoning>,
     /// Whether it reads images.
     pub images: Option<bool>,
+    /// Whether it supports structured JSON Schema outputs.
+    pub structured_output: Option<bool>,
 }
 
 impl ModelOverride {
@@ -126,6 +128,12 @@ impl ModelOverride {
         self
     }
 
+    /// Whether it supports structured JSON Schema outputs.
+    pub fn structured_output(mut self, supported: bool) -> Self {
+        self.structured_output = Some(supported);
+        self
+    }
+
     /// `known` with what is set here over it; a model known only from here when `known` is
     /// `None`.
     fn apply(&self, id: &str, known: Option<ModelInfo>) -> ModelInfo {
@@ -148,6 +156,9 @@ impl ModelOverride {
         }
         if let Some(images) = self.images {
             info.images = images;
+        }
+        if let Some(structured) = self.structured_output {
+            info.structured_output = structured;
         }
         info
     }
