@@ -194,18 +194,44 @@ impl Durable {
     }
 
     /// Builds the composable [`Hooks`] bundle to attach to an `Agent` or `Runtime`.
+    ///
+    /// When composing with external `ToolCall` hooks such as `manifatura-policy` or
+    /// `kit::Approvals`, use [`wrap`](Self::wrap) instead so completed calls replay *before*
+    /// policy prompts and `Started` is only written *after* policy allows the call.
     pub fn hooks(&self) -> Hooks {
-        let durable_call = self.clone();
+        self.wrap(Hooks::new())
+    }
+
+    /// Wraps `inner` `ToolCall` hooks (such as `policy.tool_calls(&approvals)`) between
+    /// `Durable`'s replay/recovery stage and its write-ahead `Started` / gate stage:
+    ///
+    /// 1. **Before `inner`:** replays `Completed`, `Denied`, `Waiting`, and `Answered` calls (so
+    ///    `inner` never re-prompts for already-finished calls) and applies [`CrashRecovery`] for
+    ///    previously `Started` calls. Unseen calls pass through *without* writing `Started`.
+    /// 2. **`inner`:** runs policy rules or interactive approval modals. If the process exits
+    ///    while `inner` is waiting on a modal, no false `Started` marker exists in the [`Journal`].
+    /// 3. **After `inner`:** evaluates any configured [`Gate`]s, writes write-ahead
+    ///    [`CallRecord::Started`] right before execution, checkpoints each `ToolResult`, and clears
+    ///    the batch once `Role::Tool` commits.
+    pub fn wrap(&self, inner: Hooks) -> Hooks {
+        let durable_before = self.clone();
+        let durable_after = self.clone();
         let durable_result = self.clone();
         let durable_event = self.clone();
 
-        Hooks::new()
+        let mut hooks = Hooks::new()
             .on(|e: hook::UnfinishedCalls, _cx: HookCx| async move {
                 hook::UnfinishedDecision::Continue(e.tools)
             })
             .on(move |e: hook::ToolCall, cx: HookCx| {
-                let durable = durable_call.clone();
-                async move { durable.on_tool_call(e, &cx).await }
+                let durable = durable_before.clone();
+                async move { durable.on_tool_call_before(e, &cx).await }
+            });
+        hooks.extend(inner);
+        hooks
+            .on(move |e: hook::ToolCall, cx: HookCx| {
+                let durable = durable_after.clone();
+                async move { durable.on_tool_call_after(e, &cx).await }
             })
             .on(move |e: hook::ToolResult, cx: HookCx| {
                 let durable = durable_result.clone();
@@ -232,7 +258,7 @@ impl Durable {
         ))
     }
 
-    async fn on_tool_call(&self, e: hook::ToolCall, cx: &HookCx) -> hook::ToolDecision {
+    async fn on_tool_call_before(&self, e: hook::ToolCall, cx: &HookCx) -> hook::ToolDecision {
         let Some(key) = Self::batch_key(cx) else {
             return hook::ToolDecision::Run(e);
         };
@@ -243,16 +269,7 @@ impl Durable {
 
         let batch = match self.journal.load_batch(&key).await {
             Ok(b) => b,
-            Err(err) => {
-                return hook::ToolDecision::Suspend {
-                    kind: "durable.journal_error".into(),
-                    data: json!({
-                        "call_id": e.call.id,
-                        "tool": e.call.name,
-                        "error": err.to_string(),
-                    }),
-                };
-            }
+            Err(err) => return journal_suspend(&e.call, err),
         };
 
         match batch.get(&e.call.id) {
@@ -279,16 +296,7 @@ impl Durable {
                 data: suspend_payload(token, &e.call, data),
             },
             Some(CallRecord::Answered { decision, .. }) => match decision.clone() {
-                WaitDecision::Allow => {
-                    if let Err(err) = self
-                        .journal
-                        .record_call(&key, &e.call.id, &e.call.name, CallRecord::Started)
-                        .await
-                    {
-                        return journal_suspend(&e.call, err);
-                    }
-                    hook::ToolDecision::Run(e)
-                }
+                WaitDecision::Allow => hook::ToolDecision::Run(e),
                 WaitDecision::Deny { reason } => {
                     let _ = self
                         .journal
@@ -360,7 +368,34 @@ impl Durable {
                     }
                 }
             },
-            None => {
+            None => hook::ToolDecision::Run(e),
+        }
+    }
+
+    async fn on_tool_call_after(&self, e: hook::ToolCall, cx: &HookCx) -> hook::ToolDecision {
+        let Some(key) = Self::batch_key(cx) else {
+            return hook::ToolDecision::Run(e);
+        };
+        let batch = match self.journal.load_batch(&key).await {
+            Ok(b) => b,
+            Err(err) => return journal_suspend(&e.call, err),
+        };
+        match batch.get(&e.call.id) {
+            Some(CallRecord::Started) => hook::ToolDecision::Run(e),
+            Some(CallRecord::Answered {
+                decision: WaitDecision::Allow,
+                ..
+            }) => {
+                if let Err(err) = self
+                    .journal
+                    .record_call(&key, &e.call.id, &e.call.name, CallRecord::Started)
+                    .await
+                {
+                    return journal_suspend(&e.call, err);
+                }
+                hook::ToolDecision::Run(e)
+            }
+            _ => {
                 for gate in &self.gates {
                     match gate.eval(&e.call, cx) {
                         GateDecision::Allow => {}

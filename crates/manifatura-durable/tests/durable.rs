@@ -452,3 +452,103 @@ async fn custom_on_crash_policy_and_branch_invalidation() {
     assert_eq!(read_runs.load(Ordering::SeqCst), 2);
     assert_ne!(susp2.data["token"], susp.data["token"]);
 }
+
+#[tokio::test]
+async fn wrap_replays_before_policy_and_defers_started_until_after_policy() {
+    use manifatura_core::{Hooks, hook};
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let journal: Arc<dyn Journal> = Arc::new(MemoryJournal::new());
+    let id = SessionId::from("s-wrap");
+
+    let read_runs = Arc::new(AtomicUsize::new(0));
+    let exec_runs = Arc::new(AtomicUsize::new(0));
+    let policy_prompts = Arc::new(AtomicUsize::new(0));
+    let allow_exec = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let build_agent = |journal: Arc<dyn Journal>,
+                       read_runs: Arc<AtomicUsize>,
+                       exec_runs: Arc<AtomicUsize>,
+                       policy_prompts: Arc<AtomicUsize>,
+                       allow_exec: Arc<std::sync::atomic::AtomicBool>| {
+        let durable = Durable::new(journal);
+        // Simulate an interactive policy / kit::Approvals hook.
+        let policy_hooks = Hooks::new().on(move |e: hook::ToolCall, _cx| {
+            let policy_prompts = policy_prompts.clone();
+            let allow_exec = allow_exec.clone();
+            async move {
+                policy_prompts.fetch_add(1, Ordering::SeqCst);
+                if e.call.name == "exec" && !allow_exec.load(Ordering::SeqCst) {
+                    // Simulate process exiting / suspending before approving `exec`.
+                    return hook::ToolDecision::Suspend {
+                        kind: "ui.modal".into(),
+                        data: json!({}),
+                    };
+                }
+                hook::ToolDecision::Run(e)
+            }
+        });
+        Agent::new("x")
+            .tool(counting_tool("read", read_runs, "r1"))
+            .tool(counting_tool("exec", exec_runs, "e1"))
+            .hooks(durable.wrap(policy_hooks))
+    };
+
+    // Run 1: `read` passes policy and checkpoints; `exec` pauses inside policy BEFORE `Started`.
+    let p1 = ScriptedProvider::new()
+        .calls(&[("read", json!({})), ("exec", json!({}))])
+        .text("all done");
+    let rt1 = runtime(&p1, store.clone());
+    let agent1 = build_agent(
+        journal.clone(),
+        read_runs.clone(),
+        exec_runs.clone(),
+        policy_prompts.clone(),
+        allow_exec.clone(),
+    );
+    let s1 = rt1.session(&agent1, id.clone());
+    let susp = s1
+        .prompt("go")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .into_suspended()
+        .unwrap();
+    assert_eq!(susp.kind, "ui.modal");
+    assert_eq!(read_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(exec_runs.load(Ordering::SeqCst), 0);
+    assert_eq!(policy_prompts.load(Ordering::SeqCst), 2);
+
+    // Critically, `exec` must NOT have a false `Started` marker in the journal.
+    let snap = s1.inspect().await.unwrap();
+    let key = BatchKey::new(
+        id.clone(),
+        snap.last_message_entry.unwrap(),
+        snap.last_branch,
+    );
+    let batch = journal.load_batch(&key).await.unwrap();
+    assert!(matches!(
+        batch.get(&snap.unanswered_calls[0].id),
+        Some(CallRecord::Completed { .. })
+    ));
+    assert!(!batch.contains_key(&snap.unanswered_calls[1].id));
+
+    // Run 2: allow `exec` and resume. `read` replays BEFORE policy (policy_prompts increases by
+    // only 1, for `exec`), and `exec` runs cleanly without falsely hitting crash recovery.
+    allow_exec.store(true, Ordering::SeqCst);
+    let reply = s1
+        .resume()
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .into_reply()
+        .unwrap();
+    assert_eq!(reply.text, "all done");
+    assert_eq!(read_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(exec_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(policy_prompts.load(Ordering::SeqCst), 3);
+}

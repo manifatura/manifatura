@@ -46,6 +46,17 @@ match session.prompt("Run tests").await?.wait().await? {
 }
 ```
 
+## Composing with `manifatura-policy` and `kit::Approvals`
+
+When using interactive policy rules alongside `Durable` (for example, in a TUI like `rho`), wrap the policy hooks with `durable.wrap(...)` instead of calling `durable.hooks()`:
+
+```rust
+let agent = Agent::new("Be helpful.")
+    .hooks(durable.wrap(policy.tool_calls(&approvals)));
+```
+
+`wrap` puts `Durable`'s replay/recovery stage **before** `policy` (so already-completed calls replay without re-prompting) and its write-ahead `Started` marker **after** `policy` (so exiting while an interactive approval modal is open never leaves a false crash marker in the `Journal`).
+
 ## Crash recovery semantics
 
 | State in `Journal` on resume | Behavior |
