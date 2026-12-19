@@ -28,8 +28,9 @@ pub const CALL_TOOL: &str = "run_tool";
 
 const RESULTS: usize = 5;
 
-/// Offers `find_tools` and `run_tool` whenever a step has deferred tools. Adding it twice does
-/// no harm. The runtime's provider must be a [`CatalogProvider`], which turns `run_tool` into a
+/// Offers `find_tools` and `run_tool` to each model call whose step has deferred tools, as the
+/// `Step` hooks left them: a tool another hook leaves out, such as one a policy hides, is
+/// neither listed nor found, wherever either is registered. Adding it twice does no harm. The runtime's provider must be a [`CatalogProvider`], which turns `run_tool` into a
 /// call of the tool it names: a reply with a `run_tool` call it would have turned stops the
 /// turn as `Error::Stopped` with kind `"no_catalog_provider"`.
 pub fn catalog() -> Hooks {
@@ -41,39 +42,35 @@ pub fn catalog() -> Hooks {
 /// what it reaches, so the model can tell which tools own a resource before it searches.
 /// `describe` is asked at each step, so descriptions can follow what is connected.
 pub fn catalog_with(describe: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Hooks {
-    // `find_tools` and `run_tool` for the last set of deferred tools and descriptions: steps
-    // usually defer the same tools, and the search index is worth building once.
-    type Built = (Vec<String>, Vec<(String, Option<String>)>, Vec<Tool>);
-    let built: Arc<Mutex<Built>> = Arc::default();
+    let search = Tool::from_handler(
+        search_spec(String::new()),
+        Search {
+            built: Arc::default(),
+        },
+    );
+    let call = Tool::from_handler(call_spec(), Unwrapped);
     let describe = Arc::new(describe);
     Hooks::new()
         .on(move |e: hook::Step, _cx| {
-            let built = built.clone();
-            let describe = describe.clone();
+            let (search, call) = (search.clone(), call.clone());
             async move {
                 let mut e = e.without_tool(SEARCH_TOOL).without_tool(CALL_TOOL);
-                let deferred: Vec<&Tool> = e.tools.iter().filter(|t| t.is_deferred()).collect();
-                if deferred.is_empty() {
-                    return e;
-                }
-                let names: Vec<String> = deferred.iter().map(|t| t.name().to_owned()).collect();
-                let mut spaces: Vec<&str> = names.iter().map(|n| namespace(n)).collect();
-                spaces.sort_unstable();
-                spaces.dedup();
-                let described: Vec<(String, Option<String>)> = spaces
-                    .into_iter()
-                    .map(|ns| (ns.to_owned(), describe(ns).filter(|d| !d.trim().is_empty())))
-                    .collect();
-                let mut built = built.lock().unwrap();
-                if built.0 != names || built.1 != described {
-                    let tools = tools(&deferred, &described);
-                    *built = (names, described, tools);
-                }
-                let catalog = built.2.clone();
-                drop(built);
-                e.tools.extend(catalog);
+                e.tools.extend([search, call]);
                 e
             }
+        })
+        // After every `Step` hook: what the catalog holds is the step's deferred tools as they
+        // left them, wherever the catalog is registered.
+        .on(move |mut e: hook::Request, cx| {
+            let deferred: Vec<&Tool> = cx.tools().iter().filter(|t| t.is_deferred()).collect();
+            if deferred.is_empty() {
+                e.request
+                    .tools
+                    .retain(|t| t.name != SEARCH_TOOL && t.name != CALL_TOOL);
+            } else if let Some(spec) = e.request.tools.iter_mut().find(|t| t.name == SEARCH_TOOL) {
+                spec.description = search_spec(listing(&deferred, describe.as_ref())).description;
+            }
+            async move { e }
         })
         .on(|e: hook::Response, cx| {
             // A `CatalogProvider` leaves only calls it can't unwrap, which `run_tool` answers.
@@ -204,67 +201,66 @@ impl Provider for CatalogProvider {
     }
 }
 
-/// `find_tools` and `run_tool` for these deferred tools, with each namespace's description.
-fn tools(deferred: &[&Tool], described: &[(String, Option<String>)]) -> Vec<Tool> {
-    let specs: Vec<ToolSpec> = deferred.iter().map(|t| t.spec().clone()).collect();
+/// What the catalog holds: each namespace of `deferred`, with its count and what `describe`
+/// says of it.
+fn listing(
+    deferred: &[&Tool],
+    describe: &(dyn Fn(&str) -> Option<String> + Send + Sync),
+) -> String {
     let mut namespaces: BTreeMap<&str, usize> = BTreeMap::new();
-    for s in &specs {
-        *namespaces.entry(namespace(&s.name)).or_default() += 1;
+    for t in deferred {
+        *namespaces.entry(namespace(t.name())).or_default() += 1;
     }
-    let listing: Vec<String> = namespaces
-        .iter()
-        .map(|(ns, n)| {
-            let count = format!("{ns} ({n} tool{})", if *n == 1 { "" } else { "s" });
-            match described
-                .iter()
-                .find(|(d, _)| d == ns)
-                .and_then(|(_, d)| d.as_deref())
-            {
-                Some(description) => format!("{count}: {}", description.trim()),
-                None => count,
-            }
-        })
+    let described: Vec<(&str, usize, Option<String>)> = namespaces
+        .into_iter()
+        .map(|(ns, n)| (ns, n, describe(ns).filter(|d| !d.trim().is_empty())))
         .collect();
-    let separator = if described.iter().any(|(_, d)| d.is_some()) {
+    let separator = if described.iter().any(|(_, _, d)| d.is_some()) {
         "; "
     } else {
         ", "
     };
-    let search = Tool::from_handler(
-        ToolSpec::new(
-            SEARCH_TOOL,
-            format!(
-                "Search the catalog of additional tools by keywords. Returns matching tool names, \
-                 descriptions and input schemas; run one with {CALL_TOOL}. Catalog: {}.",
-                listing.join(separator)
-            ),
-            json!({
-                "type": "object",
-                "properties": { "query": { "type": "string", "description": "Keywords." } },
-                "required": ["query"]
-            }),
+    described
+        .iter()
+        .map(|(ns, n, d)| {
+            let count = format!("{ns} ({n} tool{})", if *n == 1 { "" } else { "s" });
+            match d {
+                Some(description) => format!("{count}: {}", description.trim()),
+                None => count,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+fn search_spec(listing: String) -> ToolSpec {
+    ToolSpec::new(
+        SEARCH_TOOL,
+        format!(
+            "Search the catalog of additional tools by keywords. Returns matching tool names, \
+             descriptions and input schemas; run one with {CALL_TOOL}. Catalog: {listing}."
         ),
-        Search {
-            index: Index::new(&specs),
-            specs,
-        },
-    );
-    let call = Tool::from_handler(
-        ToolSpec::new(
-            CALL_TOOL,
-            format!("Run a tool found with {SEARCH_TOOL}."),
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "The tool's name." },
-                    "input": { "type": "object", "description": "The tool's input." }
-                },
-                "required": ["name", "input"]
-            }),
-        ),
-        Unwrapped,
-    );
-    vec![search, call]
+        json!({
+            "type": "object",
+            "properties": { "query": { "type": "string", "description": "Keywords." } },
+            "required": ["query"]
+        }),
+    )
+}
+
+fn call_spec() -> ToolSpec {
+    ToolSpec::new(
+        CALL_TOOL,
+        format!("Run a tool found with {SEARCH_TOOL}."),
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "The tool's name." },
+                "input": { "type": "object", "description": "The tool's input." }
+            },
+            "required": ["name", "input"]
+        }),
+    )
 }
 
 /// The call `run_tool` stands for, keeping the original call id.
@@ -316,25 +312,56 @@ impl ToolHandler for Unwrapped {
         };
         Ok(ToolResult::error(match unwrap_call(&call) {
             Err(msg) => msg,
-            // The turn stops (`no_catalog_provider`) before the model reads this.
+            // The turn stops (`no_catalog_provider`) after this batch.
             Ok(_) => format!("{CALL_TOOL} needs kit's CatalogProvider"),
         }))
     }
 }
 
+/// `find_tools`: searches the deferred tools of the step the call came from.
 struct Search {
+    /// The index for the last set of deferred tools: steps usually defer the same tools, and
+    /// it is worth building once.
+    built: Arc<Mutex<Option<Built>>>,
+}
+
+/// The names of the deferred tools an index was built for, and the index.
+type Built = (Vec<String>, Arc<Indexed>);
+
+struct Indexed {
     specs: Vec<ToolSpec>,
     index: Index,
 }
 
 #[async_trait]
 impl ToolHandler for Search {
-    async fn call(&self, input: Value, _cx: ToolCx) -> ToolOutcome {
-        Ok(self.search(input))
+    async fn call(&self, input: Value, cx: ToolCx) -> ToolOutcome {
+        let specs: Vec<ToolSpec> = cx
+            .tools()
+            .iter()
+            .filter(|t| t.is_deferred())
+            .map(|t| t.spec().clone())
+            .collect();
+        let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
+        let indexed = {
+            let mut built = self.built.lock().unwrap();
+            match built.as_ref() {
+                Some((n, indexed)) if *n == names => indexed.clone(),
+                _ => {
+                    let indexed = Arc::new(Indexed {
+                        index: Index::new(&specs),
+                        specs,
+                    });
+                    *built = Some((names, indexed.clone()));
+                    indexed
+                }
+            }
+        };
+        Ok(indexed.search(input))
     }
 }
 
-impl Search {
+impl Indexed {
     fn search(&self, input: Value) -> ToolResult {
         let query = input["query"].as_str().unwrap_or_default();
         let hits = self.index.search(query, RESULTS);

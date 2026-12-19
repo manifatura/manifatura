@@ -2883,3 +2883,31 @@ async fn a_tool_that_wraps_another_passes_its_failure_on() {
         .unwrap();
     assert_eq!(read.output, "read");
 }
+
+#[tokio::test]
+async fn a_tool_sees_the_steps_tools_as_the_step_hooks_left_them() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    let look = Tool::new("look", "Lists the step's tools.").run_json(
+        json!({"type": "object"}),
+        move |_, cx: ToolCx| {
+            let names: Vec<String> = cx.tools().iter().map(|t| t.name().to_string()).collect();
+            s2.lock().unwrap().push(names);
+            async { Ok("seen") }
+        },
+    );
+    let agent = Agent::new("x")
+        .tool(look)
+        .tool(echo("hidden").with_deferred(true))
+        .tool(echo("dropped"))
+        .on(|e: hook::Step, _| async move {
+            let mut e = e.without_tool("dropped");
+            e.tools.push(echo("added"));
+            e
+        });
+    let p = ScriptedProvider::new().call("look", json!({})).text("ok");
+    let s = runtime(&p, mem()).session(&agent, SessionId::new());
+    s.prompt("go").await.unwrap().wait().await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), [vec!["look", "hidden", "added"]]);
+    assert!(ToolCx::detached("c").tools().is_empty());
+}

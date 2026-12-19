@@ -754,35 +754,61 @@ async fn hiding_follows_rules_added_and_removed_mid_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_hidden_deferred_tool_is_left_out_of_the_catalog_and_cannot_be_run() {
+async fn a_hidden_deferred_tool_is_left_out_of_the_catalog_in_either_order_and_cannot_be_run() {
     let rules: Rules = serde_json::from_value(json!({ "deny": ["mcp__exa__crawl"] })).unwrap();
     let policy = Policy::new().rules("config.toml", &rules).unwrap();
-    let p = ScriptedProvider::new()
-        .call("run_tool", json!({"name": "exa__crawl", "input": {}}))
-        .text("done");
-    let agent = Agent::new("t")
-        .tools([
+    for hide_first in [true, false] {
+        let p = ScriptedProvider::new()
+            .call("find_tools", json!({"query": "crawl"}))
+            .call("run_tool", json!({"name": "exa__crawl", "input": {}}))
+            .text("done");
+        let agent = Agent::new("t").tools([
             remote("exa__search", Some(("exa", "search"))).with_deferred(true),
             remote("exa__crawl", Some(("exa", "crawl"))).with_deferred(true),
-        ])
-        .hooks(policy.hide_denied())
-        .hooks(manifatura_kit::catalog());
-    let rt = Runtime::builder()
-        .provider(manifatura_kit::CatalogProvider::new(p.clone()))
-        .model("m")
-        .runner(Actions::new(MemoryJournal::new()))
-        .build();
-    let session = rt.session(&agent, SessionId::from("s"));
-    session.prompt("go").await.unwrap().wait().await.unwrap();
-    let first = &p.requests()[0];
-    let search = first.tools.iter().find(|t| t.name == "find_tools").unwrap();
-    assert!(
-        search.description.contains("exa (1 tool)"),
-        "{}",
-        search.description
-    );
-    let out = results_of(&p.requests()[1]);
-    assert!(out.1, "running a hidden tool fails: {}", out.0);
+        ]);
+        let agent = match hide_first {
+            true => agent
+                .hooks(policy.hide_denied())
+                .hooks(manifatura_kit::catalog()),
+            false => agent
+                .hooks(manifatura_kit::catalog())
+                .hooks(policy.hide_denied()),
+        };
+        let rt = Runtime::builder()
+            .provider(manifatura_kit::CatalogProvider::new(p.clone()))
+            .model("m")
+            .runner(Actions::new(MemoryJournal::new()))
+            .build();
+        let session = rt.session(&agent, SessionId::from("s"));
+        session.prompt("go").await.unwrap().wait().await.unwrap();
+        let reqs = p.requests();
+        let search = reqs[0]
+            .tools
+            .iter()
+            .find(|t| t.name == "find_tools")
+            .unwrap();
+        assert!(
+            search.description.contains("exa (1 tool)"),
+            "{hide_first}: {}",
+            search.description
+        );
+        let found = results_of(&reqs[1]);
+        assert!(!found.0.contains("exa__crawl"), "{hide_first}: {}", found.0);
+        let ran: Vec<_> = reqs[2]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|c| match c {
+                Content::ToolResult { is_error, .. } => Some(*is_error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ran,
+            [false, true],
+            "{hide_first}: running a hidden tool fails"
+        );
+    }
 }
 
 /// The output of the first tool result in `req`, and whether it is an error.
