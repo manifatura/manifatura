@@ -785,6 +785,12 @@ impl ToolCx {
         self.writes.lock().unwrap().clone()
     }
 
+    /// The tools of the step the call came from, as the `Step` hooks left them (deferred ones
+    /// included). Empty for a call run detached.
+    pub fn tools(&self) -> &[Tool] {
+        self.hooks.as_ref().map_or(&[], |h| h.tools())
+    }
+
     /// The custom records this call has made so far, in order, as `(kind, data)`.
     pub fn custom_records(&self) -> Vec<(String, Value)> {
         self.custom.lock().unwrap().clone()

@@ -813,10 +813,10 @@ impl Policy {
     /// whole for the session's agent ([`denies_tool`](Self::denies_tool)), deferred ones
     /// included, so the model is never offered a tool that cannot run. A rule with a resource
     /// pattern hides nothing. It is worked out again at every step, so a rule added or removed
-    /// mid-session takes effect at the next call. Register it after the hooks that add tools
-    /// and before one that indexes deferred tools (such as `manifatura_kit::catalog`), so
-    /// hidden tools cannot be found either. Calls are still checked by
-    /// [`hooks`](Self::hooks): hiding is not the guarantee.
+    /// mid-session takes effect at the next call. Register it after the hooks that add tools.
+    /// `manifatura_kit::catalog` indexes the deferred tools the `Step` hooks leave, so hidden
+    /// tools cannot be found either. Calls are still checked by [`hooks`](Self::hooks): hiding
+    /// is not the guarantee.
     pub fn hide_denied(&self) -> Hooks {
         let policy = self.clone();
         Hooks::new().on(move |mut step: hook::Step, cx| {

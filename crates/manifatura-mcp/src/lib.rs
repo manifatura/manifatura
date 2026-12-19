@@ -1,7 +1,8 @@
 //! MCP servers' tools for manifatura. A server runs as a local program over stdio, or is
 //! reached at a URL over streamable HTTP. Its tools become deferred tools named
-//! `<server>__<tool>`, kept out of the prompt: add `kit::catalog()` so the model can find them
-//! (`find_tools`) and run them (`run_tool`), or set `eager` to offer a server's tools directly.
+//! `<server>__<tool>`, kept out of the prompt: add `kit::catalog()` and `kit::CatalogProvider`
+//! so the model can find them (`find_tools`) and run them (`run_tool`), or set `eager` to offer
+//! a server's tools directly.
 //!
 //! ```no_run
 //! # async fn demo() -> Result<(), String> {

@@ -1,5 +1,5 @@
 //! The pieces of `manifatura-actions` composed as an app composes them, through public APIs
-//! only: batches across restarts, crashes, inheritance and missing pieces.
+//! only: registration order, batches across restarts, crashes, inheritance and missing pieces.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7,17 +7,17 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use manifatura::actions::{
-    Actions, Approvals, Authorization, Authorize, CallKey, Found, Journal, JournalError,
-    MemoryJournal, Recorded,
+    self, Actions, Answer, ApprovalEvent, Approvals, Authorization, Authorize, CallKey, Found,
+    Journal, JournalError, MemoryJournal, Recorded,
 };
 use manifatura::durable::{BatchKey, CallRecord, CrashRecovery, Durable, FileStorage, Storage};
 use manifatura::policy::{Effect, Policy};
 use manifatura::testing::{MemoryEnv, ScriptedProvider};
 use manifatura::{
     Agent, Content, Entry, Error, Hooks, MemoryStore, Message, RECORD_VERSION, Record, Role,
-    Runtime, SessionId, Store, Tool, ToolCall, ToolCx, ToolResult, new_id,
+    Runtime, SessionId, Store, Tool, ToolCall, ToolCx, ToolResult, kit, new_id,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 struct TempDir(PathBuf);
 
@@ -103,6 +103,143 @@ fn tool_results(history: &[Message]) -> Vec<(String, bool)> {
             _ => None,
         })
         .collect()
+}
+
+// Order independence.
+
+#[derive(Clone, Copy, Debug)]
+enum Part {
+    Catalog,
+    Repair,
+    Policy,
+    Approvals,
+}
+
+/// What one composition did with one `run_tool` call.
+#[derive(Debug, PartialEq)]
+struct Observed {
+    /// What the approvals were asked about: the action's name and input.
+    asked: Vec<(String, Value)>,
+    journal: Vec<String>,
+    /// The input of each run of the tool.
+    runs: Vec<Value>,
+    results: Vec<(String, bool)>,
+    history: Vec<Message>,
+}
+
+async fn compose(order: &[Part]) -> Observed {
+    let runs = Arc::new(Mutex::new(Vec::new()));
+    let ran = runs.clone();
+    let exec = Tool::new("exec", "Run a command.")
+        .run_json(
+            json!({
+                "type": "object",
+                "properties": {"cmd": {"type": "string"}, "timeout": {"type": "integer"}},
+                "required": ["cmd", "timeout"],
+            }),
+            move |input: Value, _| {
+                ran.lock().unwrap().push(input);
+                async { Ok("ran") }
+            },
+        )
+        .with_deferred(true);
+
+    let approvals = Approvals::new();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let answering = {
+        let (approvals, asked) = (approvals.clone(), asked.clone());
+        let mut events = approvals.subscribe();
+        tokio::spawn(async move {
+            while let Ok(event) = events.recv().await {
+                if let ApprovalEvent::Requested(r) = event {
+                    asked
+                        .lock()
+                        .unwrap()
+                        .push((r.action.name.clone(), r.action.input.clone()));
+                    approvals.answer(&r.id, Answer::Allow);
+                }
+            }
+        })
+    };
+    let policy = Policy::new().default(Effect::Ask);
+
+    let mut agent = Agent::new("x").tool(exec);
+    for part in order {
+        agent = agent.hooks(match part {
+            Part::Catalog => kit::catalog(),
+            Part::Repair => kit::repair(),
+            Part::Policy => policy.hooks(&approvals),
+            Part::Approvals => approvals.ask_by(|a| a.name == "exec", actions::call_scope),
+        });
+    }
+    let journal = Logged::default();
+    let p = ScriptedProvider::new()
+        .call(
+            kit::CALL_TOOL,
+            json!({"name": "exec", "input": {"cmd": "ls", "timeout": "30"}}),
+        )
+        .text("done");
+    let rt = Runtime::builder()
+        .provider(kit::CatalogProvider::new(p))
+        .runner(Actions::new(journal.clone()))
+        .build();
+    let s = rt.session(&agent, SessionId::from("s"));
+    s.prompt("go").await.unwrap().wait().await.unwrap();
+    answering.abort();
+
+    let history = s.history().await.unwrap();
+    Observed {
+        asked: asked.lock().unwrap().clone(),
+        journal: journal.log(),
+        runs: runs.lock().unwrap().clone(),
+        results: tool_results(&history),
+        history,
+    }
+}
+
+fn orders(parts: &[Part]) -> Vec<Vec<Part>> {
+    if parts.len() <= 1 {
+        return vec![parts.to_vec()];
+    }
+    let mut all = Vec::new();
+    for i in 0..parts.len() {
+        let mut rest = parts.to_vec();
+        let first = rest.remove(i);
+        for mut tail in orders(&rest) {
+            tail.insert(0, first);
+            all.push(tail);
+        }
+    }
+    all
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_registration_order_runs_the_same_call_the_same_way() {
+    let all = orders(&[Part::Catalog, Part::Repair, Part::Policy, Part::Approvals]);
+    assert_eq!(all.len(), 24);
+    let first = compose(&all[0]).await;
+    // The call as it runs: unwrapped from `run_tool`, its input repaired.
+    let call = json!({"cmd": "ls", "timeout": 30});
+    assert_eq!(first.runs, std::slice::from_ref(&call));
+    assert_eq!(
+        first.asked,
+        [
+            ("exec".to_string(), call.clone()),
+            ("exec".to_string(), call.clone())
+        ]
+    );
+    assert_eq!(
+        first.journal,
+        [
+            format!("s lookup exec {call} → new"),
+            format!("s start exec {call}"),
+            "s record exec → ran".to_string(),
+        ]
+    );
+    assert_eq!(first.results, [("ran".to_string(), false)]);
+    for order in &all[1..] {
+        assert_eq!(compose(order).await, first, "{order:?}");
+    }
 }
 
 // Batches, restarts and crashes, on files.

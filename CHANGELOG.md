@@ -47,6 +47,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 - Added `ToolFailure::Suspended { kind, data }`: a call that can't settle yet lets its batch's running calls finish, starts no later one, and ends the turn `Suspended` without recording the batch.
 - Added `ToolCx::message_entry`, the entry of the assistant message a call came from.
 - Added `ToolCx::state_writes` and `ToolCx::custom_records`, what a call has written so far.
+- Added `ToolCx::tools`, the tools of the step the call came from, as the `Step` hooks left them.
 - `ToolFailure` deserializes, for a journal that keeps a call's outcome.
 - Added `Session::fork(message_id, id)` to start an independent session with a caller-supplied ID and the history before the selected user message. The original session stays unchanged.
 - Added `OutputFormat` (`JsonObject`, `JsonSchema { name, schema, strict }`), `ModelRequest::output`, and `ModelInfo::structured_output`.
@@ -65,7 +66,9 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 - Removed `approve`, `approve_when`, `approve_by`, `Approvals`, `Action`, `Answer`, `ApprovalEvent`, `Request`, `approval_key`, `call_scope`, `record`, `tool_alias`, `tool_matches` and `name_matches`: they are in `manifatura-actions`, with `approve*` renamed `ask*`.
 
-- `catalog` and `repair` are transforms: a `run_tool` call that can't be unwrapped stays `run_tool`, whose handler says why.
+- `run_tool` moves out of the hook chain into `CatalogProvider`, which wraps the runtime's provider: it turns the model's `run_tool` calls into calls of the real tool before the loop sees them and sends them back as `run_tool`. Every hook sees the real tool wherever `catalog` is registered, and the tools offered stay the same, so the prompt cache holds. `catalog` no longer has a `ToolCall` hook; without `CatalogProvider` a `run_tool` call stops the turn (`no_catalog_provider`). Removed `unwrap_call`. Breaking.
+- `catalog` lists and searches the deferred tools a step has after every `Step` hook, so a tool another hook leaves out, such as one `Policy::hide_denied` hides, is neither listed nor found in either registration order.
+- `repair` is a transform: it returns the call with its input repaired.
 
 #### Changes
 

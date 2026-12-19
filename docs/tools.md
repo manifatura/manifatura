@@ -296,6 +296,7 @@ let agent = Agent::new("You research.")
     .tools(exa.tools().await?)
     .tools(fs.tools().await?)
     .hooks(kit::catalog());
+let rt = Runtime::builder().provider(kit::CatalogProvider::new(provider)).build();
 ```
 
 `McpServer::start` runs a local server as the user, with the user's environment, outside any sandbox. `McpServer::start_in` runs it through an env instead (`Env::spawn`): with that env's allowlisted environment plus the server's `env`, and in its sandbox when the env is a `Sandbox`, which confines the server as it confines commands. A server that needs the network or a cache directory needs a sandbox that allows them:
@@ -350,12 +351,12 @@ When the browser runs on another machine and cannot reach the loopback port, `Lo
 
 An MCP server can bring dozens of tools, and every tool offered costs prompt tokens on every call. MCP tools are therefore deferred unless their server is `eager`: kept out of the prompt, but runnable.
 
-`kit::catalog()` makes them reachable. While a step has deferred tools, it offers two more:
+`kit::catalog()` with `kit::CatalogProvider` makes them reachable. While a step has deferred tools, the catalog offers two more:
 
 - `find_tools`, which searches the deferred tools by keywords (BM25 over names, descriptions and input fields) and returns the best matches with their schemas;
 - `run_tool`, which runs one by name.
 
-A `run_tool` call is turned into a call of the real tool before later hooks see it, so approvals and events name the real tool. Add `kit::catalog()` before hooks that look at tool names. Any tool can be deferred with `.deferred()` or `tool.with_deferred(true)`.
+`run_tool` exists only between the loop and the model. `CatalogProvider` wraps the runtime's provider: it turns a `run_tool` call in the model's reply into a call of the real tool, with the same id, before the loop sees it, and sends the real call back as `run_tool` with the conversation. So every hook, the runner, approvals, events and the session see the real tool, wherever the catalog is registered, and the tools the model is offered don't change when it finds one, which keeps the provider's prompt cache. Without `CatalogProvider`, a `run_tool` call stops the turn (`no_catalog_provider`). Any tool can be deferred with `.deferred()` or `tool.with_deferred(true)`.
 
 `find_tools` tells the model what the catalog holds by namespace: the part of each name before `__`, such as `github (12 tools)`. That says nothing about what a namespace reaches, so a model holding a link may not know which tools own it. `kit::catalog_with(describe)` adds a line for each namespace `describe` knows, asked at every step:
 
