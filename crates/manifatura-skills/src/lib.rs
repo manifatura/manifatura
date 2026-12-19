@@ -34,7 +34,7 @@
 //!     .build();
 //! let agent = Agent::new(instructions)
 //!     .tools(tools)
-//!     // After a compaction, a skill loads in full again.
+//!     // Each skill is read once, and again after a compaction.
 //!     .hooks(skills.hooks())
 //!     // The skill tool keeps its results, so trimming leaves the instructions whole.
 //!     .hooks(compaction::trim_results(8_000, 2_000));
@@ -47,7 +47,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use manifatura_core::{Env, FileKind, Hooks, Tool, ToolError, hook};
+use manifatura_core::{Env, FileKind, Hooks, Tool, ToolError, ToolResult, hook};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -56,7 +56,8 @@ use manifatura_kit::context::{ContextFiles, SystemPrompt};
 /// The name of the tool that loads a skill's instructions.
 pub const SKILL_TOOL: &str = "skill";
 
-/// The session state keys marking the skills the [`SKILL_TOOL`] tool loaded, by name.
+/// The session state keys marking, for [`SkillSet::hooks`], the skills the [`SKILL_TOOL`] tool
+/// loaded, by name.
 const LOADED: &str = "skills.loaded.";
 
 /// The file that makes a directory a skill.
@@ -484,23 +485,13 @@ impl SkillSet {
                         .get("name")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    // Its instructions are still in the context.
-                    if cx.state::<bool>(&format!("{LOADED}{name}")) == Some(true) {
-                        return Ok(format!(
-                            "The skill {name:?} is already loaded earlier in this conversation; \
-                             its instructions there still apply."
-                        ));
-                    }
                     let known = set.visibility(name).for_model();
                     match set
                         .activation(name, cx.env().as_ref())
                         .await
                         .filter(|_| known)
                     {
-                        Some(text) => {
-                            cx.set_state(format!("{LOADED}{name}"), true);
-                            Ok(text)
-                        }
+                        Some(text) => Ok(text),
                         None => Err(ToolError::msg(format!(
                             "no skill {name:?}; the skills are: {}",
                             set.for_model()
@@ -514,21 +505,47 @@ impl SkillSet {
         )
     }
 
-    /// Hooks that forget, at a compaction, which skills the [tool](Self::tool) loaded. The
-    /// tool loads each skill once, as the [Agent Skills](https://agentskills.io) guide advises:
-    /// a call for a skill it already loaded in the session gets a short note instead of the
-    /// instructions again, since they are still in the context. A compaction's summary may
-    /// have dropped them, so after one these hooks let the next call load them in full.
-    /// Register them beside the tool.
+    /// Hooks that load each skill once, as the [Agent Skills](https://agentskills.io) guide
+    /// advises. The [tool](Self::tool) always returns a skill's instructions; these hooks
+    /// decide what the model reads:
+    ///
+    /// - the first result for a skill in the session is kept, and the skill marked loaded;
+    /// - a later one is replaced with a short note that the instructions are still in the
+    ///   context: `The skill "<name>" is already loaded earlier in this conversation; its
+    ///   instructions there still apply.`;
+    /// - a compaction forgets what was loaded, as its summary may have dropped the
+    ///   instructions, so the next call reads them in full again.
+    ///
+    /// Without them, the model reads a skill's instructions in full each time it loads it.
     pub fn hooks(&self) -> Hooks {
-        Hooks::new().on(|_: hook::Compacted, cx| {
-            for key in cx.state_map().into_keys() {
-                if key.starts_with(LOADED) {
-                    cx.clear_state(key);
+        Hooks::new()
+            .on(|mut e: hook::ToolResult, cx| {
+                let name = (e.call.name == SKILL_TOOL)
+                    .then(|| e.call.input.get("name").and_then(Value::as_str))
+                    .flatten()
+                    .filter(|_| matches!(&e.result, Ok(r) if !r.is_error))
+                    .map(str::to_owned);
+                if let Some(name) = name {
+                    let key = format!("{LOADED}{name}");
+                    if cx.state::<bool>(&key) == Some(true) {
+                        e.result = Ok(ToolResult::ok(format!(
+                            "The skill {name:?} is already loaded earlier in this conversation; \
+                             its instructions there still apply."
+                        )));
+                    } else {
+                        cx.set_state(key, true);
+                    }
                 }
-            }
-            async {}
-        })
+                async move { e }
+            })
+            .on(|_: hook::Compacted, cx| {
+                for key in cx.state_map().into_keys() {
+                    if key.starts_with(LOADED) {
+                        cx.clear_state(key);
+                    }
+                }
+                async {}
+            })
     }
 
     /// The skills' names.

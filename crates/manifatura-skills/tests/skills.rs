@@ -369,7 +369,7 @@ async fn a_loaded_skill_is_not_loaded_again_until_a_compaction() {
 }
 
 #[tokio::test]
-async fn the_tool_loads_each_skill_once_on_its_own() {
+async fn without_the_hooks_every_call_loads_the_skill() {
     let set = SkillSet::of([builtin("tour", "Explain a codebase.")]);
     let p = ScriptedProvider::new()
         .call(SKILL_TOOL, json!({"name": "tour"}))
@@ -378,7 +378,7 @@ async fn the_tool_loads_each_skill_once_on_its_own() {
     let rt = Runtime::builder().provider(p.clone()).build();
     let s = rt.session(&Agent::new("x").tools(set.tool()), SessionId::new());
     s.prompt("go").await.unwrap().wait().await.unwrap();
-    let out = skill_outputs(&p);
-    assert!(out[0].contains("Built in."), "{}", out[0]);
-    assert!(out[1].contains("already loaded"), "{}", out[1]);
+    assert!(skill_outputs(&p).iter().all(|o| o.contains("Built in.")));
+    // The tool keeps no state of its own.
+    assert_eq!(s.state::<bool>("skills.loaded.tour").await.unwrap(), None);
 }

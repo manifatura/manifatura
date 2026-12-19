@@ -101,7 +101,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura-skills
 
-- The skill tool answers a skill already loaded with a short note on its own; `Skills::hooks` only forgets what was loaded at a compaction. Breaking: without the hooks, a skill no longer loads in full again after a compaction.
+- `SkillSet::hooks` decides from the skill tool's result instead of answering the call: the tool always returns the instructions and keeps no state, and the hooks replace a repeat with the note.
 
 ### manifatura-testing
 
