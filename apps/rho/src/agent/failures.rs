@@ -40,7 +40,7 @@ const ERROR: &str = "Error: ";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use manifatura::hook::ToolDecision;
+    use manifatura::actions::{Actions, Authorization, Authorize, MemoryJournal};
     use manifatura::testing::ScriptedProvider;
     use manifatura::{Agent, Runtime, SessionId, Tool};
     use serde_json::{Value, json};
@@ -56,17 +56,20 @@ mod tests {
         let agent = Agent::new("x")
             .model(model)
             .tool(tool)
-            .on(move |e: hook::ToolCall, _| {
+            .on(move |_: Authorize, _| {
                 let deny = deny.clone();
                 async move {
                     match deny {
-                        Some(reason) => ToolDecision::Deny(reason),
-                        None => ToolDecision::Run(e),
+                        Some(reason) => Authorization::Deny(reason),
+                        None => Authorization::Allow,
                     }
                 }
             })
             .hooks(tool_results());
-        let rt = Runtime::builder().provider(provider.clone()).build();
+        let rt = Runtime::builder()
+            .runner(Actions::new(MemoryJournal::new()))
+            .provider(provider.clone())
+            .build();
         let session = rt.session(&agent, SessionId::from("s"));
         session.prompt("Go").await.unwrap().wait().await.unwrap();
         let last = provider.requests().last().cloned().unwrap();

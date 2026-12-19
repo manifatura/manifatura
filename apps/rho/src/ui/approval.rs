@@ -1,9 +1,9 @@
 //! The focused approval that temporarily occupies the composer: one pending request from the agent's
-//! [`Approvals`](manifatura::kit::Approvals), answered by id. It is drawn as a block that waits for you: rho's
+//! [`Approvals`](manifatura::actions::Approvals), answered by id. It is drawn as a block that waits for you: rho's
 //! edge and a warm fill, the question, what it would run, why, then the answers, each with its letter.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use manifatura::kit::{Answer, Request};
+use manifatura::actions::{Answer, Request};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn a_fetch_and_a_redirect_show_the_url_and_offer_its_host() {
-        use manifatura::kit::Action;
+        use manifatura::actions::Action;
         let call = ToolCall {
             id: "1".into(),
             name: "web_fetch".into(),

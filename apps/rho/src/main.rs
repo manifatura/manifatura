@@ -116,24 +116,24 @@ fn main() -> Result<()> {
         }
         Some(Command::Waits) => runtime.block_on(async {
             let cwd = std::env::current_dir()?;
-            let journal: Arc<dyn manifatura::durable::Journal> = Arc::new(
-                manifatura::durable::FileJournal::open(paths::journal_dir(&cwd))
+            let journal: Arc<dyn manifatura::durable::Storage> = Arc::new(
+                manifatura::durable::FileStorage::open(paths::journal_dir(&cwd))
                     .context("opening the turn journal")?,
             );
             headless::waits(&journal, cli.json).await
         }),
         Some(Command::Approve { token }) => runtime.block_on(async {
             let cwd = std::env::current_dir()?;
-            let journal: Arc<dyn manifatura::durable::Journal> = Arc::new(
-                manifatura::durable::FileJournal::open(paths::journal_dir(&cwd))
+            let journal: Arc<dyn manifatura::durable::Storage> = Arc::new(
+                manifatura::durable::FileStorage::open(paths::journal_dir(&cwd))
                     .context("opening the turn journal")?,
             );
             headless::approve(&journal, &token).await
         }),
         Some(Command::Deny { token, reason }) => runtime.block_on(async {
             let cwd = std::env::current_dir()?;
-            let journal: Arc<dyn manifatura::durable::Journal> = Arc::new(
-                manifatura::durable::FileJournal::open(paths::journal_dir(&cwd))
+            let journal: Arc<dyn manifatura::durable::Storage> = Arc::new(
+                manifatura::durable::FileStorage::open(paths::journal_dir(&cwd))
                     .context("opening the turn journal")?,
             );
             headless::deny(&journal, &token, &reason).await
@@ -167,8 +167,8 @@ fn main() -> Result<()> {
 fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let store = Arc::new(JsonlStore::new(paths::sessions_dir(&cwd))?);
-    let journal: Arc<dyn manifatura::durable::Journal> = Arc::new(
-        manifatura::durable::FileJournal::open(paths::journal_dir(&cwd))
+    let journal: Arc<dyn manifatura::durable::Storage> = Arc::new(
+        manifatura::durable::FileStorage::open(paths::journal_dir(&cwd))
             .context("opening the turn journal")?,
     );
     if cli.resume == Some(None) {

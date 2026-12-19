@@ -5,7 +5,7 @@ use crossterm::event::{
     MouseEventKind,
 };
 use manifatura::SessionId;
-use manifatura::kit::Answer;
+use manifatura::actions::Answer;
 use manifatura::skills::Skill;
 
 use crate::connect::Action as ConnectAction;

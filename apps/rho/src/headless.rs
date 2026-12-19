@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use manifatura::durable::{DurableApprovals, Gate, GateDecision, Journal};
-use manifatura::kit::{Answer, ApprovalEvent};
-use manifatura::policy::{Action, Context as PolicyContext, Effect, Policy};
+use manifatura::actions::{Answer, ApprovalEvent};
+use manifatura::durable::{DurableApprovals, Gate, GateDecision, Storage};
+use manifatura::policy::{Context as PolicyContext, Effect, Policy};
 use manifatura::store::JsonlStore;
 use manifatura::{Event, TurnOutcome};
 use serde_json::json;
@@ -32,13 +32,12 @@ pub(crate) struct HeadlessOptions {
 }
 
 /// Builds a `manifatura-durable` [`Gate`] from `policy` for headless mode: `Allow` passes,
-/// `Deny` denies, and `Ask` suspends cleanly into the `Journal` so the process can exit and
+/// `Deny` denies, and `Ask` suspends, the wait kept in `Storage`, so the process can exit and
 /// resume later after `rho approve <token>`.
 pub(crate) fn policy_gate(policy: Policy) -> Gate {
-    Gate::new(move |call, cx| {
-        let action = Action::from(call.clone());
+    Gate::new(move |action, cx| {
         let p_cx = PolicyContext::new(cx.session_id()).agent(cx.agent_name());
-        let verdict = policy.decide(&action, p_cx);
+        let verdict = policy.decide(action, p_cx);
         match verdict.effect {
             Effect::Allow => GateDecision::Allow,
             Effect::Deny => {
@@ -51,8 +50,8 @@ pub(crate) fn policy_gate(policy: Policy) -> Gate {
             Effect::Ask => GateDecision::Suspend {
                 kind: "approval".into(),
                 data: json!({
-                    "tool": call.name,
-                    "input": call.input,
+                    "tool": action.name,
+                    "input": action.input,
                     "guard": verdict.guard,
                 }),
             },
@@ -64,7 +63,7 @@ pub(crate) fn policy_gate(policy: Policy) -> Gate {
 pub(crate) async fn run(
     cwd: PathBuf,
     store: Arc<JsonlStore>,
-    journal: Arc<dyn Journal>,
+    journal: Arc<dyn Storage>,
     mut chat: ChatOptions,
     mcp: Vec<(String, crate::mcp::Entry)>,
     opts: HeadlessOptions,
@@ -221,7 +220,7 @@ pub(crate) async fn run(
 }
 
 /// Prints all pending durable waits in `journal`.
-pub(crate) async fn waits(journal: &Arc<dyn Journal>, json_out: bool) -> Result<()> {
+pub(crate) async fn waits(journal: &Arc<dyn Storage>, json_out: bool) -> Result<()> {
     let approvals = DurableApprovals::new(journal.clone());
     let pending = approvals.pending(None).await?;
     if json_out {
@@ -245,7 +244,7 @@ pub(crate) async fn waits(journal: &Arc<dyn Journal>, json_out: bool) -> Result<
 }
 
 /// Approves a suspended durable wait `token` in `journal`.
-pub(crate) async fn approve(journal: &Arc<dyn Journal>, token: &str) -> Result<()> {
+pub(crate) async fn approve(journal: &Arc<dyn Storage>, token: &str) -> Result<()> {
     let approvals = DurableApprovals::new(journal.clone());
     let wait = approvals.allow(token).await?;
     println!(
@@ -258,7 +257,7 @@ pub(crate) async fn approve(journal: &Arc<dyn Journal>, token: &str) -> Result<(
 }
 
 /// Denies a suspended durable wait `token` in `journal`.
-pub(crate) async fn deny(journal: &Arc<dyn Journal>, token: &str, reason: &str) -> Result<()> {
+pub(crate) async fn deny(journal: &Arc<dyn Storage>, token: &str, reason: &str) -> Result<()> {
     let approvals = DurableApprovals::new(journal.clone());
     let wait = approvals.deny(token, reason).await?;
     println!(
@@ -275,7 +274,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use manifatura::durable::{Durable, MemoryJournal};
+    use manifatura::actions::Actions;
+    use manifatura::durable::{Durable, MemoryStorage};
     use manifatura::{Agent, MemoryStore, Runtime, SessionId, Tool, testing::ScriptedProvider};
 
     #[tokio::test]
@@ -283,10 +283,8 @@ mod tests {
         let policy = Policy::new()
             .default(Effect::Ask)
             .default_for("read", Effect::Allow);
-        let journal: Arc<dyn Journal> = Arc::new(MemoryJournal::new());
-        let durable = Durable::new(journal.clone())
-            .idempotent_tools(["read"])
-            .gate(policy_gate(policy));
+        let journal: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let durable = Durable::new(journal.clone(), crate::agent::on_crash);
 
         let read_runs = Arc::new(AtomicUsize::new(0));
         let exec_runs = Arc::new(AtomicUsize::new(0));
@@ -309,8 +307,13 @@ mod tests {
             .provider(p)
             .store(Arc::new(MemoryStore::new()))
             .model("m")
+            .runner(Actions::new(durable.clone()))
             .build();
-        let agent = Agent::new("x").tool(read).tool(exec).hooks(durable.hooks());
+        let agent = Agent::new("x")
+            .tool(read)
+            .tool(exec)
+            .hooks(durable.hooks())
+            .hooks(durable.gates([policy_gate(policy)]));
         let session = rt.session(&agent, SessionId::from("h-1"));
 
         let susp = session

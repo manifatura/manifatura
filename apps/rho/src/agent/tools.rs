@@ -21,7 +21,8 @@ pub(super) fn built_in(exec: &Exec) -> Vec<Tool> {
 }
 
 pub(super) fn web_fetch() -> Tool {
-    manifatura::tools::fetch::WebFetch::new()
+    // A redirect to another host is asked about as a fetch of where it goes: the same rules decide it.
+    manifatura::tools::fetch::WebFetch::new(manifatura::tools::fetch::OtherHost::Authorize)
         .user_agent(format!("rho/{}", env!("CARGO_PKG_VERSION")))
         .private_hosts(true)
         .tool()

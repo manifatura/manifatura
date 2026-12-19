@@ -23,10 +23,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use manifatura::durable::{Durable, Journal};
+use manifatura::actions::{Actions, Approvals};
+use manifatura::durable::{CrashRecovery, Durable, Storage};
 use manifatura::kit::context::{ContextFile, ContextFiles};
 use manifatura::kit::task::{Progress, Task};
-use manifatura::kit::{self, Approvals, Summarizer};
+use manifatura::kit::{self, Summarizer};
 use manifatura::policy::{Policy, Rules};
 use manifatura::sandbox::Sandbox;
 use manifatura::skills::{SkillSet, Visibility};
@@ -83,8 +84,8 @@ pub(crate) struct ChatOptions {
     pub(crate) command_env: paths::CommandEnv,
     /// What starting up changed, such as old config files folded into `config.toml`, for the screen.
     pub(crate) notices: Vec<String>,
-    /// Headless mode (`rho -p`): gated tools suspend into `Journal` via `Durable` instead of
-    /// blocking on interactive TUI approval modals.
+    /// Headless mode (`rho -p`): calls the rules ask about suspend, kept in `Storage` by `Durable`,
+    /// instead of waiting on an approval on the screen.
     pub(crate) headless: bool,
 }
 
@@ -118,9 +119,9 @@ pub(crate) struct Prepared {
     pub(crate) progress: Option<tokio::sync::mpsc::UnboundedReceiver<Progress>>,
     /// The files as each turn found them, for `/rewind`.
     pub(crate) snapshots: Snapshots,
-    /// Write-ahead tool-call journal for crash-resumable turns.
-    pub(crate) journal: Arc<dyn Journal>,
-    /// Durable turn coordinator wrapping policy/approvals.
+    /// Where each call of the batch in flight is kept, for turns that survive a restart.
+    pub(crate) journal: Arc<dyn Storage>,
+    /// The journal `Actions` keeps calls in, and the waits answered from the command line.
     pub(crate) durable: Durable,
     /// Media attachment hooks (`Content::Media`) for `@path` and `--attach`.
     pub(crate) media: media::MediaContext,
@@ -182,7 +183,7 @@ impl Prepared {
 pub(crate) async fn prepare(
     cwd: PathBuf,
     store: Arc<JsonlStore>,
-    journal: Arc<dyn Journal>,
+    journal: Arc<dyn Storage>,
     options: ChatOptions,
     mcp: Vec<(String, crate::mcp::Entry)>,
     connections: Result<Connections>,
@@ -342,17 +343,7 @@ pub(crate) async fn prepare(
 
     // rho's own repository, outside the workspace: git writes there unsandboxed, which only rho asks for.
     let snapshots = Snapshots::new(paths::snapshots_dir(&cwd)).unsandboxed(true);
-    let mut durable = Durable::new(journal.clone()).idempotent_tools([
-        "read",
-        "grep",
-        "glob",
-        "web_fetch",
-        "find_tools",
-        "skill",
-    ]);
-    if options.headless {
-        durable = durable.gate(crate::headless::policy_gate(policy.clone()));
-    }
+    let durable = Durable::new(journal.clone(), on_crash);
     let media = media::MediaContext::default();
     let approvals = Approvals::new();
     let mcp_connections = crate::mcp::Connections::default();
@@ -374,9 +365,8 @@ pub(crate) async fn prepare(
     if let Some(effort) = effort {
         agent = agent.reasoning(effort);
     }
-    // Keep live MCP guidance out of the fixed prompt. The catalog sees the live tool set and
-    // unwraps run_tool before the approval hooks see the call.
-    // Tools a rule denies as a whole are left out once the MCP tools are in and before the catalog indexes them.
+    // Keep live MCP guidance out of the fixed prompt. The catalog lists and searches the live tool set, less the
+    // tools a rule denies as a whole.
     agent = agent
         // A runaway turn stops; rate limits and the provider's own failures are tried again.
         .hooks(kit::max_steps(200))
@@ -395,12 +385,15 @@ pub(crate) async fn prepare(
         .hooks(live_skills.hooks())
         // A skill already in the context is not loaded again.
         .hooks(skills.hooks())
+        // After a restart, the calls a turn left unanswered go back through the journal.
+        .hooks(durable.hooks())
+        // Headless, a call the rules would ask about waits in the journal, answered by `rho approve` or `rho deny`;
+        // interactive, it asks you. A redirect `web_fetch` asks about is decided as a fetch of where it goes.
         .hooks(if options.headless {
-            durable.hooks()
+            durable.gates([crate::headless::policy_gate(policy.clone())])
         } else {
-            durable.wrap(policy.tool_calls(&approvals))
+            policy.hooks(&approvals)
         })
-        .hooks(policy::redirects(&policy, &approvals))
         .hooks(exec.hooks())
         .hooks(snapshots.hooks())
         .hooks(media.hooks())
@@ -417,7 +410,10 @@ pub(crate) async fn prepare(
         .hooks(crate::pricing::global().hooks());
 
     let runtime = Runtime::builder()
-        .provider(registry.clone())
+        // `run_tool` becomes a call of the tool it names before any hook sees it.
+        .provider(kit::CatalogProvider::new(registry.clone()))
+        // Each call is kept in the journal: a restart replays what finished, and subagents inherit it.
+        .runner(Actions::new(durable.clone()))
         .store(store.clone())
         .env(env.clone())
         .build();
@@ -463,6 +459,18 @@ pub(crate) async fn prepare(
         registry,
         base,
     })
+}
+
+/// What a call a crash left started does on resume: tools that only read run again; anything else waits for you
+/// (`durable.interrupted`), since it may have changed something already.
+pub(crate) fn on_crash(call: &manifatura::ToolCall) -> CrashRecovery {
+    match call.name.as_str() {
+        "read" | "grep" | "glob" | "web_fetch" | "find_tools" | "skill" => CrashRecovery::Retry,
+        _ => CrashRecovery::Suspend {
+            kind: "durable.interrupted".into(),
+            data: serde_json::json!({ "call_id": call.id, "tool": call.name, "input": call.input }),
+        },
+    }
 }
 
 /// The session whose turn last failed because its context no longer fit the window.

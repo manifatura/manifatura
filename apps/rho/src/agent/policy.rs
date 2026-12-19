@@ -5,11 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use manifatura::Hooks;
-use manifatura::kit::Approvals;
-use manifatura::policy::{Action, Effect, Entry, Policy, Resources, Rule, Rules};
+use manifatura::policy::{Effect, Entry, Policy, Resources, Rule, Rules};
 use manifatura::tools::exec::{Exec, is_escalation};
-use manifatura::tools::fetch::{FETCH_TOOL, Redirect};
+use manifatura::tools::fetch::FETCH_TOOL;
 
 use super::guards;
 use crate::paths;
@@ -119,27 +117,10 @@ pub(super) fn policy(
         }))
 }
 
-/// A redirect `web_fetch` asks about, decided as a fetch of where it goes: the same rules and "always" answers.
-pub(super) fn redirects(policy: &Policy, approvals: &Approvals) -> Hooks {
-    policy.authorize(approvals, |r: &Redirect| {
-        let host = |url: &str| {
-            reqwest::Url::parse(url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .unwrap_or_else(|| url.to_owned())
-        };
-        Action::new(FETCH_TOOL, serde_json::json!({ "url": r.to })).summary(format!(
-            "follow a redirect from {} to {}",
-            host(&r.from),
-            r.to
-        ))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use manifatura::kit::Approvals;
+    use manifatura::actions::Approvals;
     use manifatura::kit::agents::Definition;
     use manifatura::kit::task::{Subagent, Task};
     use manifatura::policy::Action;
@@ -158,7 +139,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_mcp_tool_remembered_in_a_session_runs_in_its_subagents_without_asking() {
-        use manifatura::kit::{Answer, ApprovalEvent};
+        use manifatura::actions::{Answer, ApprovalEvent};
         use manifatura::{Content, testing::ScriptedProvider};
         let dir = std::env::temp_dir().join(manifatura::new_id());
         std::fs::create_dir_all(&dir).unwrap();
@@ -210,8 +191,13 @@ mod tests {
             .tool(&delete)
             .tool(subs.tool())
             .hooks(policy.hide_denied())
-            .hooks(policy.tool_calls(&approvals));
-        let rt = Runtime::builder().provider(provider.clone()).build();
+            .hooks(policy.hooks(&approvals));
+        let rt = Runtime::builder()
+            .runner(manifatura::actions::Actions::new(
+                manifatura::actions::MemoryJournal::new(),
+            ))
+            .provider(provider.clone())
+            .build();
         rt.session(&agent, SessionId::new())
             .prompt("Go")
             .await
@@ -273,7 +259,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_fetch_and_its_redirect_ask_by_host_and_are_remembered() {
-        use manifatura::kit::{Answer, ApprovalEvent};
+        use manifatura::actions::{Answer, ApprovalEvent};
         use manifatura::{Content, testing::ScriptedProvider};
         let dir = std::env::temp_dir().join(manifatura::new_id());
         std::fs::create_dir_all(&dir).unwrap();
@@ -308,9 +294,13 @@ mod tests {
             .text("done");
         let agent = Agent::new("test")
             .tool(crate::agent::tools::web_fetch())
-            .hooks(policy.tool_calls(&approvals))
-            .hooks(redirects(&policy, &approvals));
-        let rt = Runtime::builder().provider(provider.clone()).build();
+            .hooks(policy.hooks(&approvals));
+        let rt = Runtime::builder()
+            .runner(manifatura::actions::Actions::new(
+                manifatura::actions::MemoryJournal::new(),
+            ))
+            .provider(provider.clone())
+            .build();
         let session = rt.session(&agent, SessionId::new());
         session.prompt("Go").await.unwrap().wait().await.unwrap();
         let results: Vec<String> = session
@@ -334,7 +324,7 @@ mod tests {
             [
                 None,
                 Some(format!(
-                    "follow a redirect from 127.0.0.1 to http://localhost:{port}/page"
+                    "follow a redirect from http://127.0.0.1:{port}/other to http://localhost:{port}/page"
                 ))
             ]
         );
@@ -429,7 +419,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn leaving_the_sandbox_can_be_remembered_only_in_your_config() {
-        use manifatura::kit::{Answer, ApprovalEvent};
+        use manifatura::actions::{Answer, ApprovalEvent};
         use manifatura::testing::ScriptedProvider;
         let dir = std::env::temp_dir().join(manifatura::new_id());
         std::fs::create_dir_all(&dir).unwrap();
@@ -468,8 +458,13 @@ mod tests {
         let agent = Agent::new("test")
             .name(AGENT_NAME)
             .tool(&tool)
-            .hooks(policy.tool_calls(&approvals));
-        let rt = Runtime::builder().provider(provider).build();
+            .hooks(policy.hooks(&approvals));
+        let rt = Runtime::builder()
+            .runner(manifatura::actions::Actions::new(
+                manifatura::actions::MemoryJournal::new(),
+            ))
+            .provider(provider)
+            .build();
         rt.session(&agent, SessionId::new())
             .prompt("Go")
             .await

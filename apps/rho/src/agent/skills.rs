@@ -50,23 +50,24 @@ impl LiveSkills {
     }
 
     pub(super) fn hooks(&self) -> manifatura::Hooks {
-        use manifatura::hook::{ToolCall, ToolDecision};
+        use manifatura::actions::{Authorization, Authorize};
         let live = self.clone();
-        manifatura::Hooks::new().on(move |event: ToolCall, _| {
-            let blocked = event.call.name == SKILL_TOOL
+        manifatura::Hooks::new().on(move |event: Authorize, _| {
+            let blocked = event.action.is_call()
+                && event.action.name == SKILL_TOOL
                 && !event
-                    .call
+                    .action
                     .input
                     .get("name")
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|name| live.0.lock().unwrap().contains(name));
             async move {
                 if blocked {
-                    ToolDecision::Deny(
+                    Authorization::Deny(
                         "This skill is not available to the model in this workspace.".into(),
                     )
                 } else {
-                    ToolDecision::Run(event)
+                    Authorization::Allow
                 }
             }
         })
@@ -170,7 +171,12 @@ mod tests {
             .text("done")
             .call(SKILL_TOOL, json!({"name": name}))
             .text("done");
-        let runtime = Runtime::builder().provider(provider.clone()).build();
+        let runtime = Runtime::builder()
+            .runner(manifatura::actions::Actions::new(
+                manifatura::actions::MemoryJournal::new(),
+            ))
+            .provider(provider.clone())
+            .build();
         let session = runtime.session(&agent, SessionId::new());
         let off = skills.clone().with_visibility(effective_visibility(
             &project,

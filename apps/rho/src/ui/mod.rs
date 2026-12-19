@@ -43,7 +43,7 @@ use crossterm::event::{
     PushKeyboardEnhancementFlags,
 };
 use crossterm::{SynchronizedUpdate, execute, terminal};
-use manifatura::kit::ApprovalEvent;
+use manifatura::actions::ApprovalEvent;
 use manifatura::kit::task::Progress;
 use manifatura::tools::exec::{ExecEvent, STDIN_TOOL};
 use manifatura::{Abort, Effort, Event, Session, SessionId, SessionMeta};
@@ -104,7 +104,7 @@ pub(crate) struct UiOptions {
 pub(crate) struct Start {
     pub(crate) cwd: PathBuf,
     pub(crate) store: Arc<manifatura::store::JsonlStore>,
-    pub(crate) journal: Arc<dyn manifatura::durable::Journal>,
+    pub(crate) journal: Arc<dyn manifatura::durable::Storage>,
     pub(crate) options: ChatOptions,
     pub(crate) ui: UiOptions,
     /// The MCP servers to start beside it.
@@ -2093,7 +2093,7 @@ mod tests {
     use crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
-    use manifatura::kit::Answer;
+    use manifatura::actions::Answer;
     use manifatura::skills::Skill;
 
     use super::commands::completions;
@@ -2139,8 +2139,8 @@ mod tests {
         servers: Vec<(String, crate::mcp::Entry)>,
         connections: Connections,
     ) -> Prepared {
-        let journal: Arc<dyn manifatura::durable::Journal> =
-            Arc::new(manifatura::durable::MemoryJournal::new());
+        let journal: Arc<dyn manifatura::durable::Storage> =
+            Arc::new(manifatura::durable::MemoryStorage::new());
         crate::agent::prepare(
             dir.to_path_buf(),
             store,
@@ -2181,9 +2181,10 @@ mod tests {
         let mut app = App::new(dir.clone(), &test_options(), &UiOptions::default());
         let mut ready = prepare(&dir, store.clone(), test_options(), vec![], unused_key()).await;
         ready.runtime = manifatura::Runtime::builder()
+            .runner(manifatura::actions::Actions::new(ready.durable.clone()))
             .store(store.clone())
             .env(ready.env.clone())
-            .provider(provider)
+            .provider(manifatura::kit::CatalogProvider::new(provider))
             .build();
         app.named.insert(ready.id.clone());
         app.ready(ready).await.unwrap();
@@ -2322,9 +2323,10 @@ mod tests {
                 .text("reconnected")
                 .text("disabled");
                 ready.runtime = Runtime::builder()
+                    .runner(manifatura::actions::Actions::new(ready.durable.clone()))
                     .store(store.clone())
                     .env(ready.env.clone())
-                    .provider(provider.clone())
+                    .provider(manifatura::kit::CatalogProvider::new(provider.clone()))
                     .build();
                 // Only the conversation should call the scripted provider, not the background titler.
                 app.named.insert(id.clone());
@@ -2740,13 +2742,13 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn request(name: &str, input: serde_json::Value) -> manifatura::kit::Request {
+    fn request(name: &str, input: serde_json::Value) -> manifatura::actions::Request {
         let call = manifatura::ToolCall {
             id: "r".into(),
             name: name.into(),
             input,
         };
-        manifatura::kit::Request::new(SessionId::from("s"), call)
+        manifatura::actions::Request::new(SessionId::from("s"), call)
     }
 
     #[tokio::test]
@@ -2756,9 +2758,12 @@ mod tests {
         let mut app = App::new(dir.clone(), &test_options(), &UiOptions::default());
         let mut ready = prepare(&dir, store.clone(), test_options(), vec![], unused_key()).await;
         ready.runtime = Runtime::builder()
+            .runner(manifatura::actions::Actions::new(ready.durable.clone()))
             .store(store.clone())
             .env(ready.env.clone())
-            .provider(ScriptedProvider::new().text("the whole answer"))
+            .provider(manifatura::kit::CatalogProvider::new(
+                ScriptedProvider::new().text("the whole answer"),
+            ))
             .build();
         // Only the conversation calls the scripted provider, not the background titler.
         app.named.insert(ready.id.clone());
@@ -2865,9 +2870,10 @@ mod tests {
         let mut app = App::new(dir.clone(), &test_options(), &UiOptions::default());
         let mut ready = prepare(&dir, store.clone(), test_options(), vec![], unused_key()).await;
         ready.runtime = Runtime::builder()
+            .runner(manifatura::actions::Actions::new(ready.durable.clone()))
             .store(store.clone())
             .env(ready.env.clone())
-            .provider(provider.clone())
+            .provider(manifatura::kit::CatalogProvider::new(provider.clone()))
             .build();
         app.named.insert(ready.id.clone());
         app.ready(ready).await.unwrap();
@@ -3009,9 +3015,10 @@ mod tests {
         let mut app = App::new(dir.clone(), &test_options(), &UiOptions::default());
         let mut ready = prepare(&dir, store.clone(), test_options(), vec![], unused_key()).await;
         ready.runtime = Runtime::builder()
+            .runner(manifatura::actions::Actions::new(ready.durable.clone()))
             .store(store.clone())
             .env(ready.env.clone())
-            .provider(Billed)
+            .provider(manifatura::kit::CatalogProvider::new(Billed))
             .build();
         app.named.insert(ready.id.clone());
         app.ready(ready).await.unwrap();
