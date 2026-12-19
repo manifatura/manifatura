@@ -43,7 +43,7 @@ A `Request` carries the session, its `root` (the top-level session, when a [suba
 | `AllowAndRememberIn(place)` | As `AllowAndRemember`, kept in the named one of the request's places. |
 | `Deny(reason)` | Refuse it; the reason goes back to the model. |
 
-When the turn is aborted, or whatever asked goes away unanswered (its session closed, its call was dropped), the request is cancelled; an aborted call is denied. Requests live in memory: a process that stops leaves none, and the turns that waited are interrupted. Each answer is recorded in the session as a custom `approval` record, which the model never sees. "Always" answers live in session state under `approval.`, which [subagents](child-agents.md#approvals-and-state) share with their parent.
+When whatever asked goes away unanswered (its turn aborted, its session closed, its call dropped), the request is cancelled. An abort isn't an answer: `Actions` stops waiting and the call, which never ran, is `ToolFailure::Interrupted`. Requests live in memory: a process that stops leaves none, and the turns that waited are interrupted. Each answer is recorded in the session as a custom `approval` record, which the model never sees. "Always" answers live in session state under `approval.`, which [subagents](child-agents.md#approvals-and-state) share with their parent.
 
 ## Policy
 

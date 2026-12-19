@@ -432,7 +432,7 @@ async fn always_covers_only_the_scope_it_was_given() {
 }
 
 #[tokio::test]
-async fn an_abort_while_waiting_for_approval_denies_the_call() {
+async fn an_abort_while_waiting_for_approval_interrupts_the_call() {
     let waiting = Arc::new(tokio::sync::Notify::new());
     let w2 = waiting.clone();
     let agent = Agent::new("x")
@@ -447,7 +447,12 @@ async fn an_abort_while_waiting_for_approval_denies_the_call() {
                 }
             },
         ))
-        .hooks(word_denials());
+        .on(|mut e: hook::ToolResult, _cx| async move {
+            if let Err(failure) = &e.result {
+                e.result = Ok(ToolResult::error(format!("{failure:?}")));
+            }
+            e
+        });
     let p = ScriptedProvider::new().call("guarded", json!({})).text("x");
     let rt = runtime(&p, mem(), Actions::new(MemoryJournal::new()));
     let s = rt.session(&agent, SessionId::new());
@@ -457,7 +462,8 @@ async fn an_abort_while_waiting_for_approval_denies_the_call() {
     assert!(matches!(turn.wait().await, Err(Error::Aborted)));
     let h = s.history().await.unwrap();
     match &h.last().unwrap().content[0] {
-        Content::ToolResult { output, .. } => assert!(output.contains("aborted while waiting")),
+        // Not a denial: nobody answered, and the call never ran.
+        Content::ToolResult { output, .. } => assert_eq!(output, "Interrupted"),
         c => panic!("{c:?}"),
     }
 }

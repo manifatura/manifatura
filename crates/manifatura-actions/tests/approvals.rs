@@ -1,7 +1,7 @@
 use manifatura_actions::{
     Action, Actions, Answer, ApprovalEvent, Approvals, MemoryJournal, Request,
 };
-use manifatura_core::{Abort, SessionId, ToolCall};
+use manifatura_core::{SessionId, ToolCall};
 use serde_json::json;
 
 fn request() -> Request {
@@ -22,7 +22,7 @@ async fn a_request_waits_until_any_client_answers_it() {
     let mut events = approvals.subscribe();
     let asking = {
         let a = approvals.clone();
-        tokio::spawn(async move { a.ask(request(), &Abort::new()).await })
+        tokio::spawn(async move { a.ask(request()).await })
     };
     let ApprovalEvent::Requested(r) = events.recv().await.unwrap() else {
         panic!("expected a request")
@@ -48,19 +48,18 @@ async fn a_request_waits_until_any_client_answers_it() {
 }
 
 #[tokio::test]
-async fn an_abort_cancels_the_request_and_denies() {
+async fn an_asker_going_away_cancels_the_request_without_an_answer() {
     let approvals = Approvals::new();
     let mut events = approvals.subscribe();
-    let abort = Abort::new();
     let asking = {
-        let (a, abort) = (approvals.clone(), abort.clone());
-        tokio::spawn(async move { a.ask(request(), &abort).await })
+        let a = approvals.clone();
+        tokio::spawn(async move { a.ask(request()).await })
     };
     let ApprovalEvent::Requested(r) = events.recv().await.unwrap() else {
         panic!("expected a request")
     };
-    abort.abort();
-    assert!(matches!(asking.await.unwrap(), Answer::Deny(Some(_))));
+    asking.abort();
+    assert!(asking.await.unwrap_err().is_cancelled());
     assert!(
         matches!(events.recv().await.unwrap(), ApprovalEvent::Cancelled { id, .. } if id == r.id)
     );
@@ -77,10 +76,7 @@ async fn an_action_that_is_not_a_tool_call_is_asked_about_the_same_way() {
     let asking = {
         let a = approvals.clone();
         let action = action.clone();
-        tokio::spawn(async move {
-            a.ask(Request::new(SessionId::from("s"), action), &Abort::new())
-                .await
-        })
+        tokio::spawn(async move { a.ask(Request::new(SessionId::from("s"), action)).await })
     };
     let ApprovalEvent::Requested(r) = events.recv().await.unwrap() else {
         panic!("expected a request")
@@ -117,7 +113,7 @@ fn ask_in(approvals: &Approvals, session: &str) -> tokio::task::JoinHandle<Answe
         approvals.clone(),
         Request::new(SessionId::from(session), request().action),
     );
-    tokio::spawn(async move { a.ask(r, &Abort::new()).await })
+    tokio::spawn(async move { a.ask(r).await })
 }
 
 /// Waits until `n` requests are pending.

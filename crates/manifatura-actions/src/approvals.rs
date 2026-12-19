@@ -8,7 +8,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use manifatura_core::{Abort, HookCx, Hooks, SessionId};
+use manifatura_core::{HookCx, Hooks, SessionId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
 
@@ -95,7 +95,8 @@ where
 /// ```
 ///
 /// Each scope is kept in session state under [`approval_key`], so hooks with different
-/// scopes do not answer for each other. While waiting, an aborted turn denies the action.
+/// scopes do not answer for each other. An aborted turn stops the wait, and
+/// [`Actions`](crate::Actions) interrupts the call.
 /// The hooks include [`required`](crate::required).
 pub fn ask_by<P, K, F, Fut>(when: P, scope: K, asker: F) -> Hooks
 where
@@ -118,12 +119,7 @@ where
                 if cx.state::<bool>(&key) == Some(true) {
                     return Authorization::Allow;
                 }
-                let answer = tokio::select! {
-                    a = asker(e.action.clone()) => a,
-                    _ = cx.abort().aborted() => {
-                        return Authorization::Deny("aborted while waiting for approval".into());
-                    }
-                };
+                let answer = asker(e.action.clone()).await;
                 settle(&cx, key, answer)
             }
         })
@@ -374,9 +370,9 @@ impl Approvals {
     }
 
     /// Asks: adds `request` (given a fresh id, and the time) to the pending ones, announces it,
-    /// and waits for an answer. When `abort` fires first, the request is cancelled and the
-    /// answer is a denial. A request whose asker goes away unanswered is cancelled too.
-    pub async fn ask(&self, mut request: Request, abort: &Abort) -> Answer {
+    /// and waits for an answer. A request whose asker goes away unanswered, such as a turn
+    /// that is aborted, is cancelled.
+    pub async fn ask(&self, mut request: Request) -> Answer {
         request.id = manifatura_core::new_id();
         request.asked_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -401,13 +397,10 @@ impl Approvals {
             }
             let _ = self.0.events.send(ApprovalEvent::Requested(request));
         }
-        tokio::select! {
-            a = rx => a.unwrap_or(Answer::Deny(Some("the approval was dropped".into()))),
-            _ = abort.aborted() => {
-                drop(waiting);
-                Answer::Deny(Some("aborted while waiting for approval".into()))
-            }
-        }
+        // Only `answer` takes a request off unanswered while its asker waits, and it replies.
+        let answer = rx.await.expect("an answered request replies");
+        drop(waiting);
+        answer
     }
 
     /// Takes the request of `ask` off the pending ones, unanswered, and tells clients.
@@ -447,7 +440,7 @@ impl Approvals {
                         return Authorization::Allow;
                     }
                     let request = Request::from_hook(&cx, e.action.clone()).scope(scope);
-                    let answer = approvals.ask(request, cx.abort()).await;
+                    let answer = approvals.ask(request).await;
                     record(&cx, &e.action, &answer);
                     settle(&cx, key, answer)
                 }

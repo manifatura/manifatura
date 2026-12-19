@@ -19,7 +19,9 @@ use crate::{Action, Authorization, Authorize, tool_alias};
 ///    writes and doesn't run; a started one does what the journal says; a changed one (another
 ///    tool or other input under the same key) suspends.
 /// 2. **Authorize.** It asks the [`Authorize`] hooks about the call as it will run. A denial
-///    becomes [`ToolFailure::Denied`]; a suspension, [`ToolFailure::Suspended`].
+///    becomes [`ToolFailure::Denied`]; a suspension, [`ToolFailure::Suspended`]. A turn
+///    aborted before they answer stops the hooks waiting, and the call, which never ran, is
+///    [`ToolFailure::Interrupted`].
 /// 3. **Mark started** in the journal.
 /// 4. **Run** the tool.
 /// 5. **Record** its outcome, before any `ToolResult` hook words it, with what it wrote.
@@ -137,7 +139,12 @@ impl ToolRunner for Actions {
 
         let mut action = Action::from(call);
         action.alias = tool_alias(tool);
-        match cx.run(Authorize::new(action).tool(tool.clone())).await {
+        // An abort ends the wait for an answer: the call never ran, so it is interrupted.
+        let authorization = tokio::select! {
+            a = cx.run(Authorize::new(action).tool(tool.clone())) => a,
+            _ = cx.abort().aborted() => return Err(ToolFailure::Interrupted),
+        };
+        match authorization {
             Authorization::Allow => {}
             Authorization::Deny(reason) => return Err(ToolFailure::Denied { reason }),
             Authorization::Suspend { kind, data } => {

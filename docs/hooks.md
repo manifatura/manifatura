@@ -180,7 +180,7 @@ Each brings `actions::required()`, which stops a turn whose runner isn't `Action
 
 ### Ask before a tool runs
 
-`ask` is your UI. While it waits, an aborted turn denies the call.
+`ask` is your UI. An aborted turn stops the wait, and the call, which never ran, is `ToolFailure::Interrupted`.
 
 ```rust
 use manifatura::actions::{self, Action, Actions, Answer, MemoryJournal};

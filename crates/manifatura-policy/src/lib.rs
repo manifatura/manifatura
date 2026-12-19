@@ -949,7 +949,7 @@ impl Policy {
             let texts: Vec<String> = grants.iter().map(Rule::to_string).collect();
             request = request.grants(texts).places(places.clone());
         }
-        let answer = approvals.ask(request, cx.abort()).await;
+        let answer = approvals.ask(request).await;
         record(cx, &action, &answer);
         match answer {
             Answer::Deny(reason) => Err(reason.unwrap_or_default()),
