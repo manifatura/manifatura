@@ -125,7 +125,7 @@ let earlier = entries[4].id.clone();
 session.branch(Some(earlier)).await?; // the next prompt continues from there
 ```
 
-The other branch stays in the store, and the choice is recorded too: a session reopens on the branch it was left on, at its last entry, even when nothing was sent after the switch. Model changes (`set_model`, `set_reasoning`) and labels (`set_label`) are recorded too; `set_reasoning(None)` goes back to the model's default effort, sending none. `append_custom(kind, data)` records anything of the app's own, which never reaches the model.
+The other branch stays in the store, and the choice is recorded too: a session reopens on the branch it was left on, at its last entry, even when nothing was sent after the switch. Model changes (`set_model`, `set_reasoning`) and labels (`set_label`) are recorded too; `set_reasoning(EffortChoice::Default)` goes back to the model's default effort, sending none. `append_custom(kind, data)` records anything of the app's own, which never reaches the model.
 
 Each model call is recorded beside its reply (`Record::ModelCall`): the model, its `Usage` and its `Timing`, which `Event::MessageAppended` carries too. `Usage` has what the provider reports: tokens, and when it says so the cost (in picodollars) and the service tier. manifatura prices nothing; an app that shows spend prices the calls itself, one by one. `session.status()` gives the context's size as the next request would send it: `context_tokens`, measured by the provider up to the last reply, and the model's `context_window`.
 

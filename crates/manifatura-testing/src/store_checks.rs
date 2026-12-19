@@ -7,7 +7,7 @@ use futures_util::future::{BoxFuture, join_all};
 use serde_json::json;
 
 use crate::report::{Check, Fail, Outcome, Report, ensure, ensure_eq};
-use manifatura_core::{Content, Message, ModelCall, Role, Timing, Usage};
+use manifatura_core::{Content, EffortChoice, Message, ModelCall, Role, Timing, Usage};
 use manifatura_core::{Entry, Lineage, Record, SessionId, Store, StoreError};
 
 /// Opens a handle on the storage of one check.
@@ -276,7 +276,7 @@ async fn every_record_comes_back_unchanged(open: Open) -> Outcome {
         },
         Record::ModelChange {
             model: Some("other".into()),
-            reasoning: Some(None),
+            reasoning: Some(EffortChoice::Default),
         },
     ];
     let mut entries = vec![h];

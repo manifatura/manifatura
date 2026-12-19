@@ -32,6 +32,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 #### Breaking
 
+- Added `EffortChoice { Default, Set(Effort) }`, a session's choice of effort, in place of `Option<Option<Effort>>`: `Session::set_reasoning` takes it, and `SessionStatus::session_reasoning` and `Record::ModelChange::reasoning` are `Option<EffortChoice>`. Stored as before (`null` and the level's name), so sessions read as they did.
 - Replaced `Content::Image { media_type, data }` with `Content::Media { media_type, source: MediaSource }` (`MediaSource::Base64` | `MediaSource::Url`), with convenience constructors `Content::image`, `Content::image_url`, `Content::media`, and `Content::media_url`.
 - `Turn::wait()` now returns `Result<TurnOutcome, Error>` (`TurnOutcome::Replied(Reply)` | `TurnOutcome::Suspended(Suspended)`) instead of `Result<Reply, Error>`, and `Event::TurnCompleted.result` now carries `Result<TurnStatus, Error>` (`TurnStatus::Completed` | `TurnStatus::Suspended { kind, data }`).
 - `hook::ToolResult` is now `#[non_exhaustive]` and exposes read-only `state_writes` and `custom` records written by the tool (`hook::ToolResult::new` constructs one in tests).
