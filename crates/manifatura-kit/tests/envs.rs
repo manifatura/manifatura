@@ -153,13 +153,13 @@ async fn a_subagent_built_from_its_parent_works_in_its_parents_env() {
 }
 
 #[tokio::test]
-async fn a_subagent_of_its_own_works_in_its_own_env_or_the_runtimes() {
+async fn a_subagent_of_its_own_works_in_its_own_env_or_its_parents() {
     let worker = Agent::new("You work.").tool(read()).env(env("worktree"));
     let own = Subagent::new("worker", "Works.").agent(move |_| worker.clone());
     assert_eq!(parent_and_child(own).await, ["parent", "worktree"]);
 
-    // Without an env of its own, it falls back to the runtime's, as any agent does.
+    // Without an env of its own, it acts in its parent's, as any session another started does.
     let bare = Agent::new("You work.").tool(read());
     let own = Subagent::new("worker", "Works.").agent(move |_| bare.clone());
-    assert_eq!(parent_and_child(own).await, ["parent", "runtime"]);
+    assert_eq!(parent_and_child(own).await, ["parent", "parent"]);
 }

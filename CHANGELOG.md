@@ -24,9 +24,15 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 - `Turn::wait()` now returns `Result<TurnOutcome, Error>` (`TurnOutcome::Replied(Reply)` | `TurnOutcome::Suspended(Suspended)`) instead of `Result<Reply, Error>`, and `Event::TurnCompleted.result` now carries `Result<TurnStatus, Error>` (`TurnStatus::Completed` | `TurnStatus::Suspended { kind, data }`).
 - `hook::ToolResult` is now `#[non_exhaustive]` and exposes read-only `state_writes` and `custom` records written by the tool (`hook::ToolResult::new` constructs one in tests).
 - `Session::child`, `HookCx::child`, and `ToolCx::child` now require an explicit `SessionId` (matching `Runtime::session`), dropping core's auto-generated child id format so callers control deterministic or fresh (`SessionId::new()`) ids uniformly.
+- A session another one started (`Session::child`, `HookCx::child`, `ToolCx::child`, `Session::fork`) acts in its parent's env when its agent sets none, instead of the runtime's.
+- Removed `Agent::hooks_first`.
 
 #### Changes
 
+- Added `ToolRunner`, the strategy that runs a resolved tool call, set with `RuntimeBuilder::runner` or `Agent::runner` and inherited by child sessions like the env; `ToolCx::runner` and `HookCx::runner` find it by type.
+- Added `ToolFailure::Suspended { kind, data }`: a call that can't settle yet lets its batch's running calls finish, starts no later one, and ends the turn `Suspended` without recording the batch.
+- Added `ToolCx::message_entry`, the entry of the assistant message a call came from.
+- Added `ToolCx::state_writes` and `ToolCx::custom_records`, what a call has written so far.
 - Added `Session::fork(message_id, id)` to start an independent session with a caller-supplied ID and the history before the selected user message. The original session stays unchanged.
 - Added `OutputFormat` (`JsonObject`, `JsonSchema { name, schema, strict }`), `ModelRequest::output`, and `ModelInfo::structured_output`.
 - Added `Session::resume()`, `hook::UnfinishedCalls` (`UnfinishedDecision::Interrupt` default, `UnfinishedDecision::Continue(tools)`), `ToolDecision::Suspend`, and `HookCx::suspend` for re-entrant, process-surviving turns without adding durability opinions to core.
@@ -67,6 +73,10 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 #### Changes
 
 - `Sandbox::exec` validates `stdout` and `stderr` paths against writable roots and protected directories for all sandboxed commands.
+
+### manifatura-testing
+
+- Added `RunnerChecks`, which checks a `ToolRunner` against the trait's contract.
 
 ## 0.12.0
 

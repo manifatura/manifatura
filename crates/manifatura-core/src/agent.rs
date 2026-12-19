@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::env::Env;
 use crate::hook::HookEvent;
 use crate::hooks::{HookCx, Hooks};
+use crate::runner::{Runner, ToolRunner};
 use crate::tool::Tool;
 use crate::types::{Effort, Message, ToolSpec};
 
@@ -33,6 +34,7 @@ pub struct Agent {
     pub(crate) estimator: Option<Arc<dyn Estimator>>,
     pub(crate) hooks: Hooks,
     pub(crate) env: Option<Arc<dyn Env>>,
+    pub(crate) runner: Option<Runner>,
     pub(crate) context_window: Option<u32>,
 }
 
@@ -50,6 +52,7 @@ impl Agent {
             estimator: None,
             hooks: Hooks::new(),
             env: None,
+            runner: None,
             context_window: None,
         }
     }
@@ -96,17 +99,17 @@ impl Agent {
         self
     }
 
-    /// Adds a bundle of hooks before the ones already added (still after the runtime's): for a
-    /// policy that must decide first, such as refusing a call before an approval hook asks
-    /// about it.
-    pub fn hooks_first(mut self, hooks: Hooks) -> Self {
-        self.hooks = hooks.and(std::mem::take(&mut self.hooks));
+    /// The environment for this agent's tools, instead of the one its session would have: its
+    /// parent session's, for a session started by another, else the runtime's.
+    pub fn env(mut self, env: impl Env + 'static) -> Self {
+        self.env = Some(Arc::new(env));
         self
     }
 
-    /// The environment for this agent's tools, instead of the runtime's.
-    pub fn env(mut self, env: impl Env + 'static) -> Self {
-        self.env = Some(Arc::new(env));
+    /// How this agent's tool calls run ([`ToolRunner`]), instead of the runner its session would
+    /// have: its parent session's, for a session started by another, else the runtime's.
+    pub fn runner(mut self, runner: impl ToolRunner) -> Self {
+        self.runner = Some(Runner::new(runner));
         self
     }
 

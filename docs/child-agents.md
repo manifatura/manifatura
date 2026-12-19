@@ -79,7 +79,7 @@ The function gets the calling session's agent as the session runs it at that mom
 
 - **Without `agent`** it runs the parent's own agent, a fork. Its requests start with the same system prompt and tool declarations as the parent's, so a provider that caches processed prompts serves the child from the parent's cache. The brief tells it its role; it goes before the task in the child's first message.
 - **Starting from `parent`** keeps the parent's env and hooks (approvals and all), and changes what the child needs with `Agent`'s own builders: `with_instructions`, `model`, `reasoning`, `hooks`, `without_tool`, or `keep_tools`, which keeps the tools some pattern names. A pattern names a tool by the name the model calls it or, for a tool from an MCP server, as `mcp__<server>__<tool>`, with `*` matching any run of characters (`kit::tool_matches`). A tool left out is never offered to the child, not refused when called.
-- **Ignoring it** (`move |_| agent.clone()`) runs an agent of its own, in its own env, or the runtime's when it sets none, under its own hooks only. Hooks that every session must get, such as a policy, limits or telemetry, belong on the runtime (`Runtime::builder().hooks(…)`), so they reach every child whatever its function does.
+- **Ignoring it** (`move |_| agent.clone()`) runs an agent of its own, in its own env, or the parent's when it sets none (its runner too), under its own hooks only. Hooks that every session must get, such as a policy, limits or telemetry, belong on the runtime (`Runtime::builder().hooks(…)`), so they reach every child whatever its function does.
 
 A session that moves, such as from a laptop to a server, gets subagents that follow it: each task builds its child from the agent the session runs where it is then.
 
