@@ -420,3 +420,20 @@ async fn message_entry_names_the_assistant_message_of_each_batch() {
     assert_eq!(seen, calling);
     assert_ne!(seen[0], seen[1]);
 }
+
+#[tokio::test]
+async fn a_runner_reads_what_the_call_wrote() {
+    let tool =
+        Tool::new("writes", "test tool").run_json(json!({"type": "object"}), |_: Value, cx| {
+            cx.set_state("k", 1);
+            cx.custom("audit", json!({"n": 1}));
+            async { Ok("wrote") }
+        });
+    let cx = ToolCx::detached("c");
+    tool.call(json!({}), cx.clone()).await.unwrap();
+    assert_eq!(cx.state_writes(), [("k".to_string(), json!(1))]);
+    assert_eq!(
+        cx.custom_records(),
+        [("audit".to_string(), json!({"n": 1}))]
+    );
+}

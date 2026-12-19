@@ -32,6 +32,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 - Added `ToolRunner`, the strategy that runs a resolved tool call, set with `RuntimeBuilder::runner` or `Agent::runner` and inherited by child sessions like the env; `ToolCx::runner` and `HookCx::runner` find it by type.
 - Added `ToolFailure::Suspended { kind, data }`: a call that can't settle yet lets its batch's running calls finish, starts no later one, and ends the turn `Suspended` without recording the batch.
 - Added `ToolCx::message_entry`, the entry of the assistant message a call came from.
+- Added `ToolCx::state_writes` and `ToolCx::custom_records`, what a call has written so far.
 - Added `Session::fork(message_id, id)` to start an independent session with a caller-supplied ID and the history before the selected user message. The original session stays unchanged.
 - Added `OutputFormat` (`JsonObject`, `JsonSchema { name, schema, strict }`), `ModelRequest::output`, and `ModelInfo::structured_output`.
 - Added `Session::resume()`, `hook::UnfinishedCalls` (`UnfinishedDecision::Interrupt` default, `UnfinishedDecision::Continue(tools)`), `ToolDecision::Suspend`, and `HookCx::suspend` for re-entrant, process-surviving turns without adding durability opinions to core.

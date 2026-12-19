@@ -787,6 +787,17 @@ impl ToolCx {
         self.custom.lock().unwrap().push((kind, v));
     }
 
+    /// The state writes this call has made so far, in order, as the loop will record them with
+    /// its batch: for a runner that keeps a call's effects to replay them.
+    pub fn state_writes(&self) -> Vec<(String, Value)> {
+        self.writes.lock().unwrap().clone()
+    }
+
+    /// The custom records this call has made so far, in order, as `(kind, data)`.
+    pub fn custom_records(&self) -> Vec<(String, Value)> {
+        self.custom.lock().unwrap().clone()
+    }
+
     /// Emits an `action.log` event for this call.
     pub fn log(&self, text: impl Into<String>) {
         (self.log)(text.into())
