@@ -22,16 +22,22 @@ use std::sync::Arc;
 use manifatura::actions::Actions;
 use manifatura::durable::{CrashRecovery, Durable, DurableApprovals, FileStorage, Storage};
 use manifatura::{Agent, Runtime, SessionId, TurnOutcome};
+use serde_json::json;
 
 let storage: Arc<dyn Storage> = Arc::new(FileStorage::open("./durable")?);
 let approvals = DurableApprovals::new(storage.clone());
-let durable = Durable::with(storage)
-    .idempotent_tools(["read", "grep", "glob"])
-    .on_crash(|call| CrashRecovery::Deny(format!("`{}` was interrupted", call.name)));
+let durable = Durable::new(storage, |call| match call.name.as_str() {
+    // Safe to run again after a crash; anything else waits for a person.
+    "read" | "grep" | "glob" => CrashRecovery::Retry,
+    _ => CrashRecovery::Suspend {
+        kind: "interrupted".into(),
+        data: json!({ "tool": call.name, "input": call.input }),
+    },
+});
 
 let rt = Runtime::builder()
     .provider(provider)
-    .runner(Actions::new().journal(durable.clone()))   // the journal
+    .runner(Actions::new(durable.clone()))   // the journal
     .hooks(durable.hooks())                            // unanswered calls go back through it
     .hooks(durable.gates([approvals.gate_by(|a| a.name == "exec_command", "approval")]))
     .build();
@@ -55,7 +61,7 @@ With `manifatura-policy` or `actions::Approvals` too, register their hooks besid
 | --- | --- |
 | nothing | Asks the `Authorize` hooks, then runs it. |
 | `Completed`, `Failed` | Replays the outcome, its state writes and custom records; the tool doesn't run. |
-| `Started`, no outcome | As `CrashRecovery` says: `Retry` for `idempotent_tools`; otherwise `on_crash`, or by default a wait of kind `durable.interrupted`. |
+| `Started`, no outcome | What `on_crash` says: `Retry` runs it again; `Deny` refuses it; `Suspend` waits for a person, who allows it, refuses it, or gives its result. |
 | `Waiting` | The gate that waits suspends the turn again, with the same token. |
 | `Answered` | Allowed: asked about again, and the gate allows it. Denied: fails `ToolFailure::Denied`. A result: answered with it, without running the tool. |
 | another tool or input | Suspends the turn (`changed_call`). |

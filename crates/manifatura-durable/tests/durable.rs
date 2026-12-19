@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use manifatura_actions::Actions;
+use manifatura_actions::{Actions, MemoryJournal};
 use manifatura_core::{
     Agent, Content, Entry, Error, Hooks, MemoryStore, Message, RECORD_VERSION, Record, Role,
     Runtime, SessionId, Store, Tool, ToolCall, ToolCx, ToolResult, new_id,
@@ -37,10 +37,21 @@ fn runtime(p: &ScriptedProvider, store: Arc<dyn Store>, durable: &Durable, more:
         .provider(p.clone())
         .store(store)
         .model("m")
-        .runner(Actions::new().journal(durable.clone()))
+        .runner(Actions::new(durable.clone()))
         .hooks(durable.hooks())
         .hooks(more)
         .build()
+}
+
+/// Runs `safe` again after a crash, and suspends the rest as `"interrupted"`.
+fn retry_only(safe: &'static [&'static str]) -> impl Fn(&ToolCall) -> CrashRecovery + Send + Sync {
+    move |call| match safe.contains(&call.name.as_str()) {
+        true => CrashRecovery::Retry,
+        false => CrashRecovery::Suspend {
+            kind: "interrupted".into(),
+            data: json!({ "input": call.input }),
+        },
+    }
 }
 
 fn counting_tool(name: &str, count: Arc<AtomicUsize>, out: &str) -> Tool {
@@ -131,7 +142,7 @@ async fn a_turn_survives_a_restart_and_replays_what_finished() {
     let process = |p: &ScriptedProvider| {
         let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(&tmp.0).unwrap());
         let approvals = DurableApprovals::new(storage.clone());
-        let durable = Durable::with(storage).idempotent_tools(["read", "tail"]);
+        let durable = Durable::new(storage, retry_only(&["read", "tail"]));
         let gates = durable.gates([approvals.gate_by(|a| a.name == "exec", "approval")]);
         (runtime(p, store.clone(), &durable, gates), approvals)
     };
@@ -212,7 +223,7 @@ async fn a_turn_survives_a_restart_and_replays_what_finished() {
 async fn an_answer_can_refuse_a_call_or_give_its_result() {
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
     let approvals = DurableApprovals::new(storage.clone());
-    let durable = Durable::with(storage);
+    let durable = Durable::new(storage, retry_only(&[]));
     let runs = Arc::new(AtomicUsize::new(0));
     let agent = Agent::new("x").tool(counting_tool("danger", runs.clone(), "should-not-run"));
     let gates = || durable.gates([approvals.gate_by(|a| a.name == "danger", "approval")]);
@@ -344,7 +355,7 @@ async fn after_a_crash_a_side_effect_waits_and_a_safe_call_runs_again() {
     )
     .await;
     let (reads, charges) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-    let durable = Durable::with(storage.clone()).idempotent_tools(["read"]);
+    let durable = Durable::new(storage.clone(), retry_only(&["read"]));
     let agent = Agent::new("x")
         .tool(counting_tool("read", reads.clone(), "ok-read"))
         .tool(counting_tool("charge", charges.clone(), "charged"));
@@ -354,7 +365,7 @@ async fn after_a_crash_a_side_effect_waits_and_a_safe_call_runs_again() {
     // `read` runs again; `charge` waits for someone to say, rather than charge twice.
     let susp = s.resume().await.unwrap().wait().await.unwrap();
     let susp = susp.into_suspended().expect("charge waits");
-    assert_eq!(susp.kind, "durable.interrupted");
+    assert_eq!(susp.kind, "interrupted");
     assert_eq!(
         [reads.load(Ordering::SeqCst), charges.load(Ordering::SeqCst)],
         [1, 0]
@@ -374,13 +385,14 @@ async fn after_a_crash_a_side_effect_waits_and_a_safe_call_runs_again() {
 }
 
 #[tokio::test]
-async fn on_crash_decides_for_the_tools_it_is_given() {
+async fn on_crash_can_refuse_a_call_that_started() {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
     let storage = MemoryStorage::new();
     let id = crashed_while_running(&store, &storage, &[("c1", "exec", json!({}))]).await;
     let runs = Arc::new(AtomicUsize::new(0));
-    let durable = Durable::new(storage)
-        .on_crash(|call| CrashRecovery::Deny(format!("crash-denied {}", call.name)));
+    let durable = Durable::new(Arc::new(storage), |call| {
+        CrashRecovery::Deny(format!("crash-denied {}", call.name))
+    });
     let agent = Agent::new("x")
         .tool(counting_tool("exec", runs.clone(), "ran"))
         .on(|mut e: manifatura_core::hook::ToolResult, _| async move {
@@ -424,7 +436,7 @@ async fn a_different_call_under_a_recorded_id_is_never_replayed() {
     storage.record_call(&key, &recorded, done).await.unwrap();
 
     let runs = Arc::new(AtomicUsize::new(0));
-    let durable = Durable::new(storage);
+    let durable = Durable::new(Arc::new(storage), retry_only(&[]));
     let agent = Agent::new("x").tool(counting_tool("pay", runs.clone(), "paid"));
     let p = ScriptedProvider::new().text("ok");
     let s = runtime(&p, store, &durable, Hooks::new()).session(&agent, id);
@@ -438,14 +450,14 @@ async fn a_different_call_under_a_recorded_id_is_never_replayed() {
 
 #[tokio::test]
 async fn each_part_refuses_to_work_without_the_other() {
-    let durable = Durable::new(MemoryStorage::new());
+    let durable = Durable::new(Arc::new(MemoryStorage::new()), retry_only(&[]));
     let agent = Agent::new("x").tool(counting_tool("t", Arc::default(), "ran"));
 
     // Durable's hooks with a runner keeping another journal: the turn stops.
     let p = ScriptedProvider::new().call("t", json!({})).text("ok");
     let rt = Runtime::builder()
         .provider(p.clone())
-        .runner(Actions::new())
+        .runner(Actions::new(MemoryJournal::new()))
         .hooks(durable.hooks())
         .build();
     let err = rt
@@ -464,7 +476,7 @@ async fn each_part_refuses_to_work_without_the_other() {
     let p = ScriptedProvider::new().call("t", json!({})).text("ok");
     let rt = Runtime::builder()
         .provider(p.clone())
-        .runner(Actions::new().journal(durable.clone()))
+        .runner(Actions::new(durable.clone()))
         .build();
     let outcome = rt
         .session(&agent, SessionId::new())

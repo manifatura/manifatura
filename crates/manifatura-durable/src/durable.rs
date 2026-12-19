@@ -25,7 +25,7 @@ pub enum CrashRecovery {
     /// Suspend the turn with a wait kept in [`Storage`], so a person can say whether to run it
     /// again, refuse it, or give its result.
     Suspend {
-        /// What it waits for (for example, `"durable.interrupted"`).
+        /// What it waits for (for example, `"interrupted"`).
         kind: String,
         /// What to show the person.
         data: Value,
@@ -79,7 +79,7 @@ impl fmt::Debug for Gate {
 ///
 /// It has two parts, each registered where it belongs:
 ///
-/// - as the journal of the runtime's [`Actions`] runner ([`Actions::journal`]): a call that
+/// - as the journal of the runtime's [`Actions`] runner ([`Actions::new`]): a call that
 ///   completed is replayed with its writes and doesn't run again; one that started before a
 ///   crash and has no outcome does what [`CrashRecovery`] says; a different call under a
 ///   recorded call's id suspends;
@@ -95,63 +95,45 @@ impl fmt::Debug for Gate {
 #[derive(Clone)]
 pub struct Durable {
     storage: Arc<dyn Storage>,
-    idempotent: Arc<HashSet<String>>,
-    recovery: Option<RecoveryFn>,
+    on_crash: RecoveryFn,
     /// The sessions whose hooks have run in this process.
     sessions: Arc<Mutex<HashSet<SessionId>>>,
 }
 
 impl fmt::Debug for Durable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Durable")
-            .field("idempotent", &self.idempotent)
-            .field("custom_recovery", &self.recovery.is_some())
-            .finish_non_exhaustive()
+        f.debug_struct("Durable").finish_non_exhaustive()
     }
 }
 
 impl Durable {
-    /// Durable execution kept in `storage`.
+    /// Durable execution kept in `storage`, which can be shared, such as with
+    /// [`DurableApprovals`](crate::DurableApprovals). `on_crash` decides what happens to a
+    /// call found started without an outcome after a crash: whether its tool is safe to run
+    /// again, or the call is refused, or waits for a person.
     ///
-    /// A call found started without an outcome after a crash suspends, with `kind`
-    /// `"durable.interrupted"`, so a side effect never runs twice unasked. Name the tools safe
-    /// to repeat with [`idempotent_tools`](Self::idempotent_tools), or decide with
-    /// [`on_crash`](Self::on_crash).
-    pub fn new(storage: impl Storage) -> Self {
-        Self::with(Arc::new(storage))
-    }
-
-    /// As [`new`](Self::new), with storage that is shared, such as with
-    /// [`DurableApprovals`](crate::DurableApprovals).
-    pub fn with(storage: Arc<dyn Storage>) -> Self {
+    /// ```
+    /// # use std::sync::Arc;
+    /// use manifatura_durable::{CrashRecovery, Durable, MemoryStorage};
+    ///
+    /// let durable = Durable::new(Arc::new(MemoryStorage::new()), |call| match call.name.as_str() {
+    ///     "read" | "grep" => CrashRecovery::Retry,
+    ///     _ => CrashRecovery::Suspend {
+    ///         kind: "interrupted".into(),
+    ///         data: serde_json::json!({ "tool": call.name, "input": call.input }),
+    ///     },
+    /// });
+    /// # let _ = durable;
+    /// ```
+    pub fn new(
+        storage: Arc<dyn Storage>,
+        on_crash: impl Fn(&ToolCall) -> CrashRecovery + Send + Sync + 'static,
+    ) -> Self {
         Self {
             storage,
-            idempotent: Arc::default(),
-            recovery: None,
+            on_crash: Arc::new(on_crash),
             sessions: Arc::default(),
         }
-    }
-
-    /// Tools that run again after a crash, as they are safe to repeat.
-    pub fn idempotent_tools<I, S>(mut self, names: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        let mut set = (*self.idempotent).clone();
-        set.extend(names.into_iter().map(Into::into));
-        self.idempotent = Arc::new(set);
-        self
-    }
-
-    /// Decides what happens to a call found started without an outcome after a crash, for
-    /// tools [`idempotent_tools`](Self::idempotent_tools) doesn't name.
-    pub fn on_crash<F>(mut self, f: F) -> Self
-    where
-        F: Fn(&ToolCall) -> CrashRecovery + Send + Sync + 'static,
-    {
-        self.recovery = Some(Arc::new(f));
-        self
     }
 
     /// The [`Storage`].
@@ -223,19 +205,6 @@ impl Durable {
             .and(manifatura_actions::required())
     }
 
-    fn classify_crash(&self, call: &ToolCall) -> CrashRecovery {
-        if self.idempotent.contains(&call.name) {
-            return CrashRecovery::Retry;
-        }
-        if let Some(f) = &self.recovery {
-            return f(call);
-        }
-        CrashRecovery::Suspend {
-            kind: "durable.interrupted".into(),
-            data: json!({ "input": call.input }),
-        }
-    }
-
     /// The batch of `key`, refused for a session whose hooks haven't run.
     fn batch(&self, key: &CallKey) -> Result<BatchKey, JournalError> {
         if !self.sessions.lock().unwrap().contains(&key.session) {
@@ -303,7 +272,7 @@ impl Journal for Durable {
             },
             // Still waiting: the gate that waits suspends it again.
             CallRecord::Waiting { .. } => Found::New,
-            CallRecord::Started => match self.classify_crash(call) {
+            CallRecord::Started => match (self.on_crash)(call) {
                 CrashRecovery::Retry => Found::Started(Restart::RunAgain),
                 CrashRecovery::Deny(reason) => {
                     Found::Started(Restart::Answer(Err(ToolFailure::Denied { reason })))

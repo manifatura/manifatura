@@ -11,8 +11,9 @@ use std::io::{BufRead, Write};
 use std::sync::Arc;
 
 use manifatura::actions::{Actions, Answer, ApprovalEvent, Approvals};
-use manifatura::durable::{Durable, DurableApprovals, FileStorage, Storage};
+use manifatura::durable::{CrashRecovery, Durable, DurableApprovals, FileStorage, Storage};
 use manifatura::policy::{Effect, Policy};
+use manifatura::tools::fetch::{OtherHost, WebFetch};
 use manifatura::{Agent, Event, Runtime, SessionId, Tool, TurnOutcome, providers};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -30,7 +31,14 @@ struct Deploy {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(".manifatura-actions-example")?);
-    let durable = Durable::with(storage.clone()).idempotent_tools(["note"]);
+    // After a crash, a note is written again; a deploy waits for someone to say.
+    let durable = Durable::new(storage.clone(), |call| match call.name.as_str() {
+        "note" => CrashRecovery::Retry,
+        _ => CrashRecovery::Suspend {
+            kind: "interrupted".into(),
+            data: serde_json::json!({ "tool": call.name, "input": call.input }),
+        },
+    });
     let waits = DurableApprovals::new(storage);
     let approvals = Approvals::new();
     // Notes are fine; anything else asks on the terminal.
@@ -40,7 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let rt = Runtime::builder()
         .provider(providers::from_env()?)
-        .runner(Actions::new().journal(durable.clone()))
+        .runner(Actions::new(durable.clone()))
         .hooks(durable.hooks())
         .hooks(durable.gates([waits.gate_by(|a| a.name == "deploy", "deploy approval")]))
         .hooks(policy.hooks(&approvals))
@@ -50,7 +58,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .run(|n: Note, _cx| async move { Ok(format!("noted: {}", n.text)) });
     let deploy = Tool::new("deploy", "Deploy to a target.")
         .run(|d: Deploy, _cx| async move { Ok(format!("deployed to {}", d.target)) });
-    let agent = Agent::new("You take notes and deploy.").tools([note, deploy]);
+    // A redirect to another host is a fetch of where it goes, decided by the policy.
+    let fetch = WebFetch::new(OtherHost::Authorize).tool();
+    let agent = Agent::new("You take notes, read the web and deploy.").tools([note, deploy, fetch]);
     let session = rt.session(&agent, SessionId::from("actions-example"));
 
     // Questions the policy asks, answered on the terminal.

@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use manifatura_actions::{self as actions, Actions, Answer};
+use manifatura_actions::{self as actions, Actions, Answer, MemoryJournal};
 use manifatura_core::*;
 use manifatura_kit::{self as kit, compaction};
 use manifatura_testing::{ScriptedProvider, reply};
@@ -394,7 +394,7 @@ async fn catalog_searches_and_unwraps_calls_so_approvals_see_the_real_tool() {
         .text("filed");
     let rt = Runtime::builder()
         .provider(p.clone())
-        .runner(Actions::new())
+        .runner(Actions::new(MemoryJournal::new()))
         .build();
     rt.session(&agent, SessionId::new())
         .prompt("file a bug")
@@ -893,7 +893,7 @@ async fn failed_calls_are_worded_and_a_tools_own_results_pass() {
         .hooks(kit::tool_failures());
     let rt = Runtime::builder()
         .provider(p.clone())
-        .runner(Actions::new())
+        .runner(Actions::new(MemoryJournal::new()))
         .build();
     let s = rt.session(&agent, SessionId::from("s"));
     s.prompt("Go").await.unwrap().wait().await.unwrap();

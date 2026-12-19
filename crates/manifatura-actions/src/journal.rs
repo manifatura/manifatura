@@ -1,5 +1,5 @@
 //! What [`Actions`](crate::Actions) consults about each call: the [`Journal`] contract, and
-//! [`MemoryJournal`], the one it keeps unless given another.
+//! [`MemoryJournal`], one that lasts as long as the process.
 
 use std::collections::HashMap;
 use std::sync::Mutex;

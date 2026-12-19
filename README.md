@@ -26,7 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = Runtime::builder()
         .provider(providers::from_env()?) // e.g. MANIFATURA_MODEL=llamacpp/qwen3.5-9b
         .env(tools::Local::new(".")?)
-        .runner(actions::Actions::new()) // asks the `Authorize` hooks, such as `ask`, about each call
+        .runner(actions::Actions::new(actions::MemoryJournal::new())) // asks the `Authorize` hooks, such as `ask`, about each call
         .build();
 
     let session = rt.session(&agent, SessionId::new());

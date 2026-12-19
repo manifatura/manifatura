@@ -137,7 +137,7 @@ pub enum CallRecord {
     Waiting {
         /// Identifies the wait across processes.
         token: String,
-        /// What it waits for (for example, `"approval"` or `"durable.interrupted"`).
+        /// What it waits for (for example, `"approval"` or `"interrupted"`).
         kind: String,
         /// What the waiting code says about it.
         data: Value,

@@ -16,7 +16,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 ### manifatura-actions
 
 - New: what an agent does, who may allow it, and what it did. `Authorize`, the hook event asking whether an `Action` may happen (`Authorization::Allow`, `Deny` or `Suspend`; every hook must allow), and `authorize(&cx, action)` for what a tool finds while it runs.
-- `Actions`, a `ToolRunner` that replays a call from its `Journal`, asks the `Authorize` hooks about it as it will run, marks it started, runs it and records it, always in that order; it keeps a `MemoryJournal` unless given another, and suspends a call rather than run it unrecorded.
+- `Actions`, a `ToolRunner` that replays a call from its `Journal`, asks the `Authorize` hooks about it as it will run, marks it started, runs it and records it, always in that order. `Actions::new(journal)` takes its journal, such as `MemoryJournal` for the process; it suspends a call rather than run it unrecorded.
 - `required()`, the hooks every bundle relying on `Actions` brings: a turn whose runner isn't `Actions` stops (`no_actions_runner`), and a batch `Actions` suspended in this process continues when the session resumes.
 - `ask`, `ask_when`, `ask_by` and `Approvals::ask_by`, `Authorize` hooks that ask someone, formerly `kit::approve`, `approve_when`, `approve_by` and `Approvals::approve_by`; `scope` and `when` functions take an `Action`.
 - Moved from `manifatura-kit`: `Action`, `Answer`, `ApprovalEvent`, `Approvals`, `Request`, `approval_key`, `call_scope`, `record`, `tool_alias`, `tool_matches` and `name_matches`.
@@ -55,7 +55,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura-durable
 
-- Reworked onto `manifatura-actions`, before its first release: `Durable` is a `Journal` for the `Actions` runner, keeping calls in `Storage` (`MemoryStorage`, `FileStorage`, formerly `Journal`, `MemoryJournal`, `FileJournal`). `Durable::hooks` continues unanswered calls and checks the runner; `Durable::gates` makes `Gate`s and `DurableApprovals::gate_by` into `Authorize` hooks. A session keeps one batch, cleared when the next starts or by `Storage::clear_session`; each call is kept with its tool and input, and a different call under its id suspends (`changed_call`). Files carry a version. Removed `Durable::wrap`, `Durable::gate`, `Storage::clear_batch` and `BatchKey::last_branch`; `testing::JournalChecks` is now `testing::StorageChecks`.
+- Reworked onto `manifatura-actions`, before its first release: `Durable` is a `Journal` for the `Actions` runner, keeping calls in `Storage` (`MemoryStorage`, `FileStorage`, formerly `Journal`, `MemoryJournal`, `FileJournal`). `Durable::hooks` continues unanswered calls and checks the runner; `Durable::gates` makes `Gate`s and `DurableApprovals::gate_by` into `Authorize` hooks. A session keeps one batch, cleared when the next starts or by `Storage::clear_session`; each call is kept with its tool and input, and a different call under its id suspends (`changed_call`). Files carry a version. `Durable::new(storage, on_crash)` takes the app's decision for a call a crash left started, with no default. Removed `Durable::with`, `Durable::idempotent_tools`, `Durable::on_crash`, `Durable::wrap`, `Durable::gate`, `Storage::clear_batch` and `BatchKey::last_branch`; `testing::JournalChecks` is now `testing::StorageChecks`.
 - New, as `manifatura::durable` behind the `durable` feature (off by default): `Journal` trait (`MemoryJournal`, atomic fsync-backed `FileJournal`), `Durable` hooks bundle (`hooks()` and `wrap(inner)` for composing with `manifatura-policy`/`kit::Approvals`) with `CrashRecovery` / `idempotent_tools` / `Gate`, `DurableApprovals` for process-surviving human approvals, and `testing::JournalChecks` conformance suite (feature `testing`).
 
 ### manifatura-kit
@@ -110,7 +110,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura-tools
 
-- `web_fetch` asks about a redirect to another host with `manifatura_actions::authorize`, as a `web_fetch` of where it goes (`fetch::redirect`), so the rules for that host decide it. Removed `fetch::Redirect`. The `fetch` feature depends on `manifatura-actions`.
+- `WebFetch::new(other_host)` and `web_fetch(other_host)` take what to do with a redirect to another host: `OtherHost::Stop` leaves it to the model, and `OtherHost::Authorize` asks with `manifatura_actions::authorize`, as a `web_fetch` of where it goes (`fetch::redirect`), so the rules for that host decide it. Removed `fetch::Redirect` and `WebFetch`'s `Default`. Breaking. The `fetch` feature depends on `manifatura-actions`.
 
 ## 0.12.0
 

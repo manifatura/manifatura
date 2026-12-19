@@ -12,15 +12,22 @@
 //! use std::sync::Arc;
 //! use manifatura_actions::Actions;
 //! use manifatura_core::{Agent, Runtime, SessionId};
-//! use manifatura_durable::{Durable, DurableApprovals, FileStorage, Storage};
+//! use manifatura_durable::{CrashRecovery, Durable, DurableApprovals, FileStorage, Storage};
 //!
 //! let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(".durable").unwrap());
 //! let approvals = DurableApprovals::new(storage.clone());
-//! let durable = Durable::with(storage).idempotent_tools(["read", "grep", "glob"]);
+//! let durable = Durable::new(storage, |call| match call.name.as_str() {
+//!     // Safe to run again after a crash; anything else waits for a person.
+//!     "read" | "grep" | "glob" => CrashRecovery::Retry,
+//!     _ => CrashRecovery::Suspend {
+//!         kind: "interrupted".into(),
+//!         data: serde_json::json!({ "tool": call.name, "input": call.input }),
+//!     },
+//! });
 //!
 //! let rt = Runtime::builder()
 //!     .provider(provider)
-//!     .runner(Actions::new().journal(durable.clone()))
+//!     .runner(Actions::new(durable.clone()))
 //!     .hooks(durable.hooks())
 //!     .hooks(durable.gates([approvals.gate_by(|a| a.name == "exec_command", "approval")]))
 //!     .build();

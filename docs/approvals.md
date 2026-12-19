@@ -9,7 +9,7 @@ The hooks that ask about tool calls answer `actions::Authorize`, which `actions:
 `Approvals` keeps each question as a request with an id. A hook asks and waits; clients see requests as they come and answer them by id. The first answer wins, so several clients (a terminal, a web page, a second person) can show the same question.
 
 ```rust
-use manifatura::actions::{Actions, Answer, ApprovalEvent, Approvals, call_scope};
+use manifatura::actions::{Actions, Answer, ApprovalEvent, Approvals, MemoryJournal, call_scope};
 
 let approvals = Approvals::new();
 let exec = tools::exec::Exec::new();
@@ -17,7 +17,7 @@ let agent = Agent::new("…")
     .tools(exec.tools())
     .hooks(exec.hooks())
     .hooks(approvals.ask_by(|_| true, call_scope));
-let rt = Runtime::builder().provider(provider).runner(Actions::new()).build();
+let rt = Runtime::builder().provider(provider).runner(Actions::new(MemoryJournal::new())).build();
 
 // In a client: what waits now, and what happens from that moment, with nothing missed or
 // seen twice. After falling behind the events (`Lagged`), call `watch` again.
@@ -95,7 +95,7 @@ let policy = Policy::new()
 `Policy::session_tree` names the tree of sessions an "always" answer holds in, such as a session and its children (`|cx| cx.root().to_string()`, [`HookCx::root`](child-agents.md#child-sessions)). `Policy::denies_tool` says whether a `deny` rule refuses every call of a tool, and `Policy::hide_denied` is a `Step` hook that leaves such tools out of every model call, worked out again at each step so a rule added or removed mid-session counts at the next call; a rule with a pattern hides nothing. Register it after the hooks that add tools and before `kit::catalog`, so a hidden deferred tool cannot be found or run either. The call is still checked when made: hiding is not the guarantee. A request names the agent acting (`Request::agent`).
 
 ```rust
-use manifatura::actions::Actions;
+use manifatura::actions::{Actions, MemoryJournal};
 use manifatura::policy::{Effect, Policy, Resources, Rules};
 
 let rules: Rules = toml::from_str(&std::fs::read_to_string(".myapp/rules.toml")?)?;
@@ -113,7 +113,7 @@ let agent = Agent::new("…")
     .hooks(policy.hide_denied())
     // Every call, and every redirect `web_fetch` asks about, decided as a fetch of where it goes.
     .hooks(policy.hooks(&approvals));
-let rt = Runtime::builder().provider(provider).runner(Actions::new()).build();
+let rt = Runtime::builder().provider(provider).runner(Actions::new(MemoryJournal::new())).build();
 ```
 
 `Policy::hooks` runs the policy as an `actions::Authorize` hook, for every action `Actions` asks about: each tool call, named by its tool with its alias, and what a tool asks about while it runs (`actions::authorize`). It asks through `Approvals`. A question about an action with resources offers grants, the rules that would allow it next time, one per resource not yet allowed (`exec_command(git add), exec_command(git commit)`; `web_fetch(docs.rs)`), and none when any of them has no grant or they could not all be read. The code asking may propose its own (`Action::grant`, such as `*.github.com` for a fetch from `api.github.com`), offered when they cover every such resource. The reason shown is the action's `justification` field when it has one (as an `exec_command` asking to leave the sandbox does), or the guard or rule that asks. A denial or a question names the rule, with its agent and source. A grant kept in one session holds in every session sharing the policy. With `Policy::grant_in(place, source)`, a question offers each place to keep grants in, the first by default, and `on_grant` hears the rule and the place chosen. A grant kept in a place joins as its source at once, limits included, and a place whose source a `limit` keeps from allowing the action is not offered for it. An action without resources offers no grant, unless `Policy::grant_whole` picks it: then one that asks with no rule deciding it offers a rule for the whole action, by its alias. "Always" holds for the same input of an action with resources, and for the whole action otherwise. `Policy::defaults` lists the defaults named with `Policy::when_named` or `Policy::default_for`, with the overall default last.

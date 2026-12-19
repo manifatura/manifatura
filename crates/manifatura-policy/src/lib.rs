@@ -3,7 +3,7 @@
 //! commands a shell line runs, the path a tool edits, the host a fetch connects to.
 //!
 //! ```no_run
-//! use manifatura_actions::{Actions, Approvals};
+//! use manifatura_actions::{Actions, Approvals, MemoryJournal};
 //! use manifatura_policy::{Effect, Policy, Resources, Rules};
 //!
 //! let rules: Rules = serde_json::from_str(r#"{
@@ -18,7 +18,7 @@
 //!     .default_for("read", Effect::Allow)
 //!     .default(Effect::Ask);
 //! let runtime = manifatura_core::Runtime::builder()
-//!     .runner(Actions::new())
+//!     .runner(Actions::new(MemoryJournal::new()))
 //!     .hooks(policy.hooks(&approvals))
 //!     .build();
 //! ```
@@ -845,13 +845,13 @@ impl Policy {
     ///
     /// ```no_run
     /// # use manifatura_core::Runtime;
-    /// use manifatura_actions::{Actions, Approvals};
+    /// use manifatura_actions::{Actions, Approvals, MemoryJournal};
     /// use manifatura_policy::{Policy, Resources};
     ///
     /// let approvals = Approvals::new();
     /// let policy = Policy::new().resources("web_fetch", Resources::host("url"));
     /// let runtime = Runtime::builder()
-    ///     .runner(Actions::new())
+    ///     .runner(Actions::new(MemoryJournal::new()))
     ///     .hooks(policy.hooks(&approvals))
     ///     .build();
     /// ```
