@@ -1,0 +1,443 @@
+//! The pieces of `manifatura-actions` composed as an app composes them, through public APIs
+//! only: batches across restarts, crashes, inheritance and missing pieces.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use manifatura::actions::{
+    Actions, Approvals, Authorization, Authorize, CallKey, Found, Journal, JournalError,
+    MemoryJournal, Recorded,
+};
+use manifatura::durable::{BatchKey, CallRecord, CrashRecovery, Durable, FileStorage, Storage};
+use manifatura::policy::{Effect, Policy};
+use manifatura::testing::{MemoryEnv, ScriptedProvider};
+use manifatura::{
+    Agent, Content, Entry, Error, Hooks, MemoryStore, Message, RECORD_VERSION, Record, Role,
+    Runtime, SessionId, Store, Tool, ToolCall, ToolCx, ToolResult, new_id,
+};
+use serde_json::json;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("manifatura-composition-{prefix}-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A journal in memory that logs what `Actions` asks of it.
+#[derive(Clone, Default)]
+struct Logged {
+    inner: Arc<MemoryJournal>,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Logged {
+    fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+    fn push(&self, line: String) {
+        self.log.lock().unwrap().push(line);
+    }
+}
+
+#[async_trait]
+impl Journal for Logged {
+    async fn lookup(&self, key: &CallKey, call: &ToolCall) -> Result<Found, JournalError> {
+        let found = self.inner.lookup(key, call).await;
+        let what = match &found {
+            Ok(Found::New) => "new",
+            Ok(Found::Completed(_)) => "completed",
+            Ok(Found::Started(_)) => "started",
+            Ok(Found::Changed) => "changed",
+            Ok(_) => "other",
+            Err(_) => "error",
+        };
+        self.push(format!(
+            "{} lookup {} {} → {what}",
+            key.session, call.name, call.input
+        ));
+        found
+    }
+    async fn start(&self, key: &CallKey, call: &ToolCall) -> Result<(), JournalError> {
+        self.push(format!(
+            "{} start {} {}",
+            key.session, call.name, call.input
+        ));
+        self.inner.start(key, call).await
+    }
+    async fn record(
+        &self,
+        key: &CallKey,
+        call: &ToolCall,
+        r: &Recorded,
+    ) -> Result<(), JournalError> {
+        let outcome = match &r.outcome {
+            Ok(result) => result.output.clone(),
+            Err(failure) => format!("{failure:?}"),
+        };
+        self.push(format!("{} record {} → {outcome}", key.session, call.name));
+        self.inner.record(key, call, r).await
+    }
+}
+
+fn tool_results(history: &[Message]) -> Vec<(String, bool)> {
+    history
+        .iter()
+        .flat_map(|m| m.content.clone())
+        .filter_map(|c| match c {
+            Content::ToolResult {
+                output, is_error, ..
+            } => Some((output, is_error)),
+            _ => None,
+        })
+        .collect()
+}
+
+// Batches, restarts and crashes, on files.
+
+/// Runs `safe` again after a crash, and suspends the rest as `"interrupted"`.
+fn retry_only(safe: &'static [&'static str]) -> impl Fn(&ToolCall) -> CrashRecovery + Send + Sync {
+    move |call| match safe.contains(&call.name.as_str()) {
+        true => CrashRecovery::Retry,
+        false => CrashRecovery::Suspend {
+            kind: "interrupted".into(),
+            data: json!({ "input": call.input }),
+        },
+    }
+}
+
+/// One process: storage opened from `dir`, durable as `Actions`' journal, its hooks, and an
+/// `Authorize` hook that counts what it is asked about.
+fn process(
+    dir: &TempDir,
+    store: &Arc<dyn Store>,
+    p: &ScriptedProvider,
+    safe: &'static [&'static str],
+    asked: &Arc<AtomicUsize>,
+) -> (Runtime, Arc<dyn Storage>) {
+    let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(&dir.0).unwrap());
+    let durable = Durable::new(storage.clone(), retry_only(safe));
+    let asked = asked.clone();
+    let rt = Runtime::builder()
+        .provider(p.clone())
+        .store(store.clone())
+        .runner(Actions::new(durable.clone()))
+        .hooks(durable.hooks())
+        .hooks(Hooks::new().on(move |_: Authorize, _| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            async { Authorization::Allow }
+        }))
+        .build();
+    (rt, storage)
+}
+
+fn counting(name: &str, runs: &Arc<AtomicUsize>) -> Tool {
+    let runs = runs.clone();
+    Tool::new(name, "test tool").run_json(json!({"type": "object"}), move |_, cx: ToolCx| {
+        let n = runs.fetch_add(1, Ordering::SeqCst) + 1;
+        async move {
+            cx.set_state("runs", n);
+            Ok(format!("run {n}"))
+        }
+    })
+}
+
+/// The entry of each assistant message with tool calls in `id`, oldest first.
+async fn batches(store: &Arc<dyn Store>, id: &SessionId) -> Vec<BatchKey> {
+    store
+        .load(id)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            matches!(&e.record, Record::Message { message } if message.role == Role::Assistant
+                && message.content.iter().any(|c| matches!(c, Content::ToolCall { .. })))
+        })
+        .map(|e| BatchKey::new(id.clone(), &e.id))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_is_kept_until_the_next_and_survives_a_restart_uncommitted() {
+    let dir = TempDir::new("batches");
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let (asked, runs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let agent = Agent::new("x").tool(counting("t", &runs));
+    let id = SessionId::from("batches");
+
+    let p = ScriptedProvider::new()
+        .call("t", json!({"n": 1}))
+        .text("one")
+        .call("t", json!({"n": 2}))
+        .text("two");
+    let (rt, storage) = process(&dir, &store, &p, &[], &asked);
+    let s = rt.session(&agent, id.clone());
+    s.prompt("first").await.unwrap().wait().await.unwrap();
+    let first = batches(&store, &id).await;
+    assert_eq!(storage.load_batch(&first[0]).await.unwrap().len(), 1);
+
+    // The next batch drops the committed one.
+    s.prompt("second").await.unwrap().wait().await.unwrap();
+    let both = batches(&store, &id).await;
+    assert!(storage.load_batch(&both[0]).await.unwrap().is_empty());
+    assert_eq!(storage.load_batch(&both[1]).await.unwrap().len(), 1);
+
+    // A new process finds the last batch where the last one left it.
+    let (_, reopened) = process(&dir, &store, &p, &[], &asked);
+    assert_eq!(reopened.load_batch(&both[1]).await.unwrap().len(), 1);
+}
+
+/// A session whose process stopped at `kill` with the call `charge` in flight: the assistant's
+/// call in `store`, and what `storage` had kept by then.
+async fn killed(store: &Arc<dyn Store>, storage: &dyn Storage, kill: Kill) -> SessionId {
+    let id = SessionId::new();
+    let header = Entry::new(
+        None,
+        Record::Header {
+            v: RECORD_VERSION,
+            agent: "x".into(),
+            lineage: None,
+        },
+    );
+    let user = Entry::new(
+        None,
+        Record::Message {
+            message: Message::user("bill the user"),
+        },
+    );
+    let call = ToolCall {
+        id: "c1".into(),
+        name: "charge".into(),
+        input: json!({"amount": 50}),
+    };
+    let assistant = Entry::new(
+        Some(user.id.clone()),
+        Record::Message {
+            message: Message::new(
+                Role::Assistant,
+                vec![Content::ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    input: call.input.clone(),
+                }],
+            ),
+        },
+    );
+    let key = BatchKey::new(id.clone(), &assistant.id);
+    store.append(&id, &[header, user, assistant]).await.unwrap();
+    let record = match kill {
+        Kill::BeforeStarted => None,
+        Kill::AfterStarted | Kill::AfterTheRun => Some(CallRecord::Started),
+        Kill::BeforeCommit => Some(CallRecord::Completed {
+            result: ToolResult::ok("charged once"),
+            state_writes: vec![("runs".into(), json!(1))],
+            custom: vec![],
+        }),
+    };
+    if let Some(record) = record {
+        storage.record_call(&key, &call, record).await.unwrap();
+    }
+    id
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Kill {
+    BeforeStarted,
+    AfterStarted,
+    AfterTheRun,
+    BeforeCommit,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_process_resumes_from_each_point_a_crash_can_stop_at() {
+    for kill in [
+        Kill::BeforeStarted,
+        Kill::AfterStarted,
+        Kill::AfterTheRun,
+        Kill::BeforeCommit,
+    ] {
+        let dir = TempDir::new("crash");
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let (asked, runs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        // The process that stopped had run the call already.
+        if matches!(kill, Kill::AfterTheRun | Kill::BeforeCommit) {
+            runs.store(1, Ordering::SeqCst);
+        }
+        let storage = FileStorage::open(&dir.0).unwrap();
+        let id = killed(&store, &storage, kill).await;
+        drop(storage);
+
+        let agent = Agent::new("x").tool(counting("charge", &runs));
+        let p = ScriptedProvider::new().text("handled");
+        let (rt, _) = process(&dir, &store, &p, &[], &asked);
+        let s = rt.session(&agent, id);
+        let outcome = s.resume().await.unwrap().wait().await.unwrap();
+        let (asked, runs) = (asked.load(Ordering::SeqCst), runs.load(Ordering::SeqCst));
+        match kill {
+            // Never started: asked about and run, once.
+            Kill::BeforeStarted => {
+                assert_eq!(
+                    outcome.into_reply().expect("replied").text,
+                    "handled",
+                    "{kill:?}"
+                );
+                assert_eq!((asked, runs), (1, 1), "{kill:?}");
+            }
+            // Started, maybe ran: not run again until someone says.
+            Kill::AfterStarted | Kill::AfterTheRun => {
+                let susp = outcome.into_suspended().expect("suspended");
+                assert_eq!(susp.kind, "interrupted", "{kill:?}");
+                let before = matches!(kill, Kill::AfterTheRun) as usize;
+                assert_eq!((asked, runs), (0, before), "{kill:?}");
+            }
+            // Completed, not committed: replayed, neither asked about nor run again.
+            Kill::BeforeCommit => {
+                assert_eq!(
+                    outcome.into_reply().expect("replied").text,
+                    "handled",
+                    "{kill:?}"
+                );
+                assert_eq!((asked, runs), (0, 1), "{kill:?}");
+                let history = s.history().await.unwrap();
+                assert_eq!(
+                    tool_results(&history),
+                    [("charged once".to_string(), false)]
+                );
+                assert_eq!(s.state::<usize>("runs").await.unwrap(), Some(1));
+            }
+        }
+    }
+}
+
+// Inheritance.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_uses_its_parents_env_and_runner() {
+    let journal = Logged::default();
+    let child = Agent::new("child").name("child").tool(
+        Tool::new("where", "Where am I?")
+            .run_json(json!({"type": "object"}), |_, cx: ToolCx| async move {
+                Ok(cx.env().cwd().display().to_string())
+            }),
+    );
+    let spawn = {
+        let child = child.clone();
+        Tool::new("spawn", "Start a subagent.").run_json(
+            json!({"type": "object"}),
+            move |_, cx: ToolCx| {
+                let child = child.clone();
+                async move {
+                    let session = cx.child(&child, SessionId::from("kid"));
+                    let reply = session
+                        .prompt("where are you?")
+                        .await
+                        .map_err(|e| manifatura::ToolError::msg(e.to_string()))?
+                        .wait()
+                        .await
+                        .map_err(|e| manifatura::ToolError::msg(e.to_string()))?;
+                    Ok(reply.into_reply().map(|r| r.text).unwrap_or_default())
+                }
+            },
+        )
+    };
+    let parent = Agent::new("parent")
+        .tool(spawn)
+        .env(MemoryEnv::new("/parent/home"))
+        .runner(Actions::new(journal.clone()));
+    let p = ScriptedProvider::new()
+        .call("spawn", json!({}))
+        .call("where", json!({}))
+        .text("in /parent/home")
+        .text("done");
+    let rt = Runtime::builder().provider(p).build();
+    let s = rt.session(&parent, SessionId::from("mom"));
+    s.prompt("go").await.unwrap().wait().await.unwrap();
+
+    let kid = rt.session(&child, SessionId::from("kid"));
+    let results = tool_results(&kid.history().await.unwrap());
+    assert_eq!(results, [("/parent/home".to_string(), false)]);
+    let log = journal.log();
+    assert!(
+        log.iter().any(|l| l.starts_with("mom start spawn")),
+        "{log:?}"
+    );
+    assert!(
+        log.iter().any(|l| l.starts_with("kid start where")),
+        "{log:?}"
+    );
+}
+
+// Missing pieces.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_composition_missing_a_piece_refuses_to_run_calls() {
+    let agent = Agent::new("x").tool(counting("t", &Arc::default()));
+    let p = || ScriptedProvider::new().call("t", json!({})).text("ok");
+    let storage: Arc<dyn Storage> = Arc::new(manifatura::durable::MemoryStorage::new());
+    let durable = Durable::new(storage, retry_only(&[]));
+
+    // Policy without `Actions`: its hooks would never be asked.
+    let policy = Policy::new().default(Effect::Allow);
+    let rt = Runtime::builder()
+        .provider(p())
+        .hooks(policy.hooks(&Approvals::new()))
+        .build();
+    let err = rt
+        .session(&agent, SessionId::new())
+        .prompt("go")
+        .await
+        .unwrap()
+        .wait()
+        .await;
+    assert!(
+        matches!(&err, Err(Error::Stopped(s)) if s.kind == "no_actions_runner"),
+        "{err:?}"
+    );
+
+    // Durable's hooks with `Actions` keeping another journal.
+    let rt = Runtime::builder()
+        .provider(p())
+        .runner(Actions::new(MemoryJournal::new()))
+        .hooks(durable.hooks())
+        .build();
+    let err = rt
+        .session(&agent, SessionId::new())
+        .prompt("go")
+        .await
+        .unwrap()
+        .wait()
+        .await;
+    assert!(
+        matches!(&err, Err(Error::Stopped(s)) if s.kind == "no_durable_journal"),
+        "{err:?}"
+    );
+
+    // Durable as the journal without its hooks: suspended, not run unrecorded.
+    let rt = Runtime::builder()
+        .provider(p())
+        .runner(Actions::new(durable.clone()))
+        .build();
+    let outcome = rt
+        .session(&agent, SessionId::new())
+        .prompt("go")
+        .await
+        .unwrap()
+        .wait()
+        .await;
+    assert_eq!(
+        outcome.unwrap().into_suspended().expect("suspended").kind,
+        "journal"
+    );
+}
