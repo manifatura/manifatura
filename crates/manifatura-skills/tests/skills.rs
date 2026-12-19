@@ -379,4 +379,6 @@ async fn without_the_hooks_every_call_loads_the_skill() {
     let s = rt.session(&Agent::new("x").tools(set.tool()), SessionId::new());
     s.prompt("go").await.unwrap().wait().await.unwrap();
     assert!(skill_outputs(&p).iter().all(|o| o.contains("Built in.")));
+    // The tool keeps no state of its own.
+    assert_eq!(s.state::<bool>("skills.loaded.tour").await.unwrap(), None);
 }

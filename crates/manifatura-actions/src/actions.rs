@@ -1,5 +1,6 @@
 //! [`Actions`]: the tool runner that asks about each call and keeps a journal of it.
 
+use std::any::Any;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -9,7 +10,7 @@ use manifatura_core::{
 };
 use serde_json::json;
 
-use crate::journal::{CallKey, Found, Journal, JournalError, MemoryJournal, Recorded, Restart};
+use crate::journal::{CallKey, Found, Journal, JournalError, Recorded, Restart};
 use crate::{Action, Authorization, Authorize, tool_alias};
 
 /// Runs each tool call the same way, in this order:
@@ -24,17 +25,18 @@ use crate::{Action, Authorization, Authorize, tool_alias};
 /// 5. **Record** its outcome, before any `ToolResult` hook words it, with what it wrote.
 ///
 /// A journal error at any step suspends the call (`kind` `journal`) rather than run it
-/// unrecorded. Without [`journal`](Self::journal), it keeps a [`MemoryJournal`].
+/// unrecorded. Its journal is the app's choice: [`MemoryJournal`](crate::MemoryJournal) for
+/// this process, or one that survives a restart.
 ///
 /// Set it as the runtime's runner. The hooks that answer [`Authorize`] are registered as any
 /// hooks are, in any order:
 ///
 /// ```
-/// use manifatura_actions::{Actions, Answer};
+/// use manifatura_actions::{Actions, Answer, MemoryJournal};
 /// use manifatura_core::{Agent, Runtime};
 ///
 /// let runtime = Runtime::builder()
-///     .runner(Actions::new())
+///     .runner(Actions::new(MemoryJournal::new()))
 ///     .hooks(manifatura_actions::ask(["exec_command"], |_| async { Answer::Allow }))
 ///     .build();
 /// # let _ = runtime;
@@ -44,6 +46,8 @@ pub struct Actions(Arc<Inner>);
 
 struct Inner {
     journal: Arc<dyn Journal>,
+    /// The same journal, to find by type.
+    any: Arc<dyn Any + Send + Sync>,
     /// The calls it suspended, by session, until they run.
     suspended: Mutex<HashSet<(SessionId, String)>>,
 }
@@ -56,28 +60,21 @@ impl std::fmt::Debug for Actions {
     }
 }
 
-impl Default for Actions {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Actions {
-    /// Asks the [`Authorize`] hooks about each call, and keeps a [`MemoryJournal`].
-    pub fn new() -> Self {
-        Self::with(Arc::new(MemoryJournal::new()))
-    }
-
-    /// Keeps `journal` instead of the one in memory, such as one that survives a restart.
-    pub fn journal(self, journal: impl Journal) -> Self {
-        Self::with(Arc::new(journal))
-    }
-
-    fn with(journal: Arc<dyn Journal>) -> Self {
+    /// Asks the [`Authorize`] hooks about each call, and keeps each call in `journal`:
+    /// [`MemoryJournal`](crate::MemoryJournal) for this process, or one that survives a restart.
+    pub fn new(journal: impl Journal) -> Self {
+        let journal = Arc::new(journal);
         Self(Arc::new(Inner {
+            any: journal.clone(),
             journal,
             suspended: Mutex::default(),
         }))
+    }
+
+    /// Its journal, when it is a `J`: for hooks that need a journal of their own kind.
+    pub fn journal_as<J: Journal>(&self) -> Option<&J> {
+        self.0.any.downcast_ref()
     }
 
     /// Whether it suspended the call `call` of `session`, and the call hasn't run since.
@@ -140,7 +137,7 @@ impl ToolRunner for Actions {
 
         let mut action = Action::from(call);
         action.alias = tool_alias(tool);
-        match cx.run(Authorize::new(action)).await {
+        match cx.run(Authorize::new(action).tool(tool.clone())).await {
             Authorization::Allow => {}
             Authorization::Deny(reason) => return Err(ToolFailure::Denied { reason }),
             Authorization::Suspend { kind, data } => {

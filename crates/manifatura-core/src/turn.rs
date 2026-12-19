@@ -13,7 +13,7 @@ use crate::context::Live;
 use crate::error::{CompactionError, Error};
 use crate::event::{Event, TurnStatus};
 use crate::hook::InputKind;
-use crate::hook::{self, CompactDecision, Next, Recover, ToolDecision, UnfinishedDecision};
+use crate::hook::{self, CompactDecision, Next, Recover, UnfinishedDecision};
 use crate::hooks::HookCx;
 use crate::provider::Abort;
 use crate::record::{Entry, Record, StoreError, new_id, now_ms};
@@ -726,7 +726,7 @@ impl Settled {
     }
 }
 
-/// Runs the `ToolCall` hooks in call order, then the calls still to run (in parallel, except
+/// Runs the `ToolCall` hooks in call order, then the calls that resolve to a tool (in parallel, except
 /// sequential tools), each followed by its `ToolResult` hooks. A call that ends
 /// [`ToolFailure::Suspended`] lets the calls running beside it finish, starts no later one,
 /// and suspends the batch.
@@ -739,48 +739,14 @@ async fn run_tools(
     tools: &[Tool],
 ) -> BatchOutcome {
     let mut plans = Vec::with_capacity(calls.len());
-    let mut suspended: Option<(String, Value)> = None;
     for call in calls {
-        let e = hook::ToolCall {
-            call: call.clone(),
-            tool: tools.iter().find(|t| t.name() == call.name).cloned(),
-        };
-        let plan = match shared.hooks.run(e, cx).await {
-            ToolDecision::Run(e) => {
-                let mut c = e.call;
-                c.id = call.id.clone();
-                resolve(c, tools)
-            }
-            ToolDecision::Deny(reason) => {
-                Plan::Done(call.clone(), Err(ToolFailure::Denied { reason }))
-            }
-            ToolDecision::Result(r) => Plan::Done(call.clone(), Ok(r)),
-            ToolDecision::Suspend { kind, data } => {
-                suspended = Some((kind, data));
-                break;
-            }
-        };
-        plans.push(plan);
-    }
-
-    if let Some((kind, data)) = suspended {
-        // Any earlier call already planned as `Run` executes so its `ToolResult` hook runs (e.g.
-        // to checkpoint its result), while later calls stay untouched and no partial `Role::Tool`
-        // message is committed.
-        let mut group = Vec::new();
-        for (i, p) in plans.iter().enumerate() {
-            if let Plan::Run(call, tool) = p {
-                let fut = run_one(shared, live, cx, turn, i, call, tool);
-                if tool.is_sequential() {
-                    let _ = futures_util::future::join_all(group.drain(..)).await;
-                    let _ = fut.await;
-                } else {
-                    group.push(fut);
-                }
-            }
-        }
-        let _ = futures_util::future::join_all(group).await;
-        return BatchOutcome::Suspended { kind, data };
+        let e = shared
+            .hooks
+            .run(hook::ToolCall::new(call.clone()), cx)
+            .await;
+        let mut c = e.call;
+        c.id = call.id.clone();
+        plans.push(resolve(c, tools));
     }
 
     let mut settled = Settled {

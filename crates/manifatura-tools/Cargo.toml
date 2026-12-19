@@ -18,7 +18,7 @@ local = ["dep:libc", "tokio/fs", "tokio/process", "tokio/io-util"]
 # `pty`: commands in a terminal for `Local` (`ExecSpec::tty`).
 pty = ["local", "dep:portable-pty", "tokio/rt"]
 # `fetch`: `web_fetch`, a web page as Markdown (`fetch::WebFetch`).
-fetch = ["dep:reqwest", "dep:rustls", "dep:htmd", "dep:url", "tokio/net"]
+fetch = ["dep:manifatura-actions", "dep:reqwest", "dep:rustls", "dep:htmd", "dep:url", "tokio/net"]
 
 [dependencies]
 async-trait.workspace = true
@@ -26,6 +26,7 @@ globset = { version = "0.4.20", default-features = false }
 htmd = { version = "0.7.0", optional = true }
 ignore = "0.4.33"
 libc = { version = "0.2", optional = true }
+manifatura-actions = { workspace = true, optional = true }
 manifatura-core.workspace = true
 portable-pty = { version = "0.9.0", optional = true }
 reqwest = { workspace = true, optional = true }

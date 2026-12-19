@@ -2,26 +2,26 @@
 //!
 //! The tool fetches over HTTPS (an `http` URL is upgraded, except on a loopback host), reads at
 //! most [`MAX_BODY`] bytes, and returns Markdown: a page served as Markdown as it is, HTML
-//! converted, other text as it is. It follows redirects itself: one to another host is
-//! asked about first, as a [`Redirect`] to [`hook::Authorize`], so the rules that decide a
-//! fetch of that host decide the redirect too.
+//! converted, other text as it is. It follows redirects within a host itself; what it does
+//! with one to another host is the app's choice ([`OtherHost`]).
 //!
 //! It never connects to a loopback, private, link-local or otherwise non-public address, and
 //! the addresses it checks are the ones it connects to; [`WebFetch::private_hosts`] turns that
 //! off. It uses no proxy.
 //!
 //! ```no_run
-//! use manifatura_tools::fetch::WebFetch;
+//! use manifatura_tools::fetch::{OtherHost, WebFetch};
 //!
 //! let agent = manifatura_core::Agent::new("You are a coding agent.")
-//!     .tool(WebFetch::new().user_agent("my-agent/1.0").tool());
+//!     .tool(WebFetch::new(OtherHost::Authorize).user_agent("my-agent/1.0").tool());
 //! ```
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use manifatura_core::{Tool, ToolCx, ToolError, hook};
+use manifatura_actions::{Action, Authorization};
+use manifatura_core::{Tool, ToolCx, ToolError};
 use reqwest::Url;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use schemars::JsonSchema;
@@ -44,35 +44,44 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT: &str = "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/json;q=0.8, \
                       */*;q=0.1";
 
-/// What `web_fetch` asks the hooks ([`hook::Authorize`]) before it follows a redirect to
-/// another host: the URL redirected from and the one redirected to. A redirect within a host,
-/// or between it and its `www.` name, is followed without asking.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What `web_fetch` asks about ([`manifatura_actions::Authorize`]) before it follows a
+/// redirect from `from` to another host: a `web_fetch` of `to`, with `url` the URL it goes to
+/// and `from` the one that redirected. A redirect within a host, or between it and its `www.`
+/// name, is followed without asking.
+pub fn redirect(from: &str, to: &str) -> Action {
+    Action::new(FETCH_TOOL, serde_json::json!({ "url": to, "from": from }))
+        .summary(format!("follow a redirect from {from} to {to}"))
+}
+
+/// What `web_fetch` does with a redirect to another host. One within a host, or between it
+/// and its `www.` name, is always followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Redirect {
-    /// The URL that redirected.
-    pub from: String,
-    /// Where it redirected to.
-    pub to: String,
+pub enum OtherHost {
+    /// Ask the [`Authorize`](manifatura_actions::Authorize) hooks about it, as a `web_fetch`
+    /// of where it goes ([`redirect`]), and follow it when they allow, so the rules that
+    /// decide a fetch of that host decide the redirect too. With no such hooks, it is
+    /// followed. A running call can't pause, so an answer that suspends refuses it.
+    Authorize,
+    /// Don't follow it: the call fails saying where it goes, and the model can fetch that,
+    /// as a call of its own.
+    Stop,
 }
 
 /// `web_fetch`, configured: [`WebFetch::tool`] builds it.
 #[derive(Clone, Debug)]
 pub struct WebFetch {
+    other_host: OtherHost,
     user_agent: String,
     private_hosts: bool,
 }
 
-impl Default for WebFetch {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl WebFetch {
-    /// Public hosts only, as `manifatura/<version>`.
-    pub fn new() -> Self {
+    /// Public hosts only, as `manifatura/<version>`, doing `other_host` with a redirect to
+    /// another host.
+    pub fn new(other_host: OtherHost) -> Self {
         Self {
+            other_host,
             user_agent: format!("manifatura/{}", env!("CARGO_PKG_VERSION")),
             private_hosts: false,
         }
@@ -136,9 +145,9 @@ impl WebFetch {
     }
 }
 
-/// `web_fetch` with the defaults of [`WebFetch::new`].
-pub fn web_fetch() -> Tool {
-    WebFetch::new().tool()
+/// `web_fetch` as [`WebFetch::new`] makes it.
+pub fn web_fetch(other_host: OtherHost) -> Tool {
+    WebFetch::new(other_host).tool()
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -207,12 +216,23 @@ impl Fetcher {
                 .join(location)
                 .map_err(|_| ToolError::msg(format!("{url} redirected to an invalid URL")))?;
             let to = self.check(to.as_str())?;
+            if !same_host(&url, &to) && self.config.other_host == OtherHost::Stop {
+                return Err(ToolError::msg(format!(
+                    "{url} redirected to {to}, on another host; fetch {to} to follow it"
+                )));
+            }
             if !same_host(&url, &to) {
-                let redirect = Redirect {
-                    from: url.to_string(),
-                    to: to.to_string(),
-                };
-                if let hook::Authorization::Deny(why) = cx.authorize(redirect).await {
+                let why =
+                    match manifatura_actions::authorize(cx, redirect(url.as_str(), to.as_str()))
+                        .await
+                    {
+                        Authorization::Allow => None,
+                        Authorization::Deny(why) => Some(why),
+                        // A tool can't pause halfway: not now is no.
+                        Authorization::Suspend { kind, .. } => Some(format!("it waits for {kind}")),
+                        _ => Some(String::new()),
+                    };
+                if let Some(why) = why {
                     return Err(ToolError::msg(format!(
                         "{url} redirected to {to}, which was refused: {why}"
                     )));
@@ -516,7 +536,7 @@ mod tests {
 
     #[test]
     fn urls_are_checked_and_upgraded() {
-        let public = WebFetch::new();
+        let public = WebFetch::new(OtherHost::Authorize);
         let f = Fetcher {
             config: public,
             client: OnceLock::new(),
@@ -545,7 +565,7 @@ mod tests {
         );
 
         let local = Fetcher {
-            config: WebFetch::new().private_hosts(true),
+            config: WebFetch::new(OtherHost::Authorize).private_hosts(true),
             client: OnceLock::new(),
         };
         assert_eq!(

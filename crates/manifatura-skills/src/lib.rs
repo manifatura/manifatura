@@ -34,7 +34,7 @@
 //!     .build();
 //! let agent = Agent::new(instructions)
 //!     .tools(tools)
-//!     // A skill already in the context is not loaded again.
+//!     // Each skill is read once, and again after a compaction.
 //!     .hooks(skills.hooks())
 //!     // The skill tool keeps its results, so trimming leaves the instructions whole.
 //!     .hooks(compaction::trim_results(8_000, 2_000));
@@ -56,7 +56,8 @@ use manifatura_kit::context::{ContextFiles, SystemPrompt};
 /// The name of the tool that loads a skill's instructions.
 pub const SKILL_TOOL: &str = "skill";
 
-/// The session state keys marking the skills the [`SKILL_TOOL`] tool loaded, by name.
+/// The session state keys marking, for [`SkillSet::hooks`], the skills the [`SKILL_TOOL`] tool
+/// loaded, by name.
 const LOADED: &str = "skills.loaded.";
 
 /// The file that makes a directory a skill.
@@ -490,10 +491,7 @@ impl SkillSet {
                         .await
                         .filter(|_| known)
                     {
-                        Some(text) => {
-                            cx.set_state(format!("{LOADED}{name}"), true);
-                            Ok(text)
-                        }
+                        Some(text) => Ok(text),
                         None => Err(ToolError::msg(format!(
                             "no skill {name:?}; the skills are: {}",
                             set.for_model()
@@ -508,28 +506,37 @@ impl SkillSet {
     }
 
     /// Hooks that load each skill once, as the [Agent Skills](https://agentskills.io) guide
-    /// advises: a [`SKILL_TOOL`] call for a skill the tool already loaded in the session is
-    /// answered with a short note instead of the instructions again, since they are still in
-    /// the context. A compaction forgets what was loaded, as its summary may have dropped the
-    /// instructions, so the next call loads them in full. Register them beside the
-    /// [tool](Self::tool); without them every call loads the skill.
+    /// advises. The [tool](Self::tool) always returns a skill's instructions; these hooks
+    /// decide what the model reads:
+    ///
+    /// - the first result for a skill in the session is kept, and the skill marked loaded;
+    /// - a later one is replaced with a short note that the instructions are still in the
+    ///   context: `The skill "<name>" is already loaded earlier in this conversation; its
+    ///   instructions there still apply.`;
+    /// - a compaction forgets what was loaded, as its summary may have dropped the
+    ///   instructions, so the next call reads them in full again.
+    ///
+    /// Without them, the model reads a skill's instructions in full each time it loads it.
     pub fn hooks(&self) -> Hooks {
         Hooks::new()
-            .on(|e: hook::ToolCall, cx| {
+            .on(|mut e: hook::ToolResult, cx| {
                 let name = (e.call.name == SKILL_TOOL)
                     .then(|| e.call.input.get("name").and_then(Value::as_str))
                     .flatten()
-                    .filter(|name| cx.state::<bool>(&format!("{LOADED}{name}")) == Some(true))
+                    .filter(|_| matches!(&e.result, Ok(r) if !r.is_error))
                     .map(str::to_owned);
-                async move {
-                    match name {
-                        Some(name) => hook::ToolDecision::Result(ToolResult::ok(format!(
+                if let Some(name) = name {
+                    let key = format!("{LOADED}{name}");
+                    if cx.state::<bool>(&key) == Some(true) {
+                        e.result = Ok(ToolResult::ok(format!(
                             "The skill {name:?} is already loaded earlier in this conversation; \
                              its instructions there still apply."
-                        ))),
-                        None => hook::ToolDecision::Run(e),
+                        )));
+                    } else {
+                        cx.set_state(key, true);
                     }
                 }
+                async move { e }
             })
             .on(|_: hook::Compacted, cx| {
                 for key in cx.state_map().into_keys() {

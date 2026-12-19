@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1528,12 +1528,6 @@ async fn a_tool_result_says_how_long_the_call_ran() {
     assert!(ran.unwrap() >= 30, "{ran:?}");
 }
 
-/// What a test tool asks to do.
-#[derive(Clone, Debug)]
-struct Connect {
-    host: String,
-}
-
 /// A hook event of the test's own: every hook sees it.
 #[derive(Clone, Debug)]
 struct Seen(String);
@@ -1553,40 +1547,19 @@ impl HookEvent for Seen {
 }
 
 #[tokio::test]
-async fn a_tool_asks_its_hooks_to_authorize_what_it_does_and_the_first_deny_decides() {
+async fn a_tool_runs_the_hooks_of_an_event_its_app_defines() {
     let connect = Tool::new("connect", "Connects.").run_json(
         json!({"type":"object","properties":{"host":{"type":"string"}}}),
         |input, cx| async move {
             let host = input["host"].as_str().unwrap_or_default().to_owned();
             cx.run(Seen(host.clone())).await;
-            match cx.authorize(Connect { host: host.clone() }).await {
-                hook::Authorization::Allow => Ok(format!("connected to {host}")),
-                hook::Authorization::Deny(why) => Err(ToolError::msg(why)),
-            }
+            Ok(format!("connected to {host}"))
         },
     );
-    let asked = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let (a1, a2, s1, s2) = (asked.clone(), asked.clone(), seen.clone(), seen.clone());
+    let (s1, s2) = (seen.clone(), seen.clone());
     let agent = Agent::new("x")
         .tool(connect)
-        .on(move |a: hook::Authorize<Connect>, _| {
-            let asked = a1.clone();
-            async move {
-                asked.lock().unwrap().push(format!("first {}", a.0.host));
-                match a.0.host.ends_with(".internal") {
-                    true => hook::Authorization::Deny(format!("{} is internal", a.0.host)),
-                    false => hook::Authorization::Allow,
-                }
-            }
-        })
-        .on(move |a: hook::Authorize<Connect>, _| {
-            let asked = a2.clone();
-            async move {
-                asked.lock().unwrap().push(format!("second {}", a.0.host));
-                hook::Authorization::Allow
-            }
-        })
         .on(move |e: Seen, _| {
             let seen = s1.clone();
             async move { seen.lock().unwrap().push(format!("one {}", e.0)) }
@@ -1597,63 +1570,23 @@ async fn a_tool_asks_its_hooks_to_authorize_what_it_does_and_the_first_deny_deci
         });
     let p = ScriptedProvider::new()
         .call("connect", json!({"host": "docs.rs"}))
-        .call("connect", json!({"host": "db.internal"}))
         .text("ok");
     let s = runtime(&p, mem()).session(&agent, SessionId::new());
     s.prompt("go").await.unwrap().wait().await.unwrap();
-    // Every hook allows the first; the first hook's deny stops the second.
-    assert_eq!(
-        *asked.lock().unwrap(),
-        ["first docs.rs", "second docs.rs", "first db.internal"]
-    );
-    assert_eq!(
-        *seen.lock().unwrap(),
-        [
-            "one docs.rs",
-            "two docs.rs",
-            "one db.internal",
-            "two db.internal"
-        ]
-    );
-    let results: Vec<(String, bool)> = s
-        .history()
-        .await
-        .unwrap()
-        .iter()
-        .flat_map(|m| m.content.clone())
-        .filter_map(|c| match c {
-            Content::ToolResult {
-                output, is_error, ..
-            } => Some((output, is_error)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        results,
-        [
-            ("connected to docs.rs".to_owned(), false),
-            ("db.internal is internal".to_owned(), true)
-        ]
-    );
+    assert_eq!(*seen.lock().unwrap(), ["one docs.rs", "two docs.rs"]);
 }
 
 #[tokio::test]
 async fn time_a_tool_waits_on_its_hooks_is_not_counted_as_running() {
     let connect =
         Tool::new("connect", "Connects.").run_json(json!({"type":"object"}), |_, cx| async move {
-            cx.authorize(Connect {
-                host: "docs.rs".into(),
-            })
-            .await;
+            cx.run(Seen("docs.rs".into())).await;
             Ok("done")
         });
-    let agent = Agent::new("x")
-        .tool(connect)
-        .on(|_: hook::Authorize<Connect>, _| async {
-            // A person taking their time.
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            hook::Authorization::Allow
-        });
+    let agent = Agent::new("x").tool(connect).on(|_: Seen, _| async {
+        // A person taking their time.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
     let p = ScriptedProvider::new()
         .call("connect", json!({}))
         .text("ok");
@@ -1667,18 +1600,6 @@ async fn time_a_tool_waits_on_its_hooks_is_not_counted_as_running() {
         }
     }
     assert!(ran.unwrap() < 300, "{ran:?}");
-}
-
-#[tokio::test]
-async fn a_detached_tool_is_authorized_with_no_hooks_asked() {
-    let cx = ToolCx::detached("c");
-    assert_eq!(
-        cx.authorize(Connect {
-            host: "anywhere".into()
-        })
-        .await,
-        hook::Authorization::Allow
-    );
 }
 
 #[tokio::test]
@@ -1707,43 +1628,28 @@ async fn status_estimates_the_context_as_a_step_would_before_any_reply() {
 }
 
 #[tokio::test]
-async fn tool_call_hooks_chain_deny_stops_and_result_short_circuits() {
-    let ran = Arc::new(AtomicUsize::new(0));
-    let r2 = ran.clone();
-    let counted =
-        Tool::new("counted", "Counts.").run_json(json!({"type":"object"}), move |_, _| {
-            r2.fetch_add(1, Ordering::SeqCst);
-            async { Ok("ran") }
-        });
+async fn tool_call_hooks_chain_and_keep_the_models_call_id() {
     let later_saw = Arc::new(Mutex::new(Vec::new()));
     let ls = later_saw.clone();
     let agent = Agent::new("x")
-        .tool(counted)
+        .tool(echo("counted"))
         .tool(echo("real"))
-        .on(|e: hook::ToolCall, _cx| async move {
-            match e.call.input["mode"].as_str() {
-                Some("deny") => hook::ToolDecision::Deny("not today".into()),
-                Some("stub") => hook::ToolDecision::Result(ToolResult::ok("stubbed")),
-                Some("redirect") => {
-                    let mut e = e;
-                    e.call.name = "real".into();
-                    e.call.id = "changed-id".into();
-                    hook::ToolDecision::Run(e)
-                }
-                _ => hook::ToolDecision::Run(e),
+        .on(|mut e: hook::ToolCall, _cx| async move {
+            if e.call.input["mode"] == "redirect" {
+                e.call.name = "real".into();
+                e.call.id = "changed-id".into();
             }
+            e
         })
         .on(move |e: hook::ToolCall, _cx| {
             let ls = ls.clone();
             async move {
                 ls.lock().unwrap().push(e.call.name.clone());
-                hook::ToolDecision::Run(e)
+                e
             }
         });
     let p = ScriptedProvider::new()
         .calls(&[
-            ("counted", json!({"mode": "deny"})),
-            ("counted", json!({"mode": "stub"})),
             ("counted", json!({"mode": "redirect"})),
             ("counted", json!({})),
         ])
@@ -1769,17 +1675,13 @@ async fn tool_call_hooks_chain_deny_stops_and_result_short_circuits() {
             _ => unreachable!(),
         })
         .collect();
-    // A denial no hook words reaches the model with no text.
-    assert_eq!(results[0].1, "");
-    assert_eq!(results[1].1, "stubbed");
     // Redirected to another tool; the call id stays the model's.
     assert_eq!(
-        results[2],
-        ("call_0_2".into(), r#"real: {"mode":"redirect"}"#.into())
+        results[0],
+        ("call_0_0".into(), r#"real: {"mode":"redirect"}"#.into())
     );
-    assert_eq!(results[3].1, "ran");
-    assert_eq!(ran.load(Ordering::SeqCst), 1);
-    // Deny and Result stop the chain; Run passes the (changed) call on.
+    assert_eq!(results[1].1, "counted: {}");
+    // Each hook gets the call as the one before left it.
     assert_eq!(*later_saw.lock().unwrap(), ["real", "counted"]);
 }
 
@@ -1787,11 +1689,10 @@ async fn tool_call_hooks_chain_deny_stops_and_result_short_circuits() {
 async fn tool_result_hooks_chain_for_every_result() {
     let agent = Agent::new("x")
         .tool(echo("a"))
-        .on(|_: hook::ToolCall, _cx| async { hook::ToolDecision::Deny("no".into()) })
-        // The first hook words the denial; the next sees its words.
+        // The first hook words the failure; the next sees its words.
         .on(|mut e: hook::ToolResult, _cx| async move {
-            if let Err(ToolFailure::Denied { reason }) = &e.result {
-                e.result = Ok(ToolResult::error(format!("<{reason}>")));
+            if let Err(ToolFailure::Unknown { .. }) = &e.result {
+                e.result = Ok(ToolResult::error(format!("<no {}>", e.call.name)));
             }
             e
         })
@@ -1801,7 +1702,7 @@ async fn tool_result_hooks_chain_for_every_result() {
             }
             e
         });
-    let p = ScriptedProvider::new().call("a", json!({})).text("ok");
+    let p = ScriptedProvider::new().call("b", json!({})).text("ok");
     let rt = runtime(&p, mem());
     rt.session(&agent, SessionId::new())
         .prompt("go")
@@ -1810,7 +1711,7 @@ async fn tool_result_hooks_chain_for_every_result() {
         .wait()
         .await
         .unwrap();
-    assert_eq!(last_result(&p.requests()[1]), (true, "<no>!".into()));
+    assert_eq!(last_result(&p.requests()[1]), (true, "<no b>!".into()));
 }
 
 #[tokio::test]
@@ -1926,7 +1827,7 @@ async fn hook_cx_writes_state_notes_and_custom_records_at_safe_points() {
             cx.set_state("calls", cx.state::<u32>("calls").unwrap_or(0) + 1);
             cx.note("remember the rules");
             cx.custom("audit", json!({ "tool": e.call.name }));
-            hook::ToolDecision::Run(e)
+            e
         });
     let p = ScriptedProvider::new()
         .calls(&[("a", json!({})), ("a", json!({}))])

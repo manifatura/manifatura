@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use manifatura_actions::{Answer, ApprovalEvent, Approvals};
+use manifatura_actions::{Actions, Answer, ApprovalEvent, Approvals, Authorization, MemoryJournal};
 use manifatura_core::{
     Agent, Content, Role, Runtime, SessionId, Tool, ToolCall, ToolFailure, ToolResult, hook,
 };
@@ -233,11 +233,15 @@ async fn run_as(
         .run_json(json!({"type": "object"}), |i, _| async move {
             Ok(format!("ran {}", i["cmd"]))
         });
-    let rt = Runtime::builder().provider(p.clone()).model("m").build();
+    let rt = Runtime::builder()
+        .provider(p.clone())
+        .model("m")
+        .runner(Actions::new(MemoryJournal::new()))
+        .build();
     let agent = Agent::new("t")
         .name(name)
         .tool(&tool)
-        .hooks(policy.tool_calls(approvals))
+        .hooks(policy.hooks(approvals))
         // The agent's own words for a denial: the policy's reason, as given.
         .on(|mut e: hook::ToolResult, _cx| async move {
             if let Err(ToolFailure::Denied { reason }) = &e.result {
@@ -586,11 +590,15 @@ async fn run_tool_in(
         p = p.call("exa__crawl", json!({}));
     }
     let p = p.text("done");
-    let rt = Runtime::builder().provider(p).model("m").build();
+    let rt = Runtime::builder()
+        .provider(p)
+        .model("m")
+        .runner(Actions::new(MemoryJournal::new()))
+        .build();
     let a = Agent::new("t")
         .name(agent)
         .tool(&tool)
-        .hooks(policy.tool_calls(approvals));
+        .hooks(policy.hooks(approvals));
     let session = rt.session(&a, SessionId::from(session));
     session.prompt("go").await.unwrap().wait().await.unwrap();
     session
@@ -680,7 +688,11 @@ async fn offered(agent: Agent, prompts: usize, between: impl Fn(usize)) -> Vec<V
     for _ in 0..prompts {
         p = p.text("done");
     }
-    let rt = Runtime::builder().provider(p.clone()).model("m").build();
+    let rt = Runtime::builder()
+        .provider(p.clone())
+        .model("m")
+        .runner(Actions::new(MemoryJournal::new()))
+        .build();
     let session = rt.session(&agent, SessionId::from("s"));
     for i in 0..prompts {
         between(i);
@@ -755,7 +767,11 @@ async fn a_hidden_deferred_tool_is_left_out_of_the_catalog_and_cannot_be_run() {
         ])
         .hooks(policy.hide_denied())
         .hooks(manifatura_kit::catalog());
-    let rt = Runtime::builder().provider(p.clone()).model("m").build();
+    let rt = Runtime::builder()
+        .provider(p.clone())
+        .model("m")
+        .runner(Actions::new(MemoryJournal::new()))
+        .build();
     let session = rt.session(&agent, SessionId::from("s"));
     session.prompt("go").await.unwrap().wait().await.unwrap();
     let first = &p.requests()[0];
@@ -816,10 +832,12 @@ async fn a_place_whose_rules_could_not_allow_the_call_is_not_offered() {
         )
         .call("exec_command", json!({"cmd": "npm run build"}))
         .text("done");
-    let rt = Runtime::builder().provider(p).model("m").build();
-    let agent = Agent::new("t")
-        .tool(&tool)
-        .hooks(policy.tool_calls(&approvals));
+    let rt = Runtime::builder()
+        .provider(p)
+        .model("m")
+        .runner(Actions::new(MemoryJournal::new()))
+        .build();
+    let agent = Agent::new("t").tool(&tool).hooks(policy.hooks(&approvals));
     let session = rt.session(&agent, SessionId::from("s"));
     session.prompt("go").await.unwrap().wait().await.unwrap();
     let asked = asked.lock().unwrap();
@@ -874,7 +892,7 @@ async fn one_alias_serves_both_hooks() {
     let agent = Agent::new("t")
         .tools([remote("look", None), remote("grep", None)])
         .hooks(policy.hide_denied())
-        .hooks(policy.tool_calls(&Approvals::new()));
+        .hooks(policy.hooks(&Approvals::new()));
     assert_eq!(offered(agent, 1, |_| {}).await[0], ["grep"]);
 }
 
@@ -1076,22 +1094,18 @@ fn rules_about_resources_never_match_an_action_without_resources() {
     assert_eq!(p.resource_actions(), ["exec_command", "connect"]);
 }
 
-#[derive(Clone, Debug)]
-struct Connect {
-    url: String,
-}
-
-/// A tool that asks the session's hooks before connecting to `url`.
+/// A tool that asks the session's hooks before it connects to `url`.
 fn connector() -> Tool {
-    Tool::new("connect", "Connects.").run_json(
+    Tool::new("open", "Opens a URL.").run_json(
         json!({"type":"object","properties":{"url":{"type":"string"}}}),
         |input, cx| async move {
             let url = input["url"].as_str().unwrap_or_default().to_owned();
-            match cx.authorize(Connect { url: url.clone() }).await {
-                manifatura_core::hook::Authorization::Allow => Ok(format!("connected to {url}")),
-                manifatura_core::hook::Authorization::Deny(why) => {
-                    Err(manifatura_core::ToolError::msg(why))
-                }
+            let connect =
+                Action::new("connect", json!({ "url": url })).summary(format!("connect to {url}"));
+            match manifatura_actions::authorize(&cx, connect).await {
+                Authorization::Allow => Ok(format!("connected to {url}")),
+                Authorization::Deny(why) => Err(manifatura_core::ToolError::msg(why)),
+                other => Err(manifatura_core::ToolError::msg(format!("{other:?}"))),
             }
         },
     )
@@ -1106,19 +1120,21 @@ async fn a_tool_is_authorized_by_rules_on_what_it_does_and_a_grant_holds_after()
         .resources("connect", manifatura_policy::Resources::host("url"))
         .rule(Rule::resource("connect", "*.internal"), Effect::Deny)
         .default_for("connect", Effect::Ask)
+        // The call itself is allowed; what it connects to is decided by the rules.
+        .default_for("open", Effect::Allow)
         .on_grant(move |r, _| s.lock().unwrap().push(r.to_string()));
-    let to_action = |c: &Connect| {
-        Action::new("connect", json!({ "url": c.url })).summary(format!("connect to {}", c.url))
-    };
     let agent = Agent::new("t")
         .tool(connector())
-        .hooks(policy.authorize(&approvals, to_action));
+        .hooks(policy.hooks(&approvals));
     let p = ScriptedProvider::new()
-        .call("connect", json!({"url": "https://db.internal/"}))
-        .call("connect", json!({"url": "https://docs.rs/a"}))
-        .call("connect", json!({"url": "https://docs.rs/b"}))
+        .call("open", json!({"url": "https://db.internal/"}))
+        .call("open", json!({"url": "https://docs.rs/a"}))
+        .call("open", json!({"url": "https://docs.rs/b"}))
         .text("ok");
-    let rt = Runtime::builder().provider(Arc::new(p)).build();
+    let rt = Runtime::builder()
+        .provider(Arc::new(p))
+        .runner(Actions::new(MemoryJournal::new()))
+        .build();
     let session = rt.session(&agent, SessionId::new());
     let asked = answer_with(&approvals, vec![Answer::AllowAndRemember]);
     session.prompt("go").await.unwrap().wait().await.unwrap();

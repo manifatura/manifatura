@@ -10,15 +10,17 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 ### manifatura
 
 - New features: `durable`, `providers-vertex`, `providers-gemini`, and `auth-google` (off by default).
-- New feature `actions` (default), `manifatura::actions`; `policy` enables it instead of `kit`.
+- New feature `actions` (default), `manifatura::actions`; `policy` and `durable` enable it, and `policy` no longer enables `kit`.
+- Added `examples/actions.rs`, the whole composition: `Actions` with a durable journal, durable gates and policy.
 
 ### manifatura-actions
 
 - New: what an agent does, who may allow it, and what it did. `Authorize`, the hook event asking whether an `Action` may happen (`Authorization::Allow`, `Deny` or `Suspend`; every hook must allow), and `authorize(&cx, action)` for what a tool finds while it runs.
-- `Actions`, a `ToolRunner` that replays a call from its `Journal`, asks the `Authorize` hooks about it as it will run, marks it started, runs it and records it, always in that order; it keeps a `MemoryJournal` unless given another, and suspends a call rather than run it unrecorded.
+- `Actions`, a `ToolRunner` that replays a call from its `Journal`, asks the `Authorize` hooks about it as it will run, marks it started, runs it and records it, always in that order. `Actions::new(journal)` takes its journal, such as `MemoryJournal` for the process; it suspends a call rather than run it unrecorded.
 - `required()`, the hooks every bundle relying on `Actions` brings: a turn whose runner isn't `Actions` stops (`no_actions_runner`), and a batch `Actions` suspended in this process continues when the session resumes.
 - `ask`, `ask_when`, `ask_by` and `Approvals::ask_by`, `Authorize` hooks that ask someone, formerly `kit::approve`, `approve_when`, `approve_by` and `Approvals::approve_by`; `scope` and `when` functions take an `Action`.
 - Moved from `manifatura-kit`: `Action`, `Answer`, `ApprovalEvent`, `Approvals`, `Request`, `approval_key`, `call_scope`, `record`, `tool_alias`, `tool_matches` and `name_matches`.
+- `Authorize::tool`, the tool a call runs, for hooks that name tools their own way; `Actions::journal_as`, its journal by type.
 
 ### manifatura-auth
 
@@ -35,6 +37,8 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 - `Session::child`, `HookCx::child`, and `ToolCx::child` now require an explicit `SessionId` (matching `Runtime::session`), dropping core's auto-generated child id format so callers control deterministic or fresh (`SessionId::new()`) ids uniformly.
 - A session another one started (`Session::child`, `HookCx::child`, `ToolCx::child`, `Session::fork`) acts in its parent's env when its agent sets none, instead of the runtime's.
 - Removed `Agent::hooks_first`.
+- `hook::ToolCall` is a transform: a hook returns the call as it should run. Removed `ToolDecision` and the event's `tool` field; whether a call may run is the runner's to decide, such as `manifatura-actions`' `Actions`.
+- Removed `hook::Authorize`, `hook::Authorization`, `ToolCx::authorize` and `HookCx::authorize`; `manifatura-actions` has `Authorize` and `authorize`.
 
 #### Changes
 
@@ -42,6 +46,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 - Added `ToolFailure::Suspended { kind, data }`: a call that can't settle yet lets its batch's running calls finish, starts no later one, and ends the turn `Suspended` without recording the batch.
 - Added `ToolCx::message_entry`, the entry of the assistant message a call came from.
 - Added `ToolCx::state_writes` and `ToolCx::custom_records`, what a call has written so far.
+- `ToolFailure` deserializes, for a journal that keeps a call's outcome.
 - Added `Session::fork(message_id, id)` to start an independent session with a caller-supplied ID and the history before the selected user message. The original session stays unchanged.
 - Added `OutputFormat` (`JsonObject`, `JsonSchema { name, schema, strict }`), `ModelRequest::output`, and `ModelInfo::structured_output`.
 - Added `Session::resume()`, `hook::UnfinishedCalls` (`UnfinishedDecision::Interrupt` default, `UnfinishedDecision::Continue(tools)`), `ToolDecision::Suspend`, and `HookCx::suspend` for re-entrant, process-surviving turns without adding durability opinions to core.
@@ -50,6 +55,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura-durable
 
+- Reworked onto `manifatura-actions`, before its first release: `Durable` is a `Journal` for the `Actions` runner, keeping calls in `Storage` (`MemoryStorage`, `FileStorage`, formerly `Journal`, `MemoryJournal`, `FileJournal`). `Durable::hooks` continues unanswered calls and checks the runner; `Durable::gates` makes `Gate`s and `DurableApprovals::gate_by` into `Authorize` hooks. A session keeps one batch, cleared when the next starts or by `Storage::clear_session`; each call is kept with its tool and input, and a different call under its id suspends (`changed_call`). Files carry a version. `Durable::new(storage, on_crash)` takes the app's decision for a call a crash left started, with no default. Removed `Durable::with`, `Durable::idempotent_tools`, `Durable::on_crash`, `Durable::wrap`, `Durable::gate`, `Storage::clear_batch` and `BatchKey::last_branch`; `testing::JournalChecks` is now `testing::StorageChecks`.
 - New, as `manifatura::durable` behind the `durable` feature (off by default): `Journal` trait (`MemoryJournal`, atomic fsync-backed `FileJournal`), `Durable` hooks bundle (`hooks()` and `wrap(inner)` for composing with `manifatura-policy`/`kit::Approvals`) with `CrashRecovery` / `idempotent_tools` / `Gate`, `DurableApprovals` for process-surviving human approvals, and `testing::JournalChecks` conformance suite (feature `testing`).
 
 ### manifatura-kit
@@ -57,6 +63,8 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 #### Breaking
 
 - Removed `approve`, `approve_when`, `approve_by`, `Approvals`, `Action`, `Answer`, `ApprovalEvent`, `Request`, `approval_key`, `call_scope`, `record`, `tool_alias`, `tool_matches` and `name_matches`: they are in `manifatura-actions`, with `approve*` renamed `ask*`.
+
+- `catalog` and `repair` are transforms: a `run_tool` call that can't be unwrapped stays `run_tool`, whose handler says why.
 
 #### Changes
 
@@ -69,6 +77,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 ### manifatura-policy
 
 - `Action` and the approvals it asks through come from `manifatura-actions`; it no longer depends on `manifatura-kit`.
+- `Policy::hooks(&approvals)` replaces `Policy::tool_calls` and `Policy::authorize`: one `actions::Authorize` hook for every call and every action a tool asks about, with `actions::required`. Breaking.
 - `Resources::shell` no longer auto-allows commands that redirect output to a file (`>`, `>>`, `&>`, `>|`), while still allowing fd duplication (`2>&1`) and `/dev/null` redirections.
 - Glob matching runs in polynomial time instead of backtracking exponentially on repeated wildcards.
 
@@ -90,10 +99,18 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 - `Sandbox::exec` validates `stdout` and `stderr` paths against writable roots and protected directories for all sandboxed commands.
 
+### manifatura-skills
+
+- `SkillSet::hooks` decides from the skill tool's result instead of answering the call: the tool always returns the instructions and keeps no state, and the hooks replace a repeat with the note.
+
 ### manifatura-testing
 
 - Added `RunnerChecks`, which checks a `ToolRunner` against the trait's contract.
 - Added `JournalChecks`, behind the `actions` feature, which checks a `manifatura_actions::Journal` against the trait's contract.
+
+### manifatura-tools
+
+- `WebFetch::new(other_host)` and `web_fetch(other_host)` take what to do with a redirect to another host: `OtherHost::Stop` leaves it to the model, and `OtherHost::Authorize` asks with `manifatura_actions::authorize`, as a `web_fetch` of where it goes (`fetch::redirect`), so the rules for that host decide it. Removed `fetch::Redirect` and `WebFetch`'s `Default`. Breaking. The `fetch` feature depends on `manifatura-actions`.
 
 ## 0.12.0
 

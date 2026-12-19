@@ -1,4 +1,6 @@
-use manifatura_actions::{Action, Actions, Answer, ApprovalEvent, Approvals, Request};
+use manifatura_actions::{
+    Action, Actions, Answer, ApprovalEvent, Approvals, MemoryJournal, Request,
+};
 use manifatura_core::{Abort, SessionId, ToolCall};
 use serde_json::json;
 
@@ -175,7 +177,7 @@ async fn a_subagents_request_names_its_root() {
         .text("done");
     let rt = Runtime::builder()
         .provider(p)
-        .runner(Actions::new())
+        .runner(Actions::new(MemoryJournal::new()))
         .build();
     let parent = rt.session(&Agent::new("x"), SessionId::from("root"));
     let tool = manifatura_core::Tool::new("exec_command", "runs")

@@ -26,7 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = Runtime::builder()
         .provider(providers::from_env()?) // e.g. MANIFATURA_MODEL=llamacpp/qwen3.5-9b
         .env(tools::Local::new(".")?)
-        .runner(actions::Actions::new()) // asks the `Authorize` hooks, such as `ask`, about each call
+        .runner(actions::Actions::new(actions::MemoryJournal::new())) // asks the `Authorize` hooks, such as `ask`, about each call
         .build();
 
     let session = rt.session(&agent, SessionId::new());
@@ -49,11 +49,11 @@ async fn ask(action: actions::Action) -> actions::Answer {
 
 ## What's in it
 
-- **[Typed hooks](docs/hooks.md)** at sixteen points in the loop: rewrite, deny, suspend or answer a tool call, continue unfinished calls, change the tools for the next model call, keep the turn going.
+- **[Typed hooks](docs/hooks.md)** at sixteen points in the loop: rewrite a tool call, continue unfinished calls, change the tools for the next model call, keep the turn going.
 - **[Sessions as a tree](docs/sessions.md)**, in a store you choose: resume, branch from any entry, compact when you ask.
 - **[Any model](docs/models.md)**: OpenAI, Anthropic, OpenRouter, llama.cpp and other OpenAI-compatible servers, or a `Provider` of your own.
 - **[Tools](docs/tools.md)** for files and commands, your own from a closure, and MCP servers', all acting through an [`Env`](docs/environments.md): locally, in a sandbox or on another machine.
-- **[Approvals](docs/approvals.md)** any client can answer, with allow, ask and deny rules.
+- **[Actions](docs/actions.md)**: each call authorized and kept in a journal, [approvals](docs/approvals.md) any client can answer, allow, ask and deny rules, and [durable execution](docs/durable.md) across restarts.
 - **[`AGENTS.md` context](docs/system-prompts.md)** and **[Agent Skills](docs/skills.md)**.
 - **[Agents that start agents](docs/child-agents.md)**: child sessions, and a `task` tool for subagents.
 
@@ -69,12 +69,12 @@ manifatura needs Rust 1.91 or newer; `Local` runs commands on Linux and macOS. E
 ## Documentation
 
 - [Getting started](docs/getting-started.md), and [Philosophy](docs/philosophy.md): what the core is, and how to tell where a change belongs
-- Guides: [sessions](docs/sessions.md), [hooks](docs/hooks.md), [tools](docs/tools.md), [environments](docs/environments.md), [approvals](docs/approvals.md), [durable execution](docs/durable.md), [models](docs/models.md), [system prompts](docs/system-prompts.md), [skills](docs/skills.md), [child agents](docs/child-agents.md)
+- Guides: [sessions](docs/sessions.md), [hooks](docs/hooks.md), [tools](docs/tools.md), [environments](docs/environments.md), [actions](docs/actions.md), [approvals](docs/approvals.md), [durable execution](docs/durable.md), [models](docs/models.md), [system prompts](docs/system-prompts.md), [skills](docs/skills.md), [child agents](docs/child-agents.md)
 - [API reference](https://docs.rs/manifatura) on docs.rs
 
 ## Status
 
-manifatura is young: 0.x releases may change the API. Sessions survive restarts, and core provides re-entrant turn boundaries (`Session::resume`, `ToolDecision::Suspend`, `hook::UnfinishedCalls`) for durable execution crates built on top.
+manifatura is young: 0.x releases may change the API. Sessions survive restarts, and core provides re-entrant turn boundaries (`Session::resume`, `ToolFailure::Suspended`, `hook::UnfinishedCalls`) for durable execution crates built on top.
 
 ## Used by
 

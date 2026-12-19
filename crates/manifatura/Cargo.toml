@@ -33,7 +33,7 @@ fetch = ["tools", "manifatura-tools/fetch"]
 sandbox = ["dep:manifatura-sandbox"]
 policy = ["dep:manifatura-policy", "actions"]
 snapshots = ["dep:manifatura-snapshots"]
-durable = ["dep:manifatura-durable"]
+durable = ["dep:manifatura-durable", "actions"]
 testing = ["dep:manifatura-testing"]
 
 [dependencies]

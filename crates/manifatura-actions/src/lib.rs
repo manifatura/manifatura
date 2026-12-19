@@ -7,7 +7,7 @@
 //! | [`authorize`] | Asks it from inside a tool, about what the tool finds while it runs |
 //! | [`ask`], [`ask_when`], [`ask_by`] | `Authorize` hooks that ask someone through a callback |
 //! | [`Approvals`] | Pending approval requests with ids, answerable from any client |
-//! | [`Journal`], [`MemoryJournal`] | The record of calls `Actions` consults, and the one it keeps unless given another |
+//! | [`Journal`], [`MemoryJournal`] | The record of calls `Actions` consults, and one that lasts as long as the process |
 //! | [`required`] | The hooks every bundle that relies on `Actions` brings |
 //! | [`tool_alias`], [`tool_matches`], [`name_matches`] | Naming tools in rules |
 //!
@@ -16,11 +16,11 @@
 //! `Actions` sees a call, so what it asks about is the call as it runs.
 //!
 //! ```
-//! use manifatura_actions::{self as actions, Actions, Answer};
+//! use manifatura_actions::{self as actions, Actions, Answer, MemoryJournal};
 //! use manifatura_core::{Agent, Runtime};
 //!
 //! let runtime = Runtime::builder()
-//!     .runner(Actions::new())
+//!     .runner(Actions::new(MemoryJournal::new()))
 //!     .hooks(actions::ask(["exec_command"], |_action| async { Answer::Allow }))
 //!     .build();
 //! # let _ = runtime;

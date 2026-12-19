@@ -1,0 +1,637 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use manifatura_core::{SessionId, ToolCall, ToolFailure, ToolResult, new_id};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
+
+mod tool_result_serde {
+    use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    struct Wire {
+        output: String,
+        #[serde(default)]
+        is_error: bool,
+        #[serde(default)]
+        terminate: bool,
+    }
+
+    pub fn serialize<S: Serializer>(r: &ToolResult, s: S) -> Result<S::Ok, S::Error> {
+        Wire {
+            output: r.output.clone(),
+            is_error: r.is_error,
+            terminate: r.terminate,
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ToolResult, D::Error> {
+        let w = Wire::deserialize(d)?;
+        Ok(ToolResult {
+            output: w.output,
+            is_error: w.is_error,
+            terminate: w.terminate,
+        })
+    }
+}
+
+/// Errors returned by a [`Storage`] backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StorageError {
+    /// Underlying storage or filesystem failure.
+    Io(String),
+    /// A requested wait token or record was not found (or was already answered).
+    NotFound(String),
+    /// Stored data could not be decoded, or is in a format this version doesn't read.
+    Corrupt(String),
+    /// A session id or key is not valid for this backend (for example, not path-safe).
+    InvalidKey(String),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(m) => write!(f, "durable storage I/O error: {m}"),
+            Self::NotFound(m) => write!(f, "durable record not found: {m}"),
+            Self::Corrupt(m) => write!(f, "corrupt durable data: {m}"),
+            Self::InvalidKey(m) => write!(f, "invalid durable key: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+/// One batch of tool calls: the session, and the entry of the assistant message that made
+/// them ([`ToolCx::message_entry`](manifatura_core::ToolCx::message_entry)).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BatchKey {
+    /// The session owning this batch.
+    pub session: SessionId,
+    /// The assistant message entry id that made the calls.
+    pub message_entry: String,
+}
+
+impl BatchKey {
+    /// The batch of `message_entry` in `session`.
+    pub fn new(session: SessionId, message_entry: impl Into<String>) -> Self {
+        Self {
+            session,
+            message_entry: message_entry.into(),
+        }
+    }
+}
+
+/// The answer to a pending [`PendingWait`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WaitDecision {
+    /// Let the call run on resume.
+    Allow,
+    /// Refuse the call with `reason` on resume.
+    Deny {
+        /// Why the call was refused.
+        reason: String,
+    },
+    /// Answer the call with `result` on resume, without running the tool.
+    Result {
+        /// The result the model should read.
+        #[serde(with = "tool_result_serde")]
+        result: ToolResult,
+    },
+}
+
+/// Where one tool call of a [`BatchKey`] stands.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CallRecord {
+    /// Written before the tool started.
+    Started,
+    /// The tool finished with a result.
+    Completed {
+        /// The tool's output.
+        #[serde(with = "tool_result_serde")]
+        result: ToolResult,
+        /// Session state writes the call made, in order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        state_writes: Vec<(String, Value)>,
+        /// Custom records the call made, in order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        custom: Vec<(String, Value)>,
+    },
+    /// The call ended without a result of its tool's own.
+    Failed {
+        /// Why.
+        failure: ToolFailure,
+    },
+    /// Waiting for an answer from outside, such as a person: written before the turn
+    /// suspends.
+    Waiting {
+        /// Identifies the wait across processes.
+        token: String,
+        /// What it waits for (for example, `"approval"` or `"interrupted"`).
+        kind: String,
+        /// What the waiting code says about it.
+        data: Value,
+    },
+    /// A wait that [`Storage::answer_wait`] answered.
+    Answered {
+        /// The token that was answered.
+        token: String,
+        /// The answer.
+        decision: WaitDecision,
+    },
+}
+
+/// A call as stored: the tool and input it was recorded for, so a different call under the same
+/// id is never taken for it, and its [`CallRecord`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CallEntry {
+    /// The tool's name.
+    pub tool: String,
+    /// The call's input.
+    pub input: Value,
+    /// Where it stands.
+    pub record: CallRecord,
+}
+
+impl CallEntry {
+    /// Whether it was recorded for `call`: the same tool, and the same input as JSON values
+    /// (the order of an object's keys doesn't matter).
+    pub fn is_for(&self, call: &ToolCall) -> bool {
+        self.tool == call.name && self.input == call.input
+    }
+}
+
+/// A tool call suspended until someone answers it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PendingWait {
+    /// The token to answer it by.
+    pub token: String,
+    /// The suspended session.
+    pub session: SessionId,
+    /// The assistant message entry id of its batch.
+    pub message_entry: String,
+    /// The waiting call's id.
+    pub call_id: String,
+    /// The tool it calls.
+    pub tool: String,
+    /// What it waits for.
+    pub kind: String,
+    /// What the waiting code says about it.
+    pub data: Value,
+}
+
+/// Where [`Durable`](crate::Durable) keeps calls in flight and the waits on them, apart from
+/// the conversation in [`Store`](manifatura_core::Store).
+///
+/// - A session keeps one batch: recording a call of another batch drops the session's previous
+///   one, whose results the session has recorded by then.
+/// - [`record_call`](Self::record_call) and [`answer_wait`](Self::answer_wait) are durable
+///   (`fsync`, a committed transaction) before they return `Ok`.
+///
+/// `testing::StorageChecks` (feature `testing`) runs the contract against an implementation.
+#[async_trait]
+pub trait Storage: Send + Sync + 'static {
+    /// The calls recorded for `key`; empty when there are none.
+    async fn load_batch(&self, key: &BatchKey)
+    -> Result<BTreeMap<String, CallEntry>, StorageError>;
+
+    /// Records where `call` stands in `key`, dropping the session's other batch if it has one.
+    async fn record_call(
+        &self,
+        key: &BatchKey,
+        call: &ToolCall,
+        record: CallRecord,
+    ) -> Result<(), StorageError>;
+
+    /// Answers the pending wait `token`, and gives it, with the session to resume.
+    /// [`StorageError::NotFound`] when no wait by that token is pending.
+    async fn answer_wait(
+        &self,
+        token: &str,
+        decision: WaitDecision,
+    ) -> Result<PendingWait, StorageError>;
+
+    /// The pending wait `token`, if there is one.
+    async fn find_wait(&self, token: &str) -> Result<Option<PendingWait>, StorageError>;
+
+    /// The pending waits, of one `session` or of all.
+    async fn list_waiting(
+        &self,
+        session: Option<&SessionId>,
+    ) -> Result<Vec<PendingWait>, StorageError>;
+
+    /// Drops everything kept for `session`, such as when its batch is done and nothing will
+    /// follow.
+    async fn clear_session(&self, session: &SessionId) -> Result<(), StorageError>;
+}
+
+/// The version of the data kept per session; data of another version is not read.
+const VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SessionData {
+    version: u32,
+    batch: StoredBatch,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredBatch {
+    message_entry: String,
+    calls: BTreeMap<String, CallEntry>,
+}
+
+impl SessionData {
+    fn new(message_entry: &str) -> Self {
+        Self {
+            version: VERSION,
+            batch: StoredBatch {
+                message_entry: message_entry.to_string(),
+                calls: BTreeMap::new(),
+            },
+        }
+    }
+
+    fn calls(&self, key: &BatchKey) -> BTreeMap<String, CallEntry> {
+        if self.batch.message_entry == key.message_entry {
+            self.batch.calls.clone()
+        } else {
+            BTreeMap::new()
+        }
+    }
+
+    /// Records `call` in `key`'s batch, starting it afresh when it is another.
+    fn record(data: Option<Self>, key: &BatchKey, call: &ToolCall, record: CallRecord) -> Self {
+        let mut data = data
+            .filter(|d| d.batch.message_entry == key.message_entry)
+            .unwrap_or_else(|| Self::new(&key.message_entry));
+        data.batch.calls.insert(
+            call.id.clone(),
+            CallEntry {
+                tool: call.name.clone(),
+                input: call.input.clone(),
+                record,
+            },
+        );
+        data
+    }
+
+    fn pending_waits(&self, session: &SessionId) -> Vec<PendingWait> {
+        let mut out = Vec::new();
+        for (call_id, entry) in &self.batch.calls {
+            if let CallRecord::Waiting { token, kind, data } = &entry.record {
+                out.push(PendingWait {
+                    token: token.clone(),
+                    session: session.clone(),
+                    message_entry: self.batch.message_entry.clone(),
+                    call_id: call_id.clone(),
+                    tool: entry.tool.clone(),
+                    kind: kind.clone(),
+                    data: data.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    fn answer_wait(
+        &mut self,
+        session: &SessionId,
+        token: &str,
+        decision: &WaitDecision,
+    ) -> Option<PendingWait> {
+        let wait = self
+            .pending_waits(session)
+            .into_iter()
+            .find(|w| w.token == token)?;
+        let entry = self.batch.calls.get_mut(&wait.call_id)?;
+        entry.record = CallRecord::Answered {
+            token: token.to_string(),
+            decision: decision.clone(),
+        };
+        Some(wait)
+    }
+}
+
+/// [`Storage`] in memory, for tests and for waits that need not outlive the process.
+#[derive(Clone, Debug, Default)]
+pub struct MemoryStorage {
+    sessions: Arc<Mutex<HashMap<SessionId, SessionData>>>,
+}
+
+impl MemoryStorage {
+    /// Empty storage.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl Storage for MemoryStorage {
+    async fn load_batch(
+        &self,
+        key: &BatchKey,
+    ) -> Result<BTreeMap<String, CallEntry>, StorageError> {
+        let guard = self.sessions.lock().unwrap();
+        Ok(guard
+            .get(&key.session)
+            .map(|d| d.calls(key))
+            .unwrap_or_default())
+    }
+
+    async fn record_call(
+        &self,
+        key: &BatchKey,
+        call: &ToolCall,
+        record: CallRecord,
+    ) -> Result<(), StorageError> {
+        let mut guard = self.sessions.lock().unwrap();
+        let data = SessionData::record(guard.remove(&key.session), key, call, record);
+        guard.insert(key.session.clone(), data);
+        Ok(())
+    }
+
+    async fn answer_wait(
+        &self,
+        token: &str,
+        decision: WaitDecision,
+    ) -> Result<PendingWait, StorageError> {
+        let mut guard = self.sessions.lock().unwrap();
+        for (session_id, data) in guard.iter_mut() {
+            if let Some(wait) = data.answer_wait(session_id, token, &decision) {
+                return Ok(wait);
+            }
+        }
+        Err(StorageError::NotFound(format!(
+            "no pending wait for token `{token}`"
+        )))
+    }
+
+    async fn find_wait(&self, token: &str) -> Result<Option<PendingWait>, StorageError> {
+        let guard = self.sessions.lock().unwrap();
+        Ok(guard
+            .iter()
+            .flat_map(|(id, d)| d.pending_waits(id))
+            .find(|w| w.token == token))
+    }
+
+    async fn list_waiting(
+        &self,
+        session: Option<&SessionId>,
+    ) -> Result<Vec<PendingWait>, StorageError> {
+        let guard = self.sessions.lock().unwrap();
+        let mut waits: Vec<PendingWait> = guard
+            .iter()
+            .filter(|(id, _)| session.is_none_or(|s| s == *id))
+            .flat_map(|(id, d)| d.pending_waits(id))
+            .collect();
+        waits.sort_by(|a, b| a.token.cmp(&b.token));
+        Ok(waits)
+    }
+
+    async fn clear_session(&self, session: &SessionId) -> Result<(), StorageError> {
+        self.sessions.lock().unwrap().remove(session);
+        Ok(())
+    }
+}
+
+/// [`Storage`] in files, written to a temporary file, `fsync`ed and renamed into place.
+///
+/// Each session with a batch in flight has one `<session_id>.durable.json` file in `dir`.
+/// Session ids must satisfy [`SessionId::is_path_safe`].
+#[derive(Clone, Debug)]
+pub struct FileStorage {
+    dir: PathBuf,
+    /// Serializes writes within one process so concurrent tool completions never race on the same
+    /// session file.
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+const SUFFIX: &str = ".durable.json";
+
+impl FileStorage {
+    /// Opens (or creates) file storage in `dir`.
+    pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StorageError> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir).map_err(|e| StorageError::Io(e.to_string()))?;
+        Ok(Self {
+            dir,
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+        })
+    }
+
+    /// The directory holding the files.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn path_for(dir: &Path, session: &SessionId) -> Result<PathBuf, StorageError> {
+        if !session.is_path_safe() {
+            return Err(StorageError::InvalidKey(format!(
+                "session id `{}` is not path-safe",
+                session.as_str()
+            )));
+        }
+        Ok(dir.join(format!("{}{SUFFIX}", session.as_str())))
+    }
+
+    fn read_file(path: &Path) -> Result<Option<SessionData>, StorageError> {
+        match fs::read(path) {
+            Ok(bytes) => {
+                let version = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v["version"].as_u64());
+                if version != Some(u64::from(VERSION)) {
+                    return Err(StorageError::Corrupt(format!(
+                        "{}: not version {VERSION} data",
+                        path.display()
+                    )));
+                }
+                let data: SessionData = serde_json::from_slice(&bytes)
+                    .map_err(|e| StorageError::Corrupt(format!("{}: {e}", path.display())))?;
+                Ok(Some(data))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(StorageError::Io(e.to_string())),
+        }
+    }
+
+    fn write_file_atomic(dir: &Path, path: &Path, data: &SessionData) -> Result<(), StorageError> {
+        let bytes = serde_json::to_vec(data).map_err(|e| StorageError::Io(e.to_string()))?;
+        let tmp = dir.join(format!(".tmp-{}.durable", new_id()));
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            f.write_all(&bytes)
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            f.sync_all().map_err(|e| StorageError::Io(e.to_string()))?;
+        }
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(StorageError::Io(e.to_string()));
+        }
+        sync_dir(dir);
+        Ok(())
+    }
+
+    fn list_session_files(dir: &Path) -> Result<Vec<(SessionId, PathBuf)>, StorageError> {
+        let mut out = Vec::new();
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(StorageError::Io(e.to_string())),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| StorageError::Io(e.to_string()))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(stem) = name.strip_suffix(SUFFIX) else {
+                continue;
+            };
+            if stem.starts_with('.') {
+                continue;
+            }
+            out.push((SessionId::from(stem), entry.path()));
+        }
+        Ok(out)
+    }
+}
+
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+#[async_trait]
+impl Storage for FileStorage {
+    async fn load_batch(
+        &self,
+        key: &BatchKey,
+    ) -> Result<BTreeMap<String, CallEntry>, StorageError> {
+        let _guard = self.lock.lock().await;
+        let dir = self.dir.clone();
+        let key = key.clone();
+        tokio::task::spawn_blocking(move || {
+            let path = Self::path_for(&dir, &key.session)?;
+            Ok(Self::read_file(&path)?
+                .map(|d| d.calls(&key))
+                .unwrap_or_default())
+        })
+        .await
+        .map_err(|e| StorageError::Io(e.to_string()))?
+    }
+
+    async fn record_call(
+        &self,
+        key: &BatchKey,
+        call: &ToolCall,
+        record: CallRecord,
+    ) -> Result<(), StorageError> {
+        let _guard = self.lock.lock().await;
+        let dir = self.dir.clone();
+        let key = key.clone();
+        let call = call.clone();
+        tokio::task::spawn_blocking(move || {
+            let path = Self::path_for(&dir, &key.session)?;
+            // Data this version can't read is replaced by the new batch's.
+            let old = Self::read_file(&path).ok().flatten();
+            let data = SessionData::record(old, &key, &call, record);
+            Self::write_file_atomic(&dir, &path, &data)
+        })
+        .await
+        .map_err(|e| StorageError::Io(e.to_string()))?
+    }
+
+    async fn answer_wait(
+        &self,
+        token: &str,
+        decision: WaitDecision,
+    ) -> Result<PendingWait, StorageError> {
+        let _guard = self.lock.lock().await;
+        let dir = self.dir.clone();
+        let token = token.to_string();
+        tokio::task::spawn_blocking(move || {
+            for (session_id, path) in Self::list_session_files(&dir)? {
+                let Some(mut data) = Self::read_file(&path)? else {
+                    continue;
+                };
+                if let Some(wait) = data.answer_wait(&session_id, &token, &decision) {
+                    Self::write_file_atomic(&dir, &path, &data)?;
+                    return Ok(wait);
+                }
+            }
+            Err(StorageError::NotFound(format!(
+                "no pending wait for token `{token}`"
+            )))
+        })
+        .await
+        .map_err(|e| StorageError::Io(e.to_string()))?
+    }
+
+    async fn find_wait(&self, token: &str) -> Result<Option<PendingWait>, StorageError> {
+        Ok(self
+            .list_waiting(None)
+            .await?
+            .into_iter()
+            .find(|w| w.token == token))
+    }
+
+    async fn list_waiting(
+        &self,
+        session: Option<&SessionId>,
+    ) -> Result<Vec<PendingWait>, StorageError> {
+        let _guard = self.lock.lock().await;
+        let dir = self.dir.clone();
+        let session = session.cloned();
+        tokio::task::spawn_blocking(move || {
+            let files = match session {
+                Some(id) => vec![(id.clone(), Self::path_for(&dir, &id)?)],
+                None => Self::list_session_files(&dir)?,
+            };
+            let mut waits = Vec::new();
+            for (id, path) in files {
+                if let Some(data) = Self::read_file(&path)? {
+                    waits.extend(data.pending_waits(&id));
+                }
+            }
+            waits.sort_by(|a, b| a.token.cmp(&b.token));
+            Ok(waits)
+        })
+        .await
+        .map_err(|e| StorageError::Io(e.to_string()))?
+    }
+
+    async fn clear_session(&self, session: &SessionId) -> Result<(), StorageError> {
+        let _guard = self.lock.lock().await;
+        let dir = self.dir.clone();
+        let session = session.clone();
+        tokio::task::spawn_blocking(move || {
+            let path = Self::path_for(&dir, &session)?;
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    sync_dir(&dir);
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(StorageError::Io(e.to_string())),
+            }
+        })
+        .await
+        .map_err(|e| StorageError::Io(e.to_string()))?
+    }
+}

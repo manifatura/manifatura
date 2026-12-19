@@ -1,8 +1,9 @@
 use std::sync::{Arc, Mutex};
 
+use manifatura_actions::{Action, Actions, Authorization, Authorize, MemoryJournal};
 use manifatura_core::*;
 use manifatura_testing::ScriptedProvider;
-use manifatura_tools::fetch::{Redirect, WebFetch};
+use manifatura_tools::fetch::{OtherHost, WebFetch};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -114,7 +115,7 @@ async fn call(fetch: &WebFetch, input: Value) -> ToolResult {
 async fn private_addresses_are_refused_by_default() {
     let port = serve().await;
     let r = call(
-        &WebFetch::new(),
+        &WebFetch::new(OtherHost::Authorize),
         json!({"url": format!("http://127.0.0.1:{port}/page")}),
     )
     .await;
@@ -129,7 +130,7 @@ async fn private_addresses_are_refused_by_default() {
 #[tokio::test]
 async fn pages_come_back_as_markdown_or_as_they_are() {
     let port = serve().await;
-    let fetch = WebFetch::new().private_hosts(true);
+    let fetch = WebFetch::new(OtherHost::Authorize).private_hosts(true);
     let url = |p: &str| json!({"url": format!("http://127.0.0.1:{port}{p}")});
 
     let r = call(&fetch, url("/page")).await;
@@ -181,7 +182,7 @@ async fn pages_come_back_as_markdown_or_as_they_are() {
 #[tokio::test]
 async fn redirects_within_a_host_are_followed_and_loops_end() {
     let port = serve().await;
-    let fetch = WebFetch::new().private_hosts(true);
+    let fetch = WebFetch::new(OtherHost::Authorize).private_hosts(true);
     let r = call(
         &fetch,
         json!({"url": format!("http://127.0.0.1:{port}/same")}),
@@ -211,16 +212,24 @@ async fn redirects_within_a_host_are_followed_and_loops_end() {
 async fn in_a_session(
     port: u16,
     paths: &[&str],
-    answer: hook::Authorization,
-) -> (Vec<(String, bool)>, Vec<Redirect>) {
+    answer: Authorization,
+) -> (Vec<(String, bool)>, Vec<Action>) {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let seen = asked.clone();
     let agent = Agent::new("x")
-        .tool(WebFetch::new().private_hosts(true).tool())
-        .on(move |a: hook::Authorize<Redirect>, _| {
+        .tool(
+            WebFetch::new(OtherHost::Authorize)
+                .private_hosts(true)
+                .tool(),
+        )
+        .on(move |a: Authorize, _| {
             let (seen, answer) = (seen.clone(), answer.clone());
             async move {
-                seen.lock().unwrap().push(a.0);
+                // The call itself is allowed; what it finds is asked about.
+                if a.action.is_call() {
+                    return Authorization::Allow;
+                }
+                seen.lock().unwrap().push(a.action);
                 answer
             }
         });
@@ -234,6 +243,7 @@ async fn in_a_session(
     let p = p.text("done");
     let s = Runtime::builder()
         .provider(p.clone())
+        .runner(Actions::new(MemoryJournal::new()))
         .build()
         .session(&agent, SessionId::new());
     s.prompt("go").await.unwrap().wait().await.unwrap();
@@ -260,13 +270,20 @@ async fn a_redirect_to_another_host_is_asked_about_first() {
     let (results, asked) = in_a_session(
         port,
         &["/same", "/other"],
-        hook::Authorization::Deny("not this host".into()),
+        Authorization::Deny("not this host".into()),
     )
     .await;
     // Within the host, nothing is asked; to `localhost`, the hooks are.
     assert_eq!(asked.len(), 1);
-    assert_eq!(asked[0].from, format!("http://127.0.0.1:{port}/other"));
-    assert_eq!(asked[0].to, format!("http://localhost:{port}/page"));
+    assert_eq!(asked[0].name, "web_fetch");
+    assert_eq!(
+        asked[0].input["from"],
+        format!("http://127.0.0.1:{port}/other")
+    );
+    assert_eq!(
+        asked[0].input["url"],
+        format!("http://localhost:{port}/page")
+    );
     assert!(!results[0].1);
     assert!(results[1].1);
     assert_eq!(
@@ -277,12 +294,37 @@ async fn a_redirect_to_another_host_is_asked_about_first() {
         )
     );
 
-    let (results, _) = in_a_session(port, &["/other"], hook::Authorization::Allow).await;
+    let (results, _) = in_a_session(port, &["/other"], Authorization::Allow).await;
     assert!(
         results[0]
             .0
             .starts_with(&format!("URL: http://localhost:{port}/page\n\n# Hello")),
         "{}",
         results[0].0
+    );
+}
+
+#[tokio::test]
+async fn stop_leaves_a_redirect_to_another_host_to_the_model() {
+    let port = serve().await;
+    let fetch = WebFetch::new(OtherHost::Stop).private_hosts(true);
+    let same = call(
+        &fetch,
+        json!({"url": format!("http://127.0.0.1:{port}/same")}),
+    )
+    .await;
+    assert!(!same.is_error, "{}", same.output);
+    let other = call(
+        &fetch,
+        json!({"url": format!("http://127.0.0.1:{port}/other")}),
+    )
+    .await;
+    assert!(other.is_error);
+    assert_eq!(
+        other.output,
+        format!(
+            "http://127.0.0.1:{port}/other redirected to http://localhost:{port}/page, on \
+             another host; fetch http://localhost:{port}/page to follow it"
+        )
     );
 }

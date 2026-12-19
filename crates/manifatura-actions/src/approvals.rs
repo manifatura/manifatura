@@ -275,12 +275,12 @@ pub enum ApprovalEvent {
 /// [`watch`](Self::watch) and answer it by id with [`answer`](Self::answer). Cheap to clone; one is usually shared by a runtime's sessions.
 ///
 /// ```no_run
-/// use manifatura_actions::{Action, Actions, Answer, ApprovalEvent, Approvals, call_scope};
+/// use manifatura_actions::{Action, Actions, Answer, ApprovalEvent, Approvals, MemoryJournal, call_scope};
 /// use manifatura_core::Runtime;
 ///
 /// let approvals = Approvals::new();
 /// let runtime = Runtime::builder()
-///     .runner(Actions::new())
+///     .runner(Actions::new(MemoryJournal::new()))
 ///     .hooks(approvals.ask_by(|a: &Action| a.name == "exec_command", call_scope))
 ///     .build();
 ///

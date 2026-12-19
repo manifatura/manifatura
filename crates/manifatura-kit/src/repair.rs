@@ -8,11 +8,10 @@ use serde_json::{Value, json};
 /// strings, and a bare value for a tool with one field.
 pub fn repair() -> Hooks {
     Hooks::new().on(|mut e: hook::ToolCall, cx| async move {
-        let tool = e.tool.clone().or_else(|| cx.tool(&e.call.name).cloned());
-        if let Some(tool) = tool {
+        if let Some(tool) = cx.tool(&e.call.name) {
             e.call.input = repair_input(std::mem::take(&mut e.call.input), tool.spec());
         }
-        hook::ToolDecision::Run(e)
+        e
     })
 }
 

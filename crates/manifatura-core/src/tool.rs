@@ -60,7 +60,7 @@ impl ToolResult {
 /// Why a tool call has no result of its tool's own. The model reads none of it: the agent's
 /// [`ToolResult`](crate::hook::ToolResult) hooks decide what it reads in its place, and a
 /// failure no hook answers reaches the model as an error result with no text.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ToolFailure {
@@ -75,7 +75,8 @@ pub enum ToolFailure {
         /// The parser's message, when there is one.
         error: Option<String>,
     },
-    /// A [`ToolCall`](crate::hook::ToolCall) hook denied the call.
+    /// Whatever runs the call refused it, such as a [`ToolRunner`](crate::ToolRunner) that
+    /// asks first.
     Denied {
         /// The reason the hook gave, as it gave it.
         reason: String,
@@ -633,15 +634,6 @@ impl ToolCx {
             std::sync::atomic::Ordering::Relaxed,
         );
         out
-    }
-
-    /// Asks the session's hooks whether `what` may happen
-    /// ([`hook::Authorize`](crate::hook::Authorize)), before the tool does it.
-    pub async fn authorize<T: Clone + Send + 'static>(
-        &self,
-        what: T,
-    ) -> crate::hook::Authorization {
-        self.run(crate::hook::Authorize(what)).await
     }
 
     /// Replaces the env, e.g. for calling a tool directly in tests.

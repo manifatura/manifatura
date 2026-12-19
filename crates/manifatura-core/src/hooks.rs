@@ -32,12 +32,10 @@ type HookFn<E> = Arc<dyn Fn(E, HookCx) -> BoxFuture<'static, <E as HookEvent>::O
 /// ```
 /// use manifatura_core::{Hooks, hook};
 ///
-/// fn no_shell() -> Hooks {
+/// fn log_calls() -> Hooks {
 ///     Hooks::new().on(|e: hook::ToolCall, _cx| async move {
-///         match e.call.name.as_str() {
-///             "exec_command" => hook::ToolDecision::Deny("no shell here".into()),
-///             _ => hook::ToolDecision::Run(e),
-///         }
+///         println!("calling {}", e.call.name);
+///         e
 ///     })
 /// }
 /// ```
@@ -208,20 +206,9 @@ impl std::fmt::Debug for HookCx {
 
 impl HookCx {
     /// Runs the hooks for `event` in this session, the session's and its agent's, and gives
-    /// their answer. For events the loop does not run itself, such as
-    /// [`hook::Authorize`](crate::hook::Authorize) or one an app defines.
+    /// their answer. For events the loop does not run itself, ones an app defines.
     pub async fn run<E: HookEvent>(&self, event: E) -> E::Out {
         self.shared.hooks.run(event, self).await
-    }
-
-    /// Asks the session's hooks whether `what` may happen ([`hook::Authorize`]).
-    ///
-    /// [`hook::Authorize`]: crate::hook::Authorize
-    pub async fn authorize<T: Clone + Send + 'static>(
-        &self,
-        what: T,
-    ) -> crate::hook::Authorization {
-        self.run(crate::hook::Authorize(what)).await
     }
 
     /// The session the hook runs in.

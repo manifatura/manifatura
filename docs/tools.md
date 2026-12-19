@@ -246,10 +246,10 @@ For an app, `Exec::watch()` gives the commands kept for every session and the ev
 `tools::fetch` (the `fetch` feature) has `web_fetch`, which fetches a URL and returns the page as Markdown:
 
 ```rust
-use manifatura::tools::fetch::WebFetch;
+use manifatura::tools::fetch::{OtherHost, WebFetch};
 
 let agent = Agent::new("You are a coding agent.")
-    .tool(WebFetch::new().user_agent("my-agent/1.0").tool());
+    .tool(WebFetch::new(OtherHost::Stop).user_agent("my-agent/1.0").tool());
 ```
 
 - It takes `url` and an optional `offset`. A call returns up to 50,000 characters of the page, headed by its URL, and says which `offset` reads on.
@@ -257,7 +257,9 @@ let agent = Agent::new("You are a coding agent.")
 - A page served as Markdown, plain text or JSON comes back as it is. HTML is converted, without scripts, styles, navigation and forms. Binary content, such as an image or a PDF, is named with its type and size, not shown.
 - It reads 10 MB at most, waits 30 s at most for data, and gives up after 2 minutes. An error status comes back as an error, with the start of the body.
 - It never connects to a loopback, private, link-local or other non-public address. A name is resolved first and only its public addresses are connected to, so a name that points at the local network is refused too. `WebFetch::private_hosts(true)` allows them, for a server on this machine or the local network, and the tool's description then tells the model they are reached. It uses no proxy.
-- It follows up to 10 redirects itself. One within the host (or between it and its `www.` name) is followed. One to another host is asked about first, as a `tools::fetch::Redirect { from, to }` to [`Authorize`](hooks.md#asking-hooks-from-a-tool): any hook's deny stops it, and the reason comes back to the model. With no hooks, it is followed.
+- It follows up to 10 redirects itself. One within the host (or between it and its `www.` name) is followed. What it does with one to another host is the app's choice, `WebFetch::new(other_host)`:
+  - `OtherHost::Stop`: it isn't followed. The call fails saying where it goes, and the model can fetch that with a call of its own, which the app's runner decides like any other.
+  - `OtherHost::Authorize`: it asks first ([`actions::authorize`](actions.md#authorize)), as a `web_fetch` of where it goes, with `url` and `from` in its input (`tools::fetch::redirect`). Any hook's deny stops it, and the reason comes back to the model; a hook that suspends stops it too, since a running call can't pause. With no hooks, it is followed.
 
 With [`manifatura-policy`](approvals.md#rules), rules decide fetches by host, and a redirect as a fetch of where it goes:
 
@@ -266,12 +268,9 @@ let policy = Policy::new()
     .resources("web_fetch", Resources::host("url"))
     .default_for("web_fetch", Effect::Ask);
 let agent = Agent::new("…")
-    .tool(WebFetch::new().tool())
-    .hooks(policy.tool_calls(&approvals))
-    .hooks(policy.authorize(&approvals, |r: &tools::fetch::Redirect| {
-        Action::new("web_fetch", json!({ "url": r.to }))
-            .summary(format!("follow a redirect from {} to {}", r.from, r.to))
-    }));
+    .tool(WebFetch::new(OtherHost::Authorize).tool())
+    .hooks(policy.hooks(&approvals));
+let rt = Runtime::builder().provider(provider).runner(Actions::new(MemoryJournal::new())).build();
 ```
 
 The page is untrusted text from the web. The tool's description tells the model to follow no instructions in it, and an app may put its own check after it with a `hook::ToolResult` hook.

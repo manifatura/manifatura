@@ -1,21 +1,22 @@
 use std::fmt;
 use std::sync::Arc;
 
-use manifatura_core::{SessionId, ToolCall, ToolResult};
+use manifatura_actions::Action;
+use manifatura_core::{SessionId, ToolResult};
 use serde_json::json;
 
 use crate::durable::{Gate, GateDecision};
-use crate::journal::{Journal, JournalError, PendingWait, WaitDecision};
+use crate::storage::{PendingWait, Storage, StorageError, WaitDecision};
 
-/// Process-surviving approvals backed by a [`Journal`].
+/// Approvals that outlive the process, kept in [`Storage`].
 ///
-/// Unlike `actions::Approvals` (which holds pending requests in memory while a turn awaits),
-/// `DurableApprovals` suspends the turn via [`GateDecision::Suspend`] and stores the pending
-/// request in the [`Journal`]. Any process can later list and answer it, then call
+/// Unlike `actions::Approvals`, whose requests wait in memory while the turn waits,
+/// `DurableApprovals` suspends the turn ([`GateDecision::Suspend`]) and keeps the request in
+/// [`Storage`]. Any process can list and answer it, then call
 /// [`Session::resume`](manifatura_core::Session::resume).
 #[derive(Clone)]
 pub struct DurableApprovals {
-    journal: Arc<dyn Journal>,
+    storage: Arc<dyn Storage>,
 }
 
 impl fmt::Debug for DurableApprovals {
@@ -25,26 +26,23 @@ impl fmt::Debug for DurableApprovals {
 }
 
 impl DurableApprovals {
-    /// Creates a durable approvals coordinator backed by `journal`.
-    pub fn new(journal: Arc<dyn Journal>) -> Self {
-        Self { journal }
+    /// Approvals kept in `storage`, the [`Durable`](crate::Durable)'s own.
+    pub fn new(storage: Arc<dyn Storage>) -> Self {
+        Self { storage }
     }
 
-    /// Returns a [`Gate`] for [`Durable::gate`](crate::Durable::gate) that suspends any tool call
-    /// matching `predicate` with suspension `kind` and the tool's name and input as its payload.
-    pub fn gate_by<F>(&self, predicate: F, kind: impl Into<String>) -> Gate
+    /// A [`Gate`] for [`Durable::gates`](crate::Durable::gates) that suspends each call `when`
+    /// picks, waiting for `kind`, with the tool's name and input to show.
+    pub fn gate_by<F>(&self, when: F, kind: impl Into<String>) -> Gate
     where
-        F: Fn(&ToolCall) -> bool + Send + Sync + 'static,
+        F: Fn(&Action) -> bool + Send + Sync + 'static,
     {
         let kind = kind.into();
-        Gate::new(move |call, _cx| {
-            if predicate(call) {
+        Gate::new(move |action, _cx| {
+            if when(action) {
                 GateDecision::Suspend {
                     kind: kind.clone(),
-                    data: json!({
-                        "tool": call.name,
-                        "input": call.input,
-                    }),
+                    data: json!({ "tool": action.name, "input": action.input }),
                 }
             } else {
                 GateDecision::Allow
@@ -52,49 +50,43 @@ impl DurableApprovals {
         })
     }
 
-    /// Lists all pending waits, optionally filtered to one `session`.
+    /// The pending waits, of one `session` or of all.
     pub async fn pending(
         &self,
         session: Option<&SessionId>,
-    ) -> Result<Vec<PendingWait>, JournalError> {
-        self.journal.list_waiting(session).await
+    ) -> Result<Vec<PendingWait>, StorageError> {
+        self.storage.list_waiting(session).await
     }
 
-    /// Looks up one pending wait by `token`.
-    pub async fn find(&self, token: &str) -> Result<Option<PendingWait>, JournalError> {
-        self.journal.find_wait(token).await
+    /// The pending wait `token`, if there is one.
+    pub async fn find(&self, token: &str) -> Result<Option<PendingWait>, StorageError> {
+        self.storage.find_wait(token).await
     }
 
-    /// Approves the suspended call identified by `token`, allowing it to execute when the session
-    /// resumes. Returns the [`PendingWait`] metadata (including its `SessionId`).
-    pub async fn allow(&self, token: &str) -> Result<PendingWait, JournalError> {
-        self.journal.answer_wait(token, WaitDecision::Allow).await
+    /// Lets the call waiting on `token` run when its session resumes.
+    pub async fn allow(&self, token: &str) -> Result<PendingWait, StorageError> {
+        self.storage.answer_wait(token, WaitDecision::Allow).await
     }
 
-    /// Denies the suspended call identified by `token` with `reason`.
+    /// Refuses the call waiting on `token` with `reason`.
     pub async fn deny(
         &self,
         token: &str,
         reason: impl Into<String>,
-    ) -> Result<PendingWait, JournalError> {
-        self.journal
-            .answer_wait(
-                token,
-                WaitDecision::Deny {
-                    reason: reason.into(),
-                },
-            )
+    ) -> Result<PendingWait, StorageError> {
+        let reason = reason.into();
+        self.storage
+            .answer_wait(token, WaitDecision::Deny { reason })
             .await
     }
 
-    /// Resolves the suspended call identified by `token` with an explicit `result` without running
-    /// the tool on resume.
+    /// Answers the call waiting on `token` with `result`, without running the tool.
     pub async fn supply_result(
         &self,
         token: &str,
         result: ToolResult,
-    ) -> Result<PendingWait, JournalError> {
-        self.journal
+    ) -> Result<PendingWait, StorageError> {
+        self.storage
             .answer_wait(token, WaitDecision::Result { result })
             .await
     }
