@@ -9,7 +9,7 @@
 //! | [`compaction::on_overflow`] | A `ModelError` hook: compacts once and retries |
 //! | [`compaction::auto`] | A `StepEnd` hook: compacts past a share of the window |
 //! | [`context`] | `AGENTS.md` files from the repository root down, a system prompt around them, and [`ContextFiles::nested`](context::ContextFiles::nested): those in directories reached later, as notes |
-//! | [`catalog`] | Deferred tools behind `find_tools` and `run_tool` |
+//! | [`catalog`], [`CatalogProvider`] | Deferred tools behind `find_tools` and `run_tool` |
 //! | [`repair`] | Coerces tool inputs to the schema |
 //! | [`retry`], [`Retry`] | A `ModelError` hook: retries rate limits, server and network failures, with backoff |
 //! | [`tool_failures`] | A `ToolResult` hook: words each failed call for the model |
@@ -22,8 +22,7 @@
 //! | [`tokens::Chars`] | A token [`Estimator`](manifatura_core::Estimator) that counts characters |
 //!
 //! Order matters where bundles change the same thing: add [`system_delta`] last, after every
-//! hook that changes the instructions or tools. [`catalog`] unwraps `run_tool` calls in a
-//! `ToolCall` hook, so the hooks that authorize calls see the real tool wherever it is added.
+//! hook that changes the instructions or tools.
 //!
 //! ```
 //! use manifatura_core::Agent;
@@ -51,7 +50,7 @@ pub mod task;
 pub mod title;
 pub mod tokens;
 
-pub use catalog::{CALL_TOOL, SEARCH_TOOL, catalog, catalog_with, unwrap_call};
+pub use catalog::{CALL_TOOL, CatalogProvider, SEARCH_TOOL, catalog, catalog_with};
 pub use compaction::Summarizer;
 pub use failures::tool_failures;
 pub use generate::{GenerateError, Generated, generate_json, generate_object, generate_text};

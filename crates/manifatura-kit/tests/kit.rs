@@ -393,7 +393,7 @@ async fn catalog_searches_and_unwraps_calls_so_approvals_see_the_real_tool() {
         .call(kit::CALL_TOOL, json!({ "name": kit::CALL_TOOL }))
         .text("filed");
     let rt = Runtime::builder()
-        .provider(p.clone())
+        .provider(kit::CatalogProvider::new(p.clone()))
         .runner(Actions::new(MemoryJournal::new()))
         .build();
     rt.session(&agent, SessionId::new())
@@ -413,6 +413,85 @@ async fn catalog_searches_and_unwraps_calls_so_approvals_see_the_real_tool() {
     assert_eq!(r[1], (false, r#"github__create_issue: {"x":"bug"}"#.into()));
     assert!(r[2].0 && r[2].1.contains("cannot run"));
     assert_eq!(*asked.lock().unwrap(), ["github__create_issue"]);
+    // The model is sent the call as it made it; the session keeps the real one.
+    let sent: Vec<(String, serde_json::Value)> = reqs
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|c| match c {
+            Content::ToolCall { name, input, .. } => Some((name.clone(), input.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent[1],
+        (
+            kit::CALL_TOOL.to_string(),
+            json!({ "name": "github__create_issue", "input": { "x": "bug" } })
+        )
+    );
+}
+
+#[tokio::test]
+async fn the_catalog_provider_names_the_real_tool_in_events_and_the_session() {
+    let agent = Agent::new("x")
+        .tool(echo("github__create_issue").with_deferred(true))
+        .hooks(kit::catalog());
+    let p = ScriptedProvider::new()
+        .call(
+            kit::CALL_TOOL,
+            json!({ "name": "github__create_issue", "input": { "x": "bug" } }),
+        )
+        .text("filed");
+    let rt = Runtime::builder()
+        .provider(kit::CatalogProvider::new(p.clone()))
+        .build();
+    let s = rt.session(&agent, SessionId::new());
+    let mut turn = s.prompt("file a bug").await.unwrap();
+    let mut started = Vec::new();
+    while let Some(event) = turn.next_event().await {
+        if let Event::ActionStarted { name, input, .. } = event {
+            started.push((name, input));
+        }
+    }
+    turn.wait().await.unwrap();
+    assert_eq!(
+        started,
+        [("github__create_issue".to_string(), json!({ "x": "bug" }))]
+    );
+    let history = s.history().await.unwrap();
+    assert!(
+        history
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(|c| matches!(c, Content::ToolCall { name, .. } if name == "github__create_issue"))
+    );
+}
+
+#[tokio::test]
+async fn the_catalog_without_its_provider_stops_the_turn() {
+    let agent = Agent::new("x")
+        .tool(echo("github__create_issue").with_deferred(true))
+        .hooks(kit::catalog());
+    let p = ScriptedProvider::new()
+        .call(
+            kit::CALL_TOOL,
+            json!({ "name": "github__create_issue", "input": {} }),
+        )
+        .text("filed");
+    let err = runtime(&p)
+        .session(&agent, SessionId::new())
+        .prompt("go")
+        .await
+        .unwrap()
+        .wait()
+        .await;
+    assert!(
+        matches!(&err, Err(Error::Stopped(s)) if s.kind == "no_catalog_provider"),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]

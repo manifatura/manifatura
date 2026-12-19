@@ -1,14 +1,23 @@
 //! The deferred catalog (eve): tools flagged `deferred` stay out of the prompt (the core never
 //! offers them). The model finds them with `find_tools` (BM25 over name, description and input
-//! fields) and runs them with `run_tool`, which a `ToolCall` hook unwraps into a call of the
-//! real tool, so later hooks, approvals and events see the real name.
+//! fields) and runs them with `run_tool`.
+//!
+//! `run_tool` exists only between the loop and the model: [`CatalogProvider`] turns a
+//! `run_tool` call in the model's reply into a call of the real tool before the loop sees it,
+//! and the real call back into `run_tool` when it sends the conversation. Every hook, the
+//! runner, events and the session see the real tool, and the tools the model is offered never
+//! change, so the provider's prompt cache holds.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use futures_util::stream::{self, BoxStream};
 use manifatura_core::{
-    Hooks, Tool, ToolCall, ToolCx, ToolHandler, ToolOutcome, ToolResult, ToolSpec, hook,
+    Abort, Content, Hooks, ModelInfo, ModelRequest, Provider, ProviderError, Role, StreamEvent,
+    Tool, ToolCall, ToolCx, ToolHandler, ToolOutcome, ToolResult, ToolSpec, hook,
 };
 use serde_json::{Value, json};
 
@@ -19,8 +28,10 @@ pub const CALL_TOOL: &str = "run_tool";
 
 const RESULTS: usize = 5;
 
-/// Offers `find_tools` and `run_tool` whenever a step has deferred tools, and turns `run_tool`
-/// into a call of the tool it names. Adding it twice does no harm.
+/// Offers `find_tools` and `run_tool` whenever a step has deferred tools. Adding it twice does
+/// no harm. The runtime's provider must be a [`CatalogProvider`], which turns `run_tool` into a
+/// call of the tool it names: a reply with a `run_tool` call it would have turned stops the
+/// turn as `Error::Stopped` with kind `"no_catalog_provider"`.
 pub fn catalog() -> Hooks {
     catalog_with(|_| None)
 }
@@ -64,15 +75,133 @@ pub fn catalog_with(describe: impl Fn(&str) -> Option<String> + Send + Sync + 's
                 e
             }
         })
-        .on(|mut e: hook::ToolCall, _cx| async move {
-            // A call that can't be unwrapped stays `run_tool`, whose handler says why.
-            if e.call.name == CALL_TOOL
-                && let Ok(call) = unwrap_call(&e.call)
-            {
-                e.call = call;
+        .on(|e: hook::Response, cx| {
+            // A `CatalogProvider` leaves only calls it can't unwrap, which `run_tool` answers.
+            let wrapped = e.message.content.iter().find_map(|c| match c {
+                Content::ToolCall { id, name, input } if name == CALL_TOOL => {
+                    let call = ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: input.clone(),
+                    };
+                    unwrap_call(&call).ok().map(|_| call.id)
+                }
+                _ => None,
+            });
+            if let Some(call) = wrapped {
+                cx.stop("no_catalog_provider", json!({ "call": call }));
             }
-            e
+            async move { e }
         })
+}
+
+/// The provider side of [`catalog`]: wraps the runtime's provider so `run_tool` exists only
+/// between the loop and the model.
+///
+/// When a request offers `run_tool`:
+///
+/// - each call in the conversation of a tool the request doesn't offer, such as a deferred
+///   one, is sent as the `run_tool` call it was;
+/// - each `run_tool` call in the reply becomes a call of the tool it names, with the same id,
+///   before the loop sees it ([`ToolCallStarted`](StreamEvent::ToolCallStarted) names that
+///   tool, sent with the reply). A call it can't unwrap stays `run_tool`, whose result says why.
+///
+/// ```no_run
+/// # fn demo(provider: impl manifatura_core::Provider + 'static) {
+/// use manifatura_core::{Agent, Runtime};
+/// use manifatura_kit as kit;
+///
+/// let rt = Runtime::builder()
+///     .provider(kit::CatalogProvider::new(provider))
+///     .hooks(kit::catalog())
+///     .build();
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct CatalogProvider(Arc<dyn Provider>);
+
+impl std::fmt::Debug for CatalogProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogProvider").finish_non_exhaustive()
+    }
+}
+
+impl CatalogProvider {
+    /// Wraps `inner`.
+    pub fn new(inner: impl Provider + 'static) -> Self {
+        Self(Arc::new(inner))
+    }
+}
+
+impl Provider for CatalogProvider {
+    fn stream(&self, mut req: ModelRequest, abort: Abort) -> BoxStream<'static, StreamEvent> {
+        if !req.tools.iter().any(|t| t.name == CALL_TOOL) {
+            return self.0.stream(req, abort);
+        }
+        let offered: HashSet<String> = req.tools.iter().map(|t| t.name.clone()).collect();
+        for message in req
+            .messages
+            .iter_mut()
+            .filter(|m| m.role == Role::Assistant)
+        {
+            for content in &mut message.content {
+                if let Content::ToolCall { name, input, .. } = content
+                    && !offered.contains(name.as_str())
+                {
+                    *input = json!({ "name": name, "input": std::mem::take(input) });
+                    *name = CALL_TOOL.to_string();
+                }
+            }
+        }
+        self.0
+            .stream(req, abort)
+            .flat_map(|event| {
+                stream::iter(match event {
+                    // Named once the call's input says which tool it runs.
+                    StreamEvent::ToolCallStarted { name, .. } if name == CALL_TOOL => vec![],
+                    StreamEvent::Done(mut response) => {
+                        let mut events = Vec::new();
+                        for content in &mut response.message.content {
+                            let Content::ToolCall { id, name, input } = content else {
+                                continue;
+                            };
+                            if name != CALL_TOOL {
+                                continue;
+                            }
+                            let call = ToolCall {
+                                id: id.clone(),
+                                name: name.clone(),
+                                input: input.clone(),
+                            };
+                            if let Ok(real) = unwrap_call(&call) {
+                                *name = real.name;
+                                *input = real.input;
+                            }
+                            events.push(StreamEvent::ToolCallStarted {
+                                id: id.clone(),
+                                name: name.clone(),
+                            });
+                        }
+                        events.push(StreamEvent::Done(response));
+                        events
+                    }
+                    other => vec![other],
+                })
+            })
+            .boxed()
+    }
+
+    fn default_model(&self) -> Option<String> {
+        self.0.default_model()
+    }
+
+    fn model_info(&self, model: &str) -> Option<ModelInfo> {
+        self.0.model_info(model)
+    }
+
+    fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, ProviderError>> {
+        self.0.models()
+    }
 }
 
 /// `find_tools` and `run_tool` for these deferred tools, with each namespace's description.
@@ -139,7 +268,7 @@ fn tools(deferred: &[&Tool], described: &[(String, Option<String>)]) -> Vec<Tool
 }
 
 /// The call `run_tool` stands for, keeping the original call id.
-pub fn unwrap_call(call: &ToolCall) -> Result<ToolCall, String> {
+fn unwrap_call(call: &ToolCall) -> Result<ToolCall, String> {
     let name = call.input["name"]
         .as_str()
         .ok_or_else(|| format!("{CALL_TOOL} needs a `name`"))?;
@@ -187,9 +316,8 @@ impl ToolHandler for Unwrapped {
         };
         Ok(ToolResult::error(match unwrap_call(&call) {
             Err(msg) => msg,
-            Ok(_) => {
-                format!("{CALL_TOOL} is handled by the catalog's ToolCall hook, which did not run")
-            }
+            // The turn stops (`no_catalog_provider`) before the model reads this.
+            Ok(_) => format!("{CALL_TOOL} needs kit's CatalogProvider"),
         }))
     }
 }

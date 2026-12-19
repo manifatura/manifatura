@@ -768,7 +768,7 @@ async fn a_hidden_deferred_tool_is_left_out_of_the_catalog_and_cannot_be_run() {
         .hooks(policy.hide_denied())
         .hooks(manifatura_kit::catalog());
     let rt = Runtime::builder()
-        .provider(p.clone())
+        .provider(manifatura_kit::CatalogProvider::new(p.clone()))
         .model("m")
         .runner(Actions::new(MemoryJournal::new()))
         .build();

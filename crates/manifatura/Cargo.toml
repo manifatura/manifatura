@@ -65,4 +65,4 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 # The bundles of `manifatura-actions` composed through the facade, as an app composes them.
 [[test]]
 name = "composition"
-required-features = ["durable", "policy", "testing"]
+required-features = ["durable", "kit", "policy", "testing"]

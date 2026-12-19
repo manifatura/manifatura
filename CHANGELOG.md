@@ -65,7 +65,8 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 - Removed `approve`, `approve_when`, `approve_by`, `Approvals`, `Action`, `Answer`, `ApprovalEvent`, `Request`, `approval_key`, `call_scope`, `record`, `tool_alias`, `tool_matches` and `name_matches`: they are in `manifatura-actions`, with `approve*` renamed `ask*`.
 
-- `catalog` and `repair` are transforms: a `run_tool` call that can't be unwrapped stays `run_tool`, whose handler says why.
+- `run_tool` moves out of the hook chain into `CatalogProvider`, which wraps the runtime's provider: it turns the model's `run_tool` calls into calls of the real tool before the loop sees them and sends them back as `run_tool`. Every hook sees the real tool wherever `catalog` is registered, and the tools offered stay the same, so the prompt cache holds. `catalog` no longer has a `ToolCall` hook; without `CatalogProvider` a `run_tool` call stops the turn (`no_catalog_provider`). Removed `unwrap_call`. Breaking.
+- `repair` is a transform: it returns the call with its input repaired.
 
 #### Changes
 

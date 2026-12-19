@@ -156,14 +156,14 @@ fn audit() -> Hooks {
 
 | Bundle | What it does |
 | --- | --- |
-| `kit::catalog()` | Deferred tools behind `find_tools` and `run_tool` (see [tools](tools.md)). |
+| `kit::catalog()` | Deferred tools behind `find_tools` and `run_tool`, with `kit::CatalogProvider` (see [tools](tools.md)). |
 | `kit::repair()` | Fixes inputs small models get wrong: `"30"` for a number, objects sent as JSON strings, a bare value for a one-field tool. |
 | `kit::retry()`, `kit::Retry` | Retries model calls that failed on a rate limit, the provider's side or the network, with backoff (see [models](models.md)). |
 | `kit::max_steps(n)`, `kit::MaxSteps` | Ends a turn that makes more than `n` model calls since the last prompt or steer, as `Error::Stopped` with kind `"max_steps"`. Core has no limit of its own. |
 | `kit::compaction::on_overflow(c)`, `auto(t, c)`, `drop_old_results()`, `trim_results(n, chars)` | Compaction on overflow, past a threshold, older turns' tool results left out, and shorter old tool results (see [sessions](sessions.md)). |
 | `kit::system_delta()` | Keeps the first system prompt and sends later changes as notes (see [system prompts](system-prompts.md)). |
 
-Order matters where bundles change the same thing: add `system_delta` last. `catalog` unwraps `run_tool` calls in a `ToolCall` hook, so the hooks that authorize calls see the real tool wherever it is added.
+Order matters where bundles change the same thing: add `system_delta` last.
 
 Asking someone before a call lives in `manifatura-actions` (the `actions` feature), with `actions::Actions`, the tool runner that asks its `Authorize` hooks about each call as it will run:
 
