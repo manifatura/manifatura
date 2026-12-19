@@ -1,7 +1,8 @@
 use std::sync::{Arc, Mutex};
 
+use manifatura_actions::{self as actions, Actions, Answer};
 use manifatura_core::*;
-use manifatura_kit::{self as kit, Answer, compaction};
+use manifatura_kit::{self as kit, compaction};
 use manifatura_testing::{ScriptedProvider, reply};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -362,146 +363,6 @@ async fn two_hundred_turns_stay_within_the_window_with_auto() {
     assert!(biggest / 3 < WINDOW as usize, "{biggest} bytes");
 }
 
-// --- Approvals ----------------------------------------------------------------------------
-
-/// The agent's own words for a denial: the reason, as given.
-fn word_denials() -> Hooks {
-    Hooks::new().on(|mut e: hook::ToolResult, _cx| async move {
-        if let Err(ToolFailure::Denied { reason }) = &e.result {
-            e.result = Ok(ToolResult::error(reason.clone()));
-        }
-        e
-    })
-}
-
-#[tokio::test]
-async fn approve_asks_only_for_named_tools_and_remembers_always() {
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let a2 = asked.clone();
-    let answers = Arc::new(Mutex::new(vec![
-        Answer::AllowAlways,
-        Answer::Deny(Some("not that".into())),
-        Answer::Allow,
-    ]));
-    let agent = Agent::new("x")
-        .tools([echo("free"), echo("guarded"), echo("other")])
-        .hooks(kit::approve(["guarded", "other"], move |call: ToolCall| {
-            let (a2, answers) = (a2.clone(), answers.clone());
-            async move {
-                a2.lock().unwrap().push(call.name.clone());
-                answers.lock().unwrap().remove(0)
-            }
-        }))
-        .hooks(word_denials());
-    let p = ScriptedProvider::new()
-        .calls(&[
-            ("free", json!({})),
-            ("guarded", json!({})),
-            ("guarded", json!({})),
-            ("other", json!({})),
-        ])
-        .call("other", json!({}))
-        .text("ok");
-    let rt = runtime(&p);
-    let s = rt.session(&agent, SessionId::new());
-    s.prompt("go").await.unwrap().wait().await.unwrap();
-    // `guarded` was asked once (always), `other` twice.
-    assert_eq!(*asked.lock().unwrap(), ["guarded", "other", "other"]);
-    let r = results(&p.requests()[1]);
-    assert!(!r[0].0 && !r[1].0 && !r[2].0);
-    // The person's reason reaches the agent's hook as they gave it.
-    assert_eq!(r[3], (true, "not that".into()));
-    assert!(!results(&p.requests()[2]).last().unwrap().0);
-    assert_eq!(
-        s.state::<bool>(&kit::approval_key("guarded"))
-            .await
-            .unwrap(),
-        Some(true)
-    );
-}
-
-#[tokio::test]
-async fn always_covers_only_the_scope_it_was_given() {
-    // Two hooks on one tool: any `guarded` call is asked about per tool, and dangerous ones
-    // again, per exact call. "Always" in the first must not answer for the second.
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let asker = |hook: &'static str, asked: Arc<Mutex<Vec<String>>>| {
-        move |call: ToolCall| {
-            let asked = asked.clone();
-            async move {
-                asked
-                    .lock()
-                    .unwrap()
-                    .push(format!("{hook} {}", call.input["cmd"]));
-                Answer::AllowAlways
-            }
-        }
-    };
-    let agent = Agent::new("x")
-        .tool(echo("guarded"))
-        .hooks(kit::approve(["guarded"], asker("tool", asked.clone())))
-        .hooks(kit::approve_when(
-            |c: &ToolCall| c.input["cmd"].as_str().is_some_and(|c| c.starts_with("rm")),
-            asker("call", asked.clone()),
-        ));
-    let p = ScriptedProvider::new()
-        .calls(&[
-            ("guarded", json!({"cmd": "ls"})),
-            ("guarded", json!({"cmd": "rm a"})),
-            ("guarded", json!({"cmd": "rm a"})),
-            ("guarded", json!({"cmd": "rm b"})),
-        ])
-        .text("ok");
-    let rt = runtime(&p);
-    let s = rt.session(&agent, SessionId::new());
-    s.prompt("go").await.unwrap().wait().await.unwrap();
-    assert_eq!(
-        *asked.lock().unwrap(),
-        ["tool \"ls\"", "call \"rm a\"", "call \"rm b\""]
-    );
-    let scope = kit::call_scope(&ToolCall {
-        id: "c".into(),
-        name: "guarded".into(),
-        input: json!({"cmd": "rm a"}),
-    });
-    assert_eq!(scope, r#"guarded {"cmd":"rm a"}"#);
-    assert_eq!(
-        s.state::<bool>(&kit::approval_key(&scope)).await.unwrap(),
-        Some(true)
-    );
-}
-
-#[tokio::test]
-async fn an_abort_while_waiting_for_approval_denies_the_call() {
-    let waiting = Arc::new(tokio::sync::Notify::new());
-    let w2 = waiting.clone();
-    let agent = Agent::new("x")
-        .tool(echo("guarded"))
-        .hooks(kit::approve_when(
-            |c: &ToolCall| c.name == "guarded",
-            move |_| {
-                let w2 = w2.clone();
-                async move {
-                    w2.notify_one();
-                    std::future::pending::<Answer>().await
-                }
-            },
-        ))
-        .hooks(word_denials());
-    let p = ScriptedProvider::new().call("guarded", json!({})).text("x");
-    let rt = runtime(&p);
-    let s = rt.session(&agent, SessionId::new());
-    let turn = s.prompt("go").await.unwrap();
-    waiting.notified().await;
-    turn.abort();
-    assert!(matches!(turn.wait().await, Err(Error::Aborted)));
-    let h = s.history().await.unwrap();
-    match &h.last().unwrap().content[0] {
-        Content::ToolResult { output, .. } => assert!(output.contains("aborted while waiting")),
-        c => panic!("{c:?}"),
-    }
-}
-
 // --- Catalog ------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -513,12 +374,12 @@ async fn catalog_searches_and_unwraps_calls_so_approvals_see_the_real_tool() {
         .tool(echo("calendar__add_event").with_deferred(true))
         .tool(echo("shown"))
         .hooks(kit::catalog())
-        .hooks(kit::approve(
+        .hooks(actions::ask(
             ["github__create_issue"],
-            move |c: ToolCall| {
+            move |a: actions::Action| {
                 let a2 = a2.clone();
                 async move {
-                    a2.lock().unwrap().push(c.name);
+                    a2.lock().unwrap().push(a.name);
                     Answer::Allow
                 }
             },
@@ -531,7 +392,10 @@ async fn catalog_searches_and_unwraps_calls_so_approvals_see_the_real_tool() {
         )
         .call(kit::CALL_TOOL, json!({ "name": kit::CALL_TOOL }))
         .text("filed");
-    let rt = runtime(&p);
+    let rt = Runtime::builder()
+        .provider(p.clone())
+        .runner(Actions::new())
+        .build();
     rt.session(&agent, SessionId::new())
         .prompt("file a bug")
         .await

@@ -3,7 +3,7 @@
 //! commands a shell line runs, the path a tool edits, the host a fetch connects to.
 //!
 //! ```no_run
-//! use manifatura_kit::Approvals;
+//! use manifatura_actions::Approvals;
 //! use manifatura_policy::{Effect, Policy, Resources, Rules};
 //!
 //! let rules: Rules = serde_json::from_str(r#"{
@@ -58,9 +58,9 @@ pub mod shell;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
+pub use manifatura_actions::Action;
+use manifatura_actions::{Answer, Approvals, Request, approval_key, name_matches, record};
 use manifatura_core::{HookCx, Hooks, SessionId, Tool, hook};
-pub use manifatura_kit::Action;
-use manifatura_kit::{Answer, Approvals, Request, approval_key, name_matches, record};
 pub use resources::Resources;
 use serde::{Deserialize, Serialize};
 
@@ -452,7 +452,7 @@ impl Default for Policy {
 impl Policy {
     /// No rules; every action asks. `exec_command`'s resources are the commands of its `cmd`
     /// ([`Resources::shell`]), and a tool from an MCP server goes by `mcp__<server>__<tool>`
-    /// too ([`manifatura_kit::tool_alias`]).
+    /// too ([`manifatura_actions::tool_alias`]).
     pub fn new() -> Self {
         Self(Arc::new(RwLock::new(Inner {
             entries: Vec::new(),
@@ -464,7 +464,7 @@ impl Policy {
             places: Vec::new(),
             grant_whole: None,
             on_grant: None,
-            alias: Arc::new(manifatura_kit::tool_alias),
+            alias: Arc::new(manifatura_actions::tool_alias),
             session_tree: None,
             always: Arc::default(),
         })))
@@ -582,7 +582,7 @@ impl Policy {
     }
 
     /// Gives the other name rules may use for a tool, in place of
-    /// [`manifatura_kit::tool_alias`]. The hooks ([`tool_calls`](Self::tool_calls),
+    /// [`manifatura_actions::tool_alias`]. The hooks ([`tool_calls`](Self::tool_calls),
     /// [`hide_denied`](Self::hide_denied)) both use it.
     pub fn tool_alias(
         self,
@@ -856,7 +856,7 @@ impl Policy {
     ///
     /// ```no_run
     /// # use manifatura_core::Agent;
-    /// # use manifatura_kit::Approvals;
+    /// # use manifatura_actions::Approvals;
     /// use manifatura_policy::{Action, Policy, Resources};
     ///
     /// #[derive(Clone)]

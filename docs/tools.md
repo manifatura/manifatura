@@ -234,7 +234,7 @@ let exec = Exec::new().escalation(true);
 let agent = Agent::new("…")
     .tools(exec.tools())
     .hooks(exec.hooks())
-    .hooks(kit::approve_when(|call| tools::exec::is_escalation(&call.name, &call.input), ask_the_user));
+    .hooks(actions::ask_when(|a| tools::exec::is_escalation(&a.name, &a.input), ask_the_user));
 ```
 
 A sandboxed command that fails the way a sandbox makes commands fail ("Operation not permitted", no route to a host) ends with a hint saying how to ask.

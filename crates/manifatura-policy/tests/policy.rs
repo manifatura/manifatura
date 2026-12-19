@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 
+use manifatura_actions::{Answer, ApprovalEvent, Approvals};
 use manifatura_core::{
     Agent, Content, Role, Runtime, SessionId, Tool, ToolCall, ToolFailure, ToolResult, hook,
 };
-use manifatura_kit::{Answer, ApprovalEvent, Approvals};
 use manifatura_policy::{Action, Context, Effect, Entry, Policy, Rule, Rules};
 use manifatura_testing::ScriptedProvider;
 use serde_json::{Value, json};
@@ -270,7 +270,7 @@ async fn run_as(
 fn answer_with(
     approvals: &Approvals,
     answers: Vec<Answer>,
-) -> Arc<Mutex<Vec<manifatura_kit::Request>>> {
+) -> Arc<Mutex<Vec<manifatura_actions::Request>>> {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let (a, seen, mut events) = (approvals.clone(), asked.clone(), approvals.subscribe());
     tokio::spawn(async move {

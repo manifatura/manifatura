@@ -472,7 +472,7 @@ async fn wrap_replays_before_policy_and_defers_started_until_after_policy() {
                        policy_prompts: Arc<AtomicUsize>,
                        allow_exec: Arc<std::sync::atomic::AtomicBool>| {
         let durable = Durable::new(journal);
-        // Simulate an interactive policy / kit::Approvals hook.
+        // Simulate an interactive policy / actions::Approvals hook.
         let policy_hooks = Hooks::new().on(move |e: hook::ToolCall, _cx| {
             let policy_prompts = policy_prompts.clone();
             let allow_exec = allow_exec.clone();

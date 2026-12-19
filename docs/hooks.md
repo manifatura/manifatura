@@ -187,10 +187,6 @@ fn audit() -> Hooks {
 
 | Bundle | What it does |
 | --- | --- |
-| `kit::approve(tools, ask)` | Asks before calls of the named tools. "Always" allows the tool for the session. |
-| `kit::approve_when(check, ask)` | Asks before calls `check` picks out, such as dangerous commands. "Always" allows only the same call again. |
-| `kit::approve_by(check, scope, ask)` | The same, with "always" covering whatever `scope` says: a tool, a command, a server. |
-| `kit::Approvals::approve_by(check, scope)` | The same, asking through pending requests any client can answer (see [approvals](approvals.md)). |
 | `kit::catalog()` | Deferred tools behind `find_tools` and `run_tool` (see [tools](tools.md)). |
 | `kit::repair()` | Fixes inputs small models get wrong: `"30"` for a number, objects sent as JSON strings, a bare value for a one-field tool. |
 | `kit::retry()`, `kit::Retry` | Retries model calls that failed on a rate limit, the provider's side or the network, with backoff (see [models](models.md)). |
@@ -198,7 +194,18 @@ fn audit() -> Hooks {
 | `kit::compaction::on_overflow(c)`, `auto(t, c)`, `drop_old_results()`, `trim_results(n, chars)` | Compaction on overflow, past a threshold, older turns' tool results left out, and shorter old tool results (see [sessions](sessions.md)). |
 | `kit::system_delta()` | Keeps the first system prompt and sends later changes as notes (see [system prompts](system-prompts.md)). |
 
-Order matters where bundles look at the same calls. Add `catalog` before bundles that look at tool names, so they see the real tool rather than `run_tool`, and `system_delta` last.
+Order matters where bundles change the same thing: add `system_delta` last. `catalog` unwraps `run_tool` calls in a `ToolCall` hook, so the hooks that authorize calls see the real tool wherever it is added.
+
+Asking someone before a call lives in `manifatura-actions` (the `actions` feature), with `actions::Actions`, the tool runner that asks its `Authorize` hooks about each call as it will run:
+
+| Bundle | What it does |
+| --- | --- |
+| `actions::ask(names, ask)` | Asks before calls of the named tools. "Always" allows the tool for the session. |
+| `actions::ask_when(check, ask)` | Asks before calls `check` picks out, such as dangerous commands. "Always" allows only the same call again. |
+| `actions::ask_by(check, scope, ask)` | The same, with "always" covering whatever `scope` says: a tool, a command, a server. |
+| `actions::Approvals::ask_by(check, scope)` | The same, asking through pending requests any client can answer (see [approvals](approvals.md)). |
+
+Each brings `actions::required()`, which stops a turn whose runner isn't `Actions`, and continues a batch `Actions` suspended in this process when the session resumes.
 
 ## Recipes
 
@@ -207,20 +214,21 @@ Order matters where bundles look at the same calls. Add `catalog` before bundles
 `ask` is your UI. While it waits, an aborted turn denies the call.
 
 ```rust
-use manifatura::{ToolCall, kit};
+use manifatura::actions::{self, Action, Actions, Answer};
 
 let agent = Agent::new("…")
     .tools(tools::file_tools())
-    .hooks(kit::approve(["apply_patch"], |call: ToolCall| async move {
-        match my_ui::confirm(&call.name, &call.input).await {
-            my_ui::Choice::Yes => kit::Answer::Allow,
-            my_ui::Choice::Always => kit::Answer::AllowAlways,
-            my_ui::Choice::No(reason) => kit::Answer::Deny(reason),
+    .hooks(actions::ask(["apply_patch"], |action: Action| async move {
+        match my_ui::confirm(&action.name, &action.input).await {
+            my_ui::Choice::Yes => Answer::Allow,
+            my_ui::Choice::Always => Answer::AllowAlways,
+            my_ui::Choice::No(reason) => Answer::Deny(reason),
         }
     }));
+let rt = Runtime::builder().provider(provider).runner(Actions::new()).build();
 ```
 
-For questions answered somewhere other than where the hook runs (a web page, another person, a client that reconnects), use `kit::Approvals`, and for rules about which tools and commands may run, `manifatura-policy`: see [approvals](approvals.md).
+For questions answered somewhere other than where the hook runs (a web page, another person, a client that reconnects), use `actions::Approvals`, and for rules about which tools and commands may run, `manifatura-policy`: see [approvals](approvals.md).
 
 ### A tool that appears when it is needed
 

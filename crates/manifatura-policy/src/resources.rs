@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use manifatura_kit::Action;
+use manifatura_actions::Action;
 
 use crate::shell;
 

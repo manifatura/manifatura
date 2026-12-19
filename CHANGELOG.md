@@ -10,6 +10,15 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 ### manifatura
 
 - New features: `durable`, `providers-vertex`, `providers-gemini`, and `auth-google` (off by default).
+- New feature `actions` (default), `manifatura::actions`; `policy` enables it instead of `kit`.
+
+### manifatura-actions
+
+- New: what an agent does, who may allow it, and what it did. `Authorize`, the hook event asking whether an `Action` may happen (`Authorization::Allow`, `Deny` or `Suspend`; every hook must allow), and `authorize(&cx, action)` for what a tool finds while it runs.
+- `Actions`, a `ToolRunner` that replays a call from its `Journal`, asks the `Authorize` hooks about it as it will run, marks it started, runs it and records it, always in that order; it keeps a `MemoryJournal` unless given another, and suspends a call rather than run it unrecorded.
+- `required()`, the hooks every bundle relying on `Actions` brings: a turn whose runner isn't `Actions` stops (`no_actions_runner`), and a batch `Actions` suspended in this process continues when the session resumes.
+- `ask`, `ask_when`, `ask_by` and `Approvals::ask_by`, `Authorize` hooks that ask someone, formerly `kit::approve`, `approve_when`, `approve_by` and `Approvals::approve_by`; `scope` and `when` functions take an `Action`.
+- Moved from `manifatura-kit`: `Action`, `Answer`, `ApprovalEvent`, `Approvals`, `Request`, `approval_key`, `call_scope`, `record`, `tool_alias`, `tool_matches` and `name_matches`.
 
 ### manifatura-auth
 
@@ -45,6 +54,12 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura-kit
 
+#### Breaking
+
+- Removed `approve`, `approve_when`, `approve_by`, `Approvals`, `Action`, `Answer`, `ApprovalEvent`, `Request`, `approval_key`, `call_scope`, `record`, `tool_alias`, `tool_matches` and `name_matches`: they are in `manifatura-actions`, with `approve*` renamed `ask*`.
+
+#### Changes
+
 - Added `generate` (`generate_text`, `generate_json`, `generate_object<T>`, `Generated<T>`, `GenerateError`) for single-shot, non-loop structured generation on any `Provider`.
 
 ### manifatura-mcp
@@ -53,6 +68,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura-policy
 
+- `Action` and the approvals it asks through come from `manifatura-actions`; it no longer depends on `manifatura-kit`.
 - `Resources::shell` no longer auto-allows commands that redirect output to a file (`>`, `>>`, `&>`, `>|`), while still allowing fd duplication (`2>&1`) and `/dev/null` redirections.
 - Glob matching runs in polynomial time instead of backtracking exponentially on repeated wildcards.
 
@@ -77,6 +93,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 ### manifatura-testing
 
 - Added `RunnerChecks`, which checks a `ToolRunner` against the trait's contract.
+- Added `JournalChecks`, behind the `actions` feature, which checks a `manifatura_actions::Journal` against the trait's contract.
 
 ## 0.12.0
 

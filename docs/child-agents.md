@@ -78,7 +78,7 @@ tools.push(Task::new([reviewer, researcher, worker]).tool());
 The function gets the calling session's agent as the session runs it at that moment: its instructions, its tools (servers connected since included), its hooks and its env, on the model and effort the session uses now, including a change made with `Session::set_model` or `set_reasoning`. What it returns is the child, named after the subagent. So the child takes what the function starts from:
 
 - **Without `agent`** it runs the parent's own agent, a fork. Its requests start with the same system prompt and tool declarations as the parent's, so a provider that caches processed prompts serves the child from the parent's cache. The brief tells it its role; it goes before the task in the child's first message.
-- **Starting from `parent`** keeps the parent's env and hooks (approvals and all), and changes what the child needs with `Agent`'s own builders: `with_instructions`, `model`, `reasoning`, `hooks`, `without_tool`, or `keep_tools`, which keeps the tools some pattern names. A pattern names a tool by the name the model calls it or, for a tool from an MCP server, as `mcp__<server>__<tool>`, with `*` matching any run of characters (`kit::tool_matches`). A tool left out is never offered to the child, not refused when called.
+- **Starting from `parent`** keeps the parent's env and hooks (approvals and all), and changes what the child needs with `Agent`'s own builders: `with_instructions`, `model`, `reasoning`, `hooks`, `without_tool`, or `keep_tools`, which keeps the tools some pattern names. A pattern names a tool by the name the model calls it or, for a tool from an MCP server, as `mcp__<server>__<tool>`, with `*` matching any run of characters (`actions::tool_matches`). A tool left out is never offered to the child, not refused when called.
 - **Ignoring it** (`move |_| agent.clone()`) runs an agent of its own, in its own env, or the parent's when it sets none (its runner too), under its own hooks only. Hooks that every session must get, such as a policy, limits or telemetry, belong on the runtime (`Runtime::builder().hooks(…)`), so they reach every child whatever its function does.
 
 A session that moves, such as from a laptop to a server, gets subagents that follow it: each task builds its child from the agent the session runs where it is then.
@@ -151,7 +151,7 @@ So a child that runs out of steps still reports, instead of stopping mid-search.
 
 ### Approvals and state
 
-A child's tool calls go through its agent's hooks, so a `kit::approve` hook asks before them as it does for the caller. State keys starting with `approval.` are shared: they are copied into the child when it starts, and what the child sets of them is copied back when it ends. An "always" answer given to the parent therefore holds in the child, and one given to the child holds afterwards in the parent. `Task::share_state(prefixes)` chooses other prefixes, or none.
+A child's tool calls go through its agent's hooks, so an `actions::ask` hook asks before them as it does for the caller. State keys starting with `approval.` are shared: they are copied into the child when it starts, and what the child sets of them is copied back when it ends. An "always" answer given to the parent therefore holds in the child, and one given to the child holds afterwards in the parent. `Task::share_state(prefixes)` chooses other prefixes, or none.
 
 ### Showing what a child does
 

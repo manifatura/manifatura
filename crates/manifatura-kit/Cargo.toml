@@ -1,6 +1,6 @@
 [package]
 name = "manifatura-kit"
-description = "Hook bundles for manifatura: approvals, compaction, a deferred tool catalog, input repair, AGENTS.md context."
+description = "Hook bundles for manifatura: compaction, a deferred tool catalog, input repair, AGENTS.md context."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,6 +14,7 @@ documentation = "https://docs.rs/manifatura-kit"
 [dependencies]
 async-trait.workspace = true
 futures-util.workspace = true
+manifatura-actions.workspace = true
 manifatura-core.workspace = true
 schemars.workspace = true
 serde.workspace = true

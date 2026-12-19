@@ -9,7 +9,7 @@ use crate::journal::{Journal, JournalError, PendingWait, WaitDecision};
 
 /// Process-surviving approvals backed by a [`Journal`].
 ///
-/// Unlike `kit::Approvals` (which holds pending requests in memory while a turn awaits),
+/// Unlike `actions::Approvals` (which holds pending requests in memory while a turn awaits),
 /// `DurableApprovals` suspends the turn via [`GateDecision::Suspend`] and stores the pending
 /// request in the [`Journal`]. Any process can later list and answer it, then call
 /// [`Session::resume`](manifatura_core::Session::resume).

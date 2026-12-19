@@ -1,20 +1,23 @@
 # Approvals
 
-An approval is a question to a person before an action happens: a tool call, or anything else the app asks about, such as a connection to a host ([`Authorize`](hooks.md#asking-hooks-from-a-tool)). `kit::approve` asks through a callback, for an app where the question and the answer happen in one place ([hooks](hooks.md#ask-before-a-tool-runs)). This guide covers the two pieces for the rest: `kit::Approvals`, pending requests any client can answer, and `manifatura-policy`, rules deciding which calls ask at all.
+An approval is a question to a person before an action happens: a tool call, or anything else the app asks about, such as a connection to a host ([`Authorize`](hooks.md#asking-hooks-from-a-tool)). `actions::ask` asks through a callback, for an app where the question and the answer happen in one place ([hooks](hooks.md#ask-before-a-tool-runs)). This guide covers the two pieces for the rest: `actions::Approvals`, pending requests any client can answer, and `manifatura-policy`, rules deciding which calls ask at all.
+
+The hooks that ask about tool calls answer `actions::Authorize`, which `actions::Actions`, the runtime's tool runner, asks before each call runs. Without it they would never be asked, so they stop the turn (`Error::Stopped`, kind `no_actions_runner`) instead.
 
 ## Pending requests
 
 `Approvals` keeps each question as a request with an id. A hook asks and waits; clients see requests as they come and answer them by id. The first answer wins, so several clients (a terminal, a web page, a second person) can show the same question.
 
 ```rust
-use manifatura::kit::{self, Answer, ApprovalEvent, Approvals};
+use manifatura::actions::{Actions, Answer, ApprovalEvent, Approvals, call_scope};
 
 let approvals = Approvals::new();
 let exec = tools::exec::Exec::new();
 let agent = Agent::new("…")
     .tools(exec.tools())
     .hooks(exec.hooks())
-    .hooks(approvals.approve_by(|_| true, kit::call_scope));
+    .hooks(approvals.ask_by(|_| true, call_scope));
+let rt = Runtime::builder().provider(provider).runner(Actions::new()).build();
 
 // In a client: what waits now, and what happens from that moment, with nothing missed or
 // seen twice. After falling behind the events (`Lagged`), call `watch` again.
@@ -55,7 +58,7 @@ deny = ["exec_command(git push --force)", "exec_command(rm -rf)"]
 deny = ["mcp__github__*"]
 ```
 
-A rule names an action (`*` matches any run of characters) and, optionally, a pattern for the resources it acts on, in parentheses. A tool call is the action its tool names; a tool from an MCP server also goes by `mcp__<server>__<tool>` (`kit::tool_alias`; `Policy::tool_alias` gives another). What an action's resources are, and how a pattern matches one, is up to `Policy::resources(action, resources)`:
+A rule names an action (`*` matches any run of characters) and, optionally, a pattern for the resources it acts on, in parentheses. A tool call is the action its tool names; a tool from an MCP server also goes by `mcp__<server>__<tool>` (`actions::tool_alias`; `Policy::tool_alias` gives another). What an action's resources are, and how a pattern matches one, is up to `Policy::resources(action, resources)`:
 
 | `Resources` | Reads | Matches | Grant |
 | --- | --- | --- | --- |

@@ -1,5 +1,5 @@
+use manifatura_actions::{Action, Actions, Answer, ApprovalEvent, Approvals, Request};
 use manifatura_core::{Abort, SessionId, ToolCall};
-use manifatura_kit::{Action, Answer, ApprovalEvent, Approvals, Request};
 use serde_json::json;
 
 fn request() -> Request {
@@ -173,14 +173,17 @@ async fn a_subagents_request_names_its_root() {
     let p = ScriptedProvider::new()
         .call("exec_command", json!({}))
         .text("done");
-    let rt = Runtime::builder().provider(p).build();
+    let rt = Runtime::builder()
+        .provider(p)
+        .runner(Actions::new())
+        .build();
     let parent = rt.session(&Agent::new("x"), SessionId::from("root"));
     let tool = manifatura_core::Tool::new("exec_command", "runs")
         .run_json(json!({"type":"object"}), |_, _| async { Ok("ran") });
     let agent = Agent::new("child")
         .name("child")
         .tool(tool)
-        .hooks(approvals.approve_by(|_| true, manifatura_kit::call_scope));
+        .hooks(approvals.ask_by(|_| true, manifatura_actions::call_scope));
     let child = parent.child(&agent, SessionId::new()).await.unwrap();
     let (_, mut events) = approvals.watch();
     let turn = child.prompt("go").await.unwrap();

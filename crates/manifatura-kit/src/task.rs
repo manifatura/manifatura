@@ -208,7 +208,7 @@ impl Task {
             list: list.into_iter().collect(),
             max_depth: 1,
             max_result_bytes: DEFAULT_MAX_RESULT_BYTES,
-            share: vec![crate::approval_key("")],
+            share: vec![manifatura_actions::approval_key("")],
             sequential: false,
             observer: None,
         }

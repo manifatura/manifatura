@@ -62,7 +62,7 @@ pub struct Definition {
     pub description: String,
     /// The most model calls the child makes.
     pub max_steps: Option<usize>,
-    /// The only tools the child has, as patterns ([`tool_matches`](crate::tool_matches)); `None` keeps all of its
+    /// The only tools the child has, as patterns ([`tool_matches`](manifatura_actions::tool_matches)); `None` keeps all of its
     /// parent's. The others are left out of its agent, so it is never offered them.
     pub tools: Option<Vec<String>>,
     /// Whether the child runs its parent's own agent, prompt and tools, with the body as its
@@ -175,7 +175,11 @@ pub fn keep_tools(agent: Agent, patterns: Option<&[String]>) -> Agent {
     let drop: Vec<String> = agent
         .tool_list()
         .iter()
-        .filter(|t| !patterns.iter().any(|p| crate::tool_matches(p, t)))
+        .filter(|t| {
+            !patterns
+                .iter()
+                .any(|p| manifatura_actions::tool_matches(p, t))
+        })
         .map(|t| t.name().to_owned())
         .collect();
     drop.iter().fold(agent, |a, name| a.without_tool(name))

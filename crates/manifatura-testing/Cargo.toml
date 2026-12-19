@@ -12,11 +12,16 @@ categories.workspace = true
 documentation = "https://docs.rs/manifatura-testing"
 
 [dependencies]
+manifatura-actions = { workspace = true, optional = true }
 manifatura-core.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "macros", "time", "io-util"] }
+
+[features]
+# `JournalChecks`, for journals of `manifatura-actions`.
+actions = ["dep:manifatura-actions"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
