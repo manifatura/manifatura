@@ -33,8 +33,6 @@ use std::path::{Path, PathBuf};
 
 use manifatura_core::{Env, Tool};
 
-#[cfg(feature = "fetch")]
-pub use fetch::web_fetch;
 pub use files::read;
 #[cfg(feature = "local")]
 pub use local::{Inherit, Local};
