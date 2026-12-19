@@ -67,6 +67,8 @@ When the journal fails, the call is suspended (`journal`) rather than run unreco
 
 `Authorize` is a hook event of `manifatura-actions`. It holds an `Action` (a name, an input, and the call's id when it is a tool call), and the tool when there is one. An `Authorization` answers it: `Allow`, `Deny(reason)`, or `Suspend { kind, data }`.
 
+The rule of the event: every hook registered must allow. The first that denies or suspends answers, and the rest aren't asked. With no hook registered, nothing objects, so the action is allowed. What is checked is what the app registers: `Actions` with only a journal runs every call, as a runtime without it does. An app that leaves out its policy or approval hooks runs every call too, and nothing can tell it apart from one that means to, so register them where the runtime is built. The opposite mistake is caught: those bundles bring `required()`, which stops a turn whose runner would never ask them.
+
 ```rust
 use manifatura::actions::{Authorization, Authorize};
 use manifatura::Hooks;

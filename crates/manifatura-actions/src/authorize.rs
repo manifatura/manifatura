@@ -9,8 +9,13 @@ use crate::Action;
 
 /// Whether an [`Action`] may happen. [`Actions`](crate::Actions) asks it about every tool call,
 /// as the call will run, and a tool asks it with [`authorize`] about what it finds while it
-/// runs. Every hook must allow: the first that denies or suspends answers, and the rest aren't
-/// asked. With no hook, the action is allowed.
+/// runs.
+///
+/// The rule of the event: every hook registered must allow. The first that denies or suspends
+/// answers, and the rest aren't asked. With no hook registered, nothing objects, so the
+/// action is allowed: what is checked is what the app registers. An app that leaves out its
+/// policy or approval hooks runs every call, and nothing can tell it apart from one that
+/// means to.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Authorize {
