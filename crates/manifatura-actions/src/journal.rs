@@ -131,7 +131,7 @@ pub trait Journal: Send + Sync + 'static {
     ) -> Result<(), JournalError>;
 }
 
-/// A journal in memory: what [`Actions`](crate::Actions) keeps unless given another. It lets a
+/// A journal in memory, for [`Actions::new`](crate::Actions::new). It lets a
 /// batch resumed in the same process replay its finished calls instead of running them again;
 /// a process that stops takes it along. A call found started has stopped without an outcome,
 /// and is answered [`ToolFailure::Interrupted`].
