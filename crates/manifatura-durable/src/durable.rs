@@ -196,7 +196,7 @@ impl Durable {
     /// Builds the composable [`Hooks`] bundle to attach to an `Agent` or `Runtime`.
     ///
     /// When composing with external `ToolCall` hooks such as `manifatura-policy` or
-    /// `kit::Approvals`, use [`wrap`](Self::wrap) instead so completed calls replay *before*
+    /// `actions::Approvals`, use [`wrap`](Self::wrap) instead so completed calls replay *before*
     /// policy prompts and `Started` is only written *after* policy allows the call.
     pub fn hooks(&self) -> Hooks {
         self.wrap(Hooks::new())

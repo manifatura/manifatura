@@ -13,7 +13,7 @@ documentation = "https://docs.rs/manifatura-policy"
 
 [dependencies]
 manifatura-core.workspace = true
-manifatura-kit.workspace = true
+manifatura-actions.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url = "2"
@@ -21,6 +21,7 @@ tree-sitter = "0.27.2"
 tree-sitter-bash = "0.25.1"
 
 [dev-dependencies]
+manifatura-kit.workspace = true
 manifatura-testing.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 

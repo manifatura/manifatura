@@ -705,12 +705,12 @@ fn patterns_name_tools_by_their_name_or_as_mcp_tools() {
         ("mcp__gh__*", false, false),
     ] {
         assert_eq!(
-            manifatura_kit::tool_matches(pattern, &search),
+            manifatura_actions::tool_matches(pattern, &search),
             on_search,
             "{pattern}"
         );
         assert_eq!(
-            manifatura_kit::tool_matches(pattern, &look),
+            manifatura_actions::tool_matches(pattern, &look),
             on_look,
             "{pattern}"
         );

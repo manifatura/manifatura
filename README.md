@@ -9,7 +9,7 @@ manifatura is a small Rust library for building agents into your own programs: a
 The loop decides nothing a hook could decide. Approvals, retries, step limits and compaction are hooks you add, and the ones in `kit` are plain functions you can read, copy or replace. Agents are Rust values built in your `main.rs`: there is no directory format, no server and no CLI of its own.
 
 ```rust
-use manifatura::{Agent, Event, Runtime, SessionId, ToolCall, kit, providers, tools};
+use manifatura::{Agent, Event, Runtime, SessionId, actions, kit, providers, tools};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -18,7 +18,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .tools(tools::file_tools()) // read, grep, glob, apply_patch
         .tools(exec.tools())        // exec_command, write_stdin
         .hooks(exec.hooks())
-        .hooks(kit::approve(["apply_patch", "exec_command", "write_stdin"], ask))
+        .hooks(actions::ask(["apply_patch", "exec_command", "write_stdin"], ask))
         // Choices, not defaults: the loop has no step limit, retries nothing and words no failure.
         .hooks(kit::max_steps(50))
         .hooks(kit::retry())
@@ -26,6 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = Runtime::builder()
         .provider(providers::from_env()?) // e.g. MANIFATURA_MODEL=llamacpp/qwen3.5-9b
         .env(tools::Local::new(".")?)
+        .runner(actions::Actions::new()) // asks the `Authorize` hooks, such as `ask`, about each call
         .build();
 
     let session = rt.session(&agent, SessionId::new());
@@ -40,9 +41,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Your UI: a terminal prompt, a button in a chat, a policy.
-async fn ask(call: ToolCall) -> kit::Answer {
-    println!("\nallowing {} {}", call.name, call.input);
-    kit::Answer::Allow
+async fn ask(action: actions::Action) -> actions::Answer {
+    println!("\nallowing {} {}", action.name, action.input);
+    actions::Answer::Allow
 }
 ```
 

@@ -9,8 +9,6 @@
 //! | [`compaction::on_overflow`] | A `ModelError` hook: compacts once and retries |
 //! | [`compaction::auto`] | A `StepEnd` hook: compacts past a share of the window |
 //! | [`context`] | `AGENTS.md` files from the repository root down, a system prompt around them, and [`ContextFiles::nested`](context::ContextFiles::nested): those in directories reached later, as notes |
-//! | [`approve`], [`approve_when`], [`approve_by`] | A `ToolCall` hook that asks someone first |
-//! | [`Approvals`] | Pending approval requests with ids, answerable from any client |
 //! | [`catalog`] | Deferred tools behind `find_tools` and `run_tool` |
 //! | [`repair`] | Coerces tool inputs to the schema |
 //! | [`retry`], [`Retry`] | A `ModelError` hook: retries rate limits, server and network failures, with backoff |
@@ -23,9 +21,9 @@
 //! | [`agents`] | Agents written as Markdown files, and building an agent from another |
 //! | [`tokens::Chars`] | A token [`Estimator`](manifatura_core::Estimator) that counts characters |
 //!
-//! Order matters where bundles look at the same calls: add [`catalog`] before bundles that look
-//! at tool names, such as [`approve`], so they see the real tool rather than `run_tool`; add
-//! [`system_delta`] last, after every hook that changes the instructions or tools.
+//! Order matters where bundles change the same thing: add [`system_delta`] last, after every
+//! hook that changes the instructions or tools. [`catalog`] unwraps `run_tool` calls in a
+//! `ToolCall` hook, so the hooks that authorize calls see the real tool wherever it is added.
 //!
 //! ```
 //! use manifatura_core::Agent;
@@ -33,7 +31,6 @@
 //!
 //! let agent = Agent::new("You help.")
 //!     .hooks(kit::catalog())
-//!     .hooks(kit::approve(["exec_command"], |_call| async { kit::Answer::Allow }))
 //!     .hooks(kit::system_delta());
 //! ```
 
@@ -41,7 +38,6 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod agents;
-mod approve;
 mod catalog;
 pub mod compaction;
 pub mod context;
@@ -54,12 +50,7 @@ mod system_delta;
 pub mod task;
 pub mod title;
 pub mod tokens;
-mod tools;
 
-pub use approve::{
-    Action, Answer, ApprovalEvent, Approvals, Request, approval_key, approve, approve_by,
-    approve_when, call_scope, record,
-};
 pub use catalog::{CALL_TOOL, SEARCH_TOOL, catalog, catalog_with, unwrap_call};
 pub use compaction::Summarizer;
 pub use failures::tool_failures;
@@ -69,4 +60,3 @@ pub use retry::{Retry, retry};
 pub use steps::{MaxSteps, max_steps};
 pub use system_delta::system_delta;
 pub use title::{Title, Titler};
-pub use tools::{name_matches, tool_alias, tool_matches};

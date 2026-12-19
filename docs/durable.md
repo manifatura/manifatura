@@ -46,7 +46,7 @@ match session.prompt("Run tests").await?.wait().await? {
 }
 ```
 
-## Composing with `manifatura-policy` and `kit::Approvals`
+## Composing with `manifatura-policy` and `actions::Approvals`
 
 When using interactive policy rules alongside `Durable` (for example, in a TUI like `rho`), wrap the policy hooks with `durable.wrap(...)` instead of calling `durable.hooks()`:
 

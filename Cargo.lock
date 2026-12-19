@@ -1187,6 +1187,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 name = "manifatura"
 version = "0.12.0"
 dependencies = [
+ "manifatura-actions",
  "manifatura-auth",
  "manifatura-core",
  "manifatura-durable",
@@ -1202,6 +1203,18 @@ dependencies = [
  "manifatura-tools",
  "schemars 1.2.3",
  "serde_json",
+]
+
+[[package]]
+name = "manifatura-actions"
+version = "0.12.0"
+dependencies = [
+ "async-trait",
+ "manifatura-core",
+ "manifatura-testing",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1262,6 +1275,7 @@ version = "0.12.0"
 dependencies = [
  "async-trait",
  "futures-util",
+ "manifatura-actions",
  "manifatura-core",
  "manifatura-testing",
  "schemars 1.2.3",
@@ -1288,6 +1302,7 @@ dependencies = [
 name = "manifatura-policy"
 version = "0.12.0"
 dependencies = [
+ "manifatura-actions",
  "manifatura-core",
  "manifatura-kit",
  "manifatura-testing",
@@ -1365,6 +1380,7 @@ version = "0.12.0"
 dependencies = [
  "async-trait",
  "futures-util",
+ "manifatura-actions",
  "manifatura-core",
  "serde_json",
  "tokio",

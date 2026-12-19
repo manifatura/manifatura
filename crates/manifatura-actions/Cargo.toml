@@ -1,0 +1,27 @@
+[package]
+name = "manifatura-actions"
+description = "What a manifatura agent does, who may allow it, and what it did: the Authorize event, approvals, a call journal contract, and Actions, the tool runner that composes them in one fixed order."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/manifatura-actions"
+
+[dependencies]
+async-trait.workspace = true
+manifatura-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
+
+[dev-dependencies]
+manifatura-testing = { workspace = true, features = ["actions"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

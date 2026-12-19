@@ -8,17 +8,22 @@
 //! - [`tools`] has tools that misbehave.
 //! - [`EnvChecks`], [`StoreChecks`] and [`RunnerChecks`] check an
 //!   [`Env`](manifatura_core::Env), a [`Store`](manifatura_core::Store) or a
-//!   [`ToolRunner`](manifatura_core::ToolRunner) against everything its docs promise.
+//!   [`ToolRunner`](manifatura_core::ToolRunner) against everything its docs promise;
+//!   `JournalChecks` (feature `actions`) does the same for a journal of `manifatura-actions`.
 
 #![warn(missing_debug_implementations, missing_docs)]
 
 mod env;
 mod env_checks;
+#[cfg(feature = "actions")]
+mod journal_checks;
 pub(crate) mod report;
 mod runner_checks;
 mod store_checks;
 pub use env::{EnvOp, MemoryEnv};
 pub use env_checks::{EnvChecks, Fresh};
+#[cfg(feature = "actions")]
+pub use journal_checks::JournalChecks;
 pub use report::{Failure, Report, Skipped};
 pub use runner_checks::RunnerChecks;
 pub use store_checks::StoreChecks;
