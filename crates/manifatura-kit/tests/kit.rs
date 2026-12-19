@@ -884,14 +884,18 @@ async fn failed_calls_are_worded_and_a_tools_own_results_pass() {
         .text("Done.");
     let agent = Agent::new("x")
         .tools([echo("denied"), echo("fine")])
-        .on(|e: hook::ToolCall, _| async move {
-            match (e.call.name.as_str(), e.call.input["x"].as_str()) {
-                ("denied", reason) => hook::ToolDecision::Deny(reason.unwrap_or("").into()),
-                _ => hook::ToolDecision::Run(e),
+        .hooks(Hooks::new().on(|e: actions::Authorize, _| async move {
+            match (e.action.name.as_str(), e.action.input["x"].as_str()) {
+                ("denied", reason) => actions::Authorization::Deny(reason.unwrap_or("").into()),
+                _ => actions::Authorization::Allow,
             }
-        })
+        }))
         .hooks(kit::tool_failures());
-    let s = runtime(&p).session(&agent, SessionId::from("s"));
+    let rt = Runtime::builder()
+        .provider(p.clone())
+        .runner(Actions::new())
+        .build();
+    let s = rt.session(&agent, SessionId::from("s"));
     s.prompt("Go").await.unwrap().wait().await.unwrap();
     assert_eq!(
         results(&p.requests()[1]),

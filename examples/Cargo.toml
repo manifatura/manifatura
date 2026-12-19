@@ -8,7 +8,7 @@ publish = false
 repository.workspace = true
 
 [dependencies]
-manifatura = { workspace = true, features = ["auth"] }
+manifatura = { workspace = true, features = ["auth", "durable", "policy"] }
 schemars.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "io-std", "io-util", "process", "time"] }
@@ -31,6 +31,10 @@ path = "dynamic-agent.rs"
 [[example]]
 name = "hooks"
 path = "hooks.rs"
+
+[[example]]
+name = "actions"
+path = "actions.rs"
 
 [[example]]
 name = "review-hook"

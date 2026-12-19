@@ -3,7 +3,7 @@
 //! commands a shell line runs, the path a tool edits, the host a fetch connects to.
 //!
 //! ```no_run
-//! use manifatura_actions::Approvals;
+//! use manifatura_actions::{Actions, Approvals};
 //! use manifatura_policy::{Effect, Policy, Resources, Rules};
 //!
 //! let rules: Rules = serde_json::from_str(r#"{
@@ -17,7 +17,10 @@
 //!     .resources("web_fetch", Resources::host("url"))
 //!     .default_for("read", Effect::Allow)
 //!     .default(Effect::Ask);
-//! let agent = manifatura_core::Agent::new("…").hooks(policy.tool_calls(&approvals));
+//! let runtime = manifatura_core::Runtime::builder()
+//!     .runner(Actions::new())
+//!     .hooks(policy.hooks(&approvals))
+//!     .build();
 //! ```
 //!
 //! An [`Action`] has a name (a tool's, or one the app gives it), sometimes another name rules
@@ -40,8 +43,9 @@
 //! 2. Otherwise the defaults, in the order given: [`Policy::when`] and
 //!    [`Policy::default_for`]; then [`Policy::default`] (ask, unless set).
 //!
-//! Tool calls are decided by [`Policy::tool_calls`], and any other action a tool or hook asks
-//! about ([`hook::Authorize`]) by [`Policy::authorize`]. Asking goes through [`Approvals`]: the
+//! Every action [`Actions`](manifatura_actions::Actions) asks about ([`Authorize`]), a tool
+//! call or what a tool finds while it runs, is decided by [`Policy::hooks`]. Asking goes
+//! through [`Approvals`]: the
 //! request offers grants, the rules that would allow the action next time
 //! (`exec_command(git commit)`, never `rm` or `bash`; `web_fetch(docs.rs)`), which
 //! [`Answer::AllowAndRemember`] adds to the policy and hands to [`Policy::on_grant`] for the
@@ -59,7 +63,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub use manifatura_actions::Action;
-use manifatura_actions::{Answer, Approvals, Request, approval_key, name_matches, record};
+use manifatura_actions::{
+    Answer, Approvals, Authorization, Authorize, Request, approval_key, name_matches, record,
+};
 use manifatura_core::{HookCx, Hooks, SessionId, Tool, hook};
 pub use resources::Resources;
 use serde::{Deserialize, Serialize};
@@ -582,7 +588,7 @@ impl Policy {
     }
 
     /// Gives the other name rules may use for a tool, in place of
-    /// [`manifatura_actions::tool_alias`]. The hooks ([`tool_calls`](Self::tool_calls),
+    /// [`manifatura_actions::tool_alias`]. The hooks ([`hooks`](Self::hooks),
     /// [`hide_denied`](Self::hide_denied)) both use it.
     pub fn tool_alias(
         self,
@@ -810,7 +816,7 @@ impl Policy {
     /// mid-session takes effect at the next call. Register it after the hooks that add tools
     /// and before one that indexes deferred tools (such as `manifatura_kit::catalog`), so
     /// hidden tools cannot be found either. Calls are still checked by
-    /// [`tool_calls`](Self::tool_calls): hiding is not the guarantee.
+    /// [`hooks`](Self::hooks): hiding is not the guarantee.
     pub fn hide_denied(&self) -> Hooks {
         let policy = self.clone();
         Hooks::new().on(move |mut step: hook::Step, cx| {
@@ -826,65 +832,46 @@ impl Policy {
         })
     }
 
-    /// A `ToolCall` hook applying the policy: allowed calls run, denied ones are refused with
-    /// the rule that refused them, and the rest ask through `approvals`. Each call is decided
-    /// as an [`Action`] named by its tool, with the tool's alias. Rules for one agent apply in
-    /// sessions of an agent with that name. The request's reason is the guard or rule that
-    /// asks, or the input's `justification` field when it has one (as an `exec_command`
-    /// asking to leave the sandbox does). Answers are recorded in the session (custom
-    /// `approval` records).
-    pub fn tool_calls(&self, approvals: &Approvals) -> Hooks {
-        let (policy, approvals) = (self.clone(), approvals.clone());
-        Hooks::new().on(move |e: hook::ToolCall, cx| {
-            let mut action = Action::from(&e.call);
-            if let Some(alias) = e.tool.as_ref().and_then(|t| policy.alias_of(t)) {
-                action = action.alias(alias);
-            }
-            let (policy, approvals) = (policy.clone(), approvals.clone());
-            async move {
-                match policy.settle(&approvals, action, &cx).await {
-                    Ok(()) => hook::ToolDecision::Run(e),
-                    Err(why) => hook::ToolDecision::Deny(why),
-                }
-            }
-        })
-    }
-
-    /// An [`Authorize<T>`](hook::Authorize) hook applying the policy to what a tool or hook
-    /// asks about, as [`tool_calls`](Self::tool_calls) does to calls: `action` says what a `T`
-    /// is as an [`Action`], such as `connect` with its host for rules like `connect(docs.rs)`.
+    /// The hooks applying the policy to every [`Action`] the session's
+    /// [`Actions`](manifatura_actions::Actions) asks about ([`Authorize`]): each tool call as it
+    /// will run, named by its tool with the tool's alias, and whatever a tool finds while it
+    /// runs ([`authorize`](manifatura_actions::authorize)), such as `web_fetch`'s redirects.
+    /// Allowed actions happen, denied ones are refused with the rule that refused them, and
+    /// the rest ask through `approvals`. Rules for one agent apply in sessions of an agent with
+    /// that name. The request's reason is the guard or rule that asks, or the input's
+    /// `justification` field when it has one (as an `exec_command` asking to leave the
+    /// sandbox does). Answers are recorded in the session (custom `approval` records). They
+    /// include [`manifatura_actions::required`].
     ///
     /// ```no_run
-    /// # use manifatura_core::Agent;
-    /// # use manifatura_actions::Approvals;
-    /// use manifatura_policy::{Action, Policy, Resources};
-    ///
-    /// #[derive(Clone)]
-    /// struct Connect { url: String }
+    /// # use manifatura_core::Runtime;
+    /// use manifatura_actions::{Actions, Approvals};
+    /// use manifatura_policy::{Policy, Resources};
     ///
     /// let approvals = Approvals::new();
-    /// let policy = Policy::new().resources("connect", Resources::host("url"));
-    /// let agent = Agent::new("…").hooks(policy.authorize(&approvals, |c: &Connect| {
-    ///     Action::new("connect", serde_json::json!({ "url": c.url }))
-    ///         .summary(format!("connect to {}", c.url))
-    /// }));
+    /// let policy = Policy::new().resources("web_fetch", Resources::host("url"));
+    /// let runtime = Runtime::builder()
+    ///     .runner(Actions::new())
+    ///     .hooks(policy.hooks(&approvals))
+    ///     .build();
     /// ```
-    pub fn authorize<T, F>(&self, approvals: &Approvals, action: F) -> Hooks
-    where
-        T: Clone + Send + Sync + 'static,
-        F: Fn(&T) -> Action + Send + Sync + 'static,
-    {
+    pub fn hooks(&self, approvals: &Approvals) -> Hooks {
         let (policy, approvals) = (self.clone(), approvals.clone());
-        Hooks::new().on(move |a: hook::Authorize<T>, cx| {
-            let action = action(&a.0);
-            let (policy, approvals) = (policy.clone(), approvals.clone());
-            async move {
-                match policy.settle(&approvals, action, &cx).await {
-                    Ok(()) => hook::Authorization::Allow,
-                    Err(why) => hook::Authorization::Deny(why),
+        Hooks::new()
+            .on(move |e: Authorize, cx| {
+                let mut action = e.action;
+                if let Some(tool) = &e.tool {
+                    action.alias = policy.alias_of(tool);
                 }
-            }
-        })
+                let (policy, approvals) = (policy.clone(), approvals.clone());
+                async move {
+                    match policy.settle(&approvals, action, &cx).await {
+                        Ok(()) => Authorization::Allow,
+                        Err(why) => Authorization::Deny(why),
+                    }
+                }
+            })
+            .and(manifatura_actions::required())
     }
 
     /// Decides `action`, asking through `approvals` when it asks and keeping what the answer

@@ -133,7 +133,7 @@ async fn it_asks_about_the_call_as_it_will_run() {
         }))
         .on(|mut e: hook::ToolCall, _| async move {
             e.call.input = json!({"x": "fixed"});
-            hook::ToolDecision::Run(e)
+            e
         });
     let p = ScriptedProvider::new().call("real", json!({})).text("ok");
     let rt = runtime(&p, mem(), Actions::new());

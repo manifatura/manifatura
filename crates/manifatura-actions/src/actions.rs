@@ -1,5 +1,6 @@
 //! [`Actions`]: the tool runner that asks about each call and keeps a journal of it.
 
+use std::any::Any;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -44,6 +45,8 @@ pub struct Actions(Arc<Inner>);
 
 struct Inner {
     journal: Arc<dyn Journal>,
+    /// The same journal, to find by type.
+    any: Arc<dyn Any + Send + Sync>,
     /// The calls it suspended, by session, until they run.
     suspended: Mutex<HashSet<(SessionId, String)>>,
 }
@@ -73,11 +76,17 @@ impl Actions {
         Self::with(Arc::new(journal))
     }
 
-    fn with(journal: Arc<dyn Journal>) -> Self {
+    fn with<J: Journal>(journal: Arc<J>) -> Self {
         Self(Arc::new(Inner {
+            any: journal.clone(),
             journal,
             suspended: Mutex::default(),
         }))
+    }
+
+    /// Its journal, when it is a `J`: for hooks that need a journal of their own kind.
+    pub fn journal_as<J: Journal>(&self) -> Option<&J> {
+        self.0.any.downcast_ref()
     }
 
     /// Whether it suspended the call `call` of `session`, and the call hasn't run since.
@@ -140,7 +149,7 @@ impl ToolRunner for Actions {
 
         let mut action = Action::from(call);
         action.alias = tool_alias(tool);
-        match cx.run(Authorize::new(action)).await {
+        match cx.run(Authorize::new(action).tool(tool.clone())).await {
             Authorization::Allow => {}
             Authorization::Deny(reason) => return Err(ToolFailure::Denied { reason }),
             Authorization::Suspend { kind, data } => {

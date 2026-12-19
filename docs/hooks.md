@@ -5,12 +5,12 @@ The loop runs the model and the tools and records what happens; everything else 
 ```rust
 use manifatura::{Agent, hook};
 
-let agent = Agent::new("You are a coding agent.").on(|e: hook::ToolCall, _cx| async move {
-    let command = e.call.input["cmd"].as_str().unwrap_or_default();
-    if e.call.name == "exec_command" && command.contains("rm -rf") {
-        return hook::ToolDecision::Deny("not here: delete files one at a time".into());
+// Small models send `"30"` for a number: fix it before the call runs.
+let agent = Agent::new("You are a coding agent.").on(|mut e: hook::ToolCall, _cx| async move {
+    if let Some(n) = e.call.input["timeout"].as_str().and_then(|n| n.parse::<u64>().ok()) {
+        e.call.input["timeout"] = n.into();
     }
-    hook::ToolDecision::Run(e)
+    e
 });
 ```
 
@@ -34,8 +34,8 @@ A turn runs these points in this order:
       Response       → the reply, then recorded
       StepEnd        (usage, context size)
       no tool calls  → leave the loop
-      ToolCall       → Run | Deny | Result | Suspend, for each call
-      the calls run, in parallel unless a tool is sequential
+      ToolCall       → the call as it will run, for each call
+      the runner runs each call, in parallel unless a tool is sequential
       ToolResult     → each result, then recorded
     TurnEnd          → Done | Continue
 ```
@@ -52,7 +52,7 @@ A turn runs these points in this order:
 | `ModelError` | the provider's error and the attempt | `Recover::Retry` or `Recover::Fail` | the first `Retry` wins |
 | `Response` | the reply, its usage and stop reason | `Response`, then recorded | chained |
 | `StepEnd` | usage, context tokens, the window | `()` | all run |
-| `ToolCall` | the call and the tool it names | `ToolDecision`: `Run(call)`, `Deny(reason)`, `Result(result)` or `Suspend { kind, data }` | chained; `Deny`, `Result` and `Suspend` stop |
+| `ToolCall` | the call | `ToolCall`: the call as it will run, another tool or other input; the call id is kept | chained |
 | `ToolResult` | the call, its outcome, and any `state_writes`/`custom` records the tool wrote | `ToolResult`, then recorded | chained |
 | `TurnEnd` | the final reply and the turn's usage | `Next::Done` or `Next::Continue(text)` | the first `Continue` wins |
 | `BeforeCompact` | the compaction plan | `Proceed(plan)`, `Summary(text)` or `Cancel` | chained; `Summary` and `Cancel` stop |
@@ -61,50 +61,17 @@ A turn runs these points in this order:
 
 Hooks on the runtime (`RuntimeBuilder::on`) run before the agent's (`Agent::on`), each in the order added. `Event` hooks run inside the loop: keep them quick, and use `Session::subscribe` for slow consumers.
 
-## Asking hooks from a tool
+## Hook events of your own
 
-The loop runs hooks at its own moments (the table above). A tool can also ask the hooks before it does something only the tool knows about, such as connecting to a host or deleting a file:
-
-```rust
-use manifatura::hook::{Authorization, Authorize};
-
-// What the tool is about to do.
-#[derive(Clone, Debug)]
-struct Connect { host: String }
-
-// In the tool: ask, and stop if the answer is no.
-if let Authorization::Deny(why) = cx.authorize(Connect { host: host.clone() }).await {
-    return Err(ToolError::msg(why));
-}
-
-// Where the agent's hooks are set up: answer.
-let agent = Agent::new("…").on(|a: Authorize<Connect>, _cx| async move {
-    if a.0.host.ends_with(".internal") {
-        Authorization::Deny(format!("{} is internal", a.0.host))
-    } else {
-        Authorization::Allow
-    }
-});
-```
-
-`cx.authorize(Connect { … })` runs every hook registered for `Authorize<Connect>`:
-
-- Every hook must allow.
-- The first `Deny` decides, and its reason comes back to the tool.
-- With no hooks registered, the answer is allow.
-- Hooks for `Authorize<Connect>` never see `Authorize<Delete>`. Each type gets its own hooks.
-
-A policy can answer these too (`Policy::authorize`), so a rule like `connect(*.internal)` covers them. Time the tool spends waiting for an answer, such as a person deciding, doesn't count toward its `duration_ms`. Hooks can ask the same way, with `HookCx::authorize`.
-
-### Hook events of your own
-
-`Authorize<T>` is one hook event that comes with the core. You can define others by implementing `HookEvent` on a type. The trait says how the answers of several hooks combine:
+The loop runs hooks at its own moments (the table above). An app can define hook events of its own by implementing `HookEvent` on a type. The trait says how the answers of several hooks combine:
 
 - whether each hook passes the event on, changed or not;
 - whether every hook sees the same event;
 - whether one hook's answer stops the rest.
 
-`cx.run(event)` runs that type's hooks, from a tool (`ToolCx`) or a hook (`HookCx`). They're registered with `.on(...)` like any other, and subagents inherit them. Most apps only need `authorize`.
+`cx.run(event)` runs that type's hooks, from a tool (`ToolCx`) or a hook (`HookCx`). They're registered with `.on(...)` like any other, and subagents inherit them. Time a tool spends waiting on them, such as a person deciding, doesn't count toward its `duration_ms`.
+
+`actions::Authorize` is such an event, from `manifatura-actions`: whether an action may happen. The `Actions` runner asks it about each tool call, and a tool asks it about what it finds while it runs, such as a host to connect to, with `actions::authorize(&cx, action)` ([actions](actions.md)).
 
 ## What a hook can do
 
@@ -125,7 +92,8 @@ The second argument, `HookCx`, reads the session and asks the loop for changes:
 | `child(agent, id)` | Opens (or reopens, when `id` exists) another agent in a child session ([Agents that start agents](child-agents.md)). |
 | `agent()`, `lineage()`, `root()` | The session's agent, and where the session comes from when another one started it. |
 | `env()`, `abort()`, `status()`, `entries()` | The env, the abort signal, the model and context use, the session's entries. |
-| `authorize(what)`, `run(event)` | Asks the hooks whether `what` may happen, or runs the hooks for a hook event of your own ([Asking hooks from a tool](#asking-hooks-from-a-tool)). |
+| `run(event)` | Runs the hooks for a hook event of your own ([Hook events of your own](#hook-events-of-your-own)). |
+| `runner::<R>()` | The session's tool runner, when it is an `R`. |
 
 Changes are applied at the loop's next safe point: before a model call or at the end of the turn, never between a tool call and its result.
 
@@ -137,10 +105,11 @@ The loop writes nothing for the model. A call that ends without its tool's own r
 | --- | --- |
 | `Unknown { known }` | No tool by that name; `known` lists the ones there are. |
 | `InvalidInput { error }` | Not a JSON object, not text for a text tool, or not the tool's input type; `error` is the parser's message. |
-| `Denied { reason }` | A `ToolCall` hook returned `Deny(reason)`; the reason is the hook's own. |
+| `Denied { reason }` | The runner refused it, such as an `Authorize` hook of `manifatura-actions` denying it; the reason is the hook's own. |
 | `Panicked { message }` | The tool panicked. |
 | `Output { error }` | The tool's output couldn't be serialised. |
 | `Interrupted` | The call never finished: it outlived `Agent::abort_grace`, or the process stopped before its result was recorded. The next turn records the result before its prompt. |
+| `Suspended { kind, data }` | Never reaches these hooks: the turn pauses instead ([tools](tools.md#a-call-that-cant-settle-yet)). |
 
 ```rust
 let agent = Agent::new("…").on(|mut e: hook::ToolResult, _cx| async move {
@@ -174,7 +143,7 @@ fn audit() -> Hooks {
     Hooks::new()
         .on(|e: hook::ToolCall, cx| async move {
             println!("[{}] {} {}", cx.session_id(), e.call.name, e.call.input);
-            hook::ToolDecision::Run(e)
+            e
         })
         .on(|e: hook::ToolResult, _cx| async move {
             println!("  → {} bytes{}", e.result.output.len(), if e.result.is_error { ", failed" } else { "" });

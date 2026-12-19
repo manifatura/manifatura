@@ -117,7 +117,7 @@ async fn the_runner_sees_the_call_as_the_tool_call_hooks_left_it() {
                 e.call.name = "echo".into();
                 e.call.input = json!({"x": 2});
             }
-            hook::ToolDecision::Run(e)
+            e
         });
     let rt = runtime(&p, mem()).runner(runner.clone()).build();
     let s = rt.session(&agent, SessionId::from("s"));

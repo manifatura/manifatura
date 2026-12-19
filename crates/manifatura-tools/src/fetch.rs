@@ -3,8 +3,8 @@
 //! The tool fetches over HTTPS (an `http` URL is upgraded, except on a loopback host), reads at
 //! most [`MAX_BODY`] bytes, and returns Markdown: a page served as Markdown as it is, HTML
 //! converted, other text as it is. It follows redirects itself: one to another host is
-//! asked about first, as a [`Redirect`] to [`hook::Authorize`], so the rules that decide a
-//! fetch of that host decide the redirect too.
+//! asked about first ([`manifatura_actions::authorize`]), as a `web_fetch` of where it goes,
+//! so the rules that decide a fetch of that host decide the redirect too.
 //!
 //! It never connects to a loopback, private, link-local or otherwise non-public address, and
 //! the addresses it checks are the ones it connects to; [`WebFetch::private_hosts`] turns that
@@ -21,7 +21,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use manifatura_core::{Tool, ToolCx, ToolError, hook};
+use manifatura_actions::{Action, Authorization};
+use manifatura_core::{Tool, ToolCx, ToolError};
 use reqwest::Url;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use schemars::JsonSchema;
@@ -44,16 +45,13 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT: &str = "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/json;q=0.8, \
                       */*;q=0.1";
 
-/// What `web_fetch` asks the hooks ([`hook::Authorize`]) before it follows a redirect to
-/// another host: the URL redirected from and the one redirected to. A redirect within a host,
-/// or between it and its `www.` name, is followed without asking.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Redirect {
-    /// The URL that redirected.
-    pub from: String,
-    /// Where it redirected to.
-    pub to: String,
+/// What `web_fetch` asks about ([`manifatura_actions::Authorize`]) before it follows a
+/// redirect from `from` to another host: a `web_fetch` of `to`, with `url` the URL it goes to
+/// and `from` the one that redirected. A redirect within a host, or between it and its `www.`
+/// name, is followed without asking.
+pub fn redirect(from: &str, to: &str) -> Action {
+    Action::new(FETCH_TOOL, serde_json::json!({ "url": to, "from": from }))
+        .summary(format!("follow a redirect from {from} to {to}"))
 }
 
 /// `web_fetch`, configured: [`WebFetch::tool`] builds it.
@@ -208,11 +206,17 @@ impl Fetcher {
                 .map_err(|_| ToolError::msg(format!("{url} redirected to an invalid URL")))?;
             let to = self.check(to.as_str())?;
             if !same_host(&url, &to) {
-                let redirect = Redirect {
-                    from: url.to_string(),
-                    to: to.to_string(),
-                };
-                if let hook::Authorization::Deny(why) = cx.authorize(redirect).await {
+                let why =
+                    match manifatura_actions::authorize(cx, redirect(url.as_str(), to.as_str()))
+                        .await
+                    {
+                        Authorization::Allow => None,
+                        Authorization::Deny(why) => Some(why),
+                        // A tool can't pause halfway: not now is no.
+                        Authorization::Suspend { kind, .. } => Some(format!("it waits for {kind}")),
+                        _ => Some(String::new()),
+                    };
+                if let Some(why) = why {
                     return Err(ToolError::msg(format!(
                         "{url} redirected to {to}, which was refused: {why}"
                     )));

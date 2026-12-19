@@ -3,15 +3,14 @@
 [![crates.io](https://img.shields.io/crates/v/manifatura-durable.svg)](https://crates.io/crates/manifatura-durable)
 [![docs.rs](https://img.shields.io/docsrs/manifatura-durable)](https://docs.rs/manifatura-durable)
 
-Durable execution for [manifatura](https://crates.io/crates/manifatura), built strictly on `manifatura-core`'s public hooks and re-entrant turn boundaries (`Session::resume`, `hook::UnfinishedCalls`, `ToolDecision::Suspend`).
+Durable execution for [manifatura](https://crates.io/crates/manifatura): turns that survive a crash, calls that never run twice unasked, and approvals that outlive the process. `Durable` is a journal for `manifatura-actions`' `Actions` runner, keeping each call in `Storage`.
 
 Most programs depend on [`manifatura`](https://crates.io/crates/manifatura) instead, which re-exports this crate as `manifatura::durable` (`durable` feature, off by default).
 
-- **`Journal`** — write-ahead operational checkpoint store, kept separate from `Store` (conversation history) and keyed by `(SessionId, message_entry, last_branch)` so `Session::branch` invalidates stale checkpoints automatically and completed batches are garbage-collected after `Role::Tool` commits.
-- **`MemoryJournal` and `FileJournal`** — in-memory and fsync-backed atomic file journals with zero external database dependencies.
-- **`Durable`** — composable `Hooks` bundle that replays completed tool calls (including their `ToolCx::set_state` writes and custom records), guards against double-executing crashed side effects via `CrashRecovery`, and coordinates durable waits.
-- **`DurableApprovals`** — process-surviving human/external approvals that suspend turns to `Journal` and resume them hours or days later from any process.
-- **`testing::JournalChecks`** (feature `testing`) — executable conformance suite for custom `Journal` backends (SQLite, Postgres, Redis, etc.).
+- **`Durable`**: the journal (`Actions::new().journal(durable.clone())`), its `hooks()` that send unanswered calls back through `Actions` after a restart, and `gates(…)` for waits answered from any process.
+- **`Storage`**, with `MemoryStorage` and `FileStorage` (`fsync`ed, atomic, versioned): the calls of each session's batch in flight and the waits on them, apart from the conversation in `Store`.
+- **`DurableApprovals`**: approvals kept in `Storage`, answered from any process, hours later.
+- **`testing::StorageChecks`** (feature `testing`): the `Storage` contract, to run against another backend.
 
 - [API reference](https://docs.rs/manifatura-durable)
 - Guide: [Durable execution](https://github.com/onatm/manifatura/blob/main/docs/durable.md)

@@ -64,18 +64,14 @@ pub fn catalog_with(describe: impl Fn(&str) -> Option<String> + Send + Sync + 's
                 e
             }
         })
-        .on(|mut e: hook::ToolCall, cx| async move {
-            if e.call.name != CALL_TOOL {
-                return hook::ToolDecision::Run(e);
+        .on(|mut e: hook::ToolCall, _cx| async move {
+            // A call that can't be unwrapped stays `run_tool`, whose handler says why.
+            if e.call.name == CALL_TOOL
+                && let Ok(call) = unwrap_call(&e.call)
+            {
+                e.call = call;
             }
-            match unwrap_call(&e.call) {
-                Ok(call) => {
-                    e.tool = cx.tool(&call.name).cloned();
-                    e.call = call;
-                    hook::ToolDecision::Run(e)
-                }
-                Err(msg) => hook::ToolDecision::Result(ToolResult::error(msg)),
-            }
+            e
         })
 }
 
@@ -183,10 +179,18 @@ struct Unwrapped;
 
 #[async_trait]
 impl ToolHandler for Unwrapped {
-    async fn call(&self, _input: Value, _cx: ToolCx) -> ToolOutcome {
-        Ok(ToolResult::error(format!(
-            "{CALL_TOOL} is handled by the catalog's ToolCall hook, which did not run"
-        )))
+    async fn call(&self, input: Value, cx: ToolCx) -> ToolOutcome {
+        let call = ToolCall {
+            id: cx.call_id().to_string(),
+            name: CALL_TOOL.to_string(),
+            input,
+        };
+        Ok(ToolResult::error(match unwrap_call(&call) {
+            Err(msg) => msg,
+            Ok(_) => {
+                format!("{CALL_TOOL} is handled by the catalog's ToolCall hook, which did not run")
+            }
+        }))
     }
 }
 

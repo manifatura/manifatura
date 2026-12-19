@@ -1,69 +1,70 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use manifatura_core::{Event, HookCx, Hooks, Role, SessionId, ToolCall, ToolFailure, hook, new_id};
+use async_trait::async_trait;
+use manifatura_actions::{
+    Action, Actions, Authorization, Authorize, CallKey, Found, Journal, JournalError, Recorded,
+    Restart,
+};
+use manifatura_core::{HookCx, Hooks, SessionId, ToolCall, ToolFailure, hook, new_id};
 use serde_json::{Value, json};
 
-use crate::journal::{BatchKey, CallRecord, Journal, JournalError, PendingWait, WaitDecision};
+use crate::storage::{
+    BatchKey, CallEntry, CallRecord, PendingWait, Storage, StorageError, WaitDecision,
+};
 
-/// What [`Durable`] should do when a tool call was marked [`CallRecord::Started`] before a crash
-/// and has no [`CallRecord::Completed`] record.
+/// What [`Durable`] does with a call that started before a crash and has no outcome.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum CrashRecovery {
-    /// Safe to run the tool call again (use for idempotent/read-only tools).
+    /// Run it again: for tools that are safe to repeat.
     Retry,
-    /// Do not re-run the tool call; deny it with `reason` so the model can decide next steps.
+    /// Don't run it again; refuse it with `reason`, so the model decides what next.
     Deny(String),
-    /// Suspend the turn with a durable wait so a human or operator can choose whether to retry,
-    /// deny, or supply a result.
+    /// Suspend the turn with a wait kept in [`Storage`], so a person can say whether to run it
+    /// again, refuse it, or give its result.
     Suspend {
-        /// Suspension kind (for example, `"durable.interrupted"`).
+        /// What it waits for (for example, `"durable.interrupted"`).
         kind: String,
-        /// Additional structured context for the operator.
+        /// What to show the person.
         data: Value,
     },
 }
 
-/// Decision returned by a [`Gate`] on a brand-new tool call before execution begins.
+/// What a [`Gate`] says about a call.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum GateDecision {
-    /// Allow the tool call to proceed.
+    /// Let it run.
     Allow,
-    /// Deny the tool call with `reason`.
+    /// Refuse it with `reason`.
     Deny(String),
-    /// Suspend the turn with a durable wait (`kind`, `data`) persisted in the [`Journal`].
+    /// Suspend the turn with a wait kept in [`Storage`], answered from any process.
     Suspend {
-        /// Suspension kind (for example, `"approval"`).
+        /// What it waits for (for example, `"approval"`).
         kind: String,
-        /// Structured context attached to the pending wait.
+        /// What to show whoever answers.
         data: Value,
     },
 }
 
 type RecoveryFn = Arc<dyn Fn(&ToolCall) -> CrashRecovery + Send + Sync>;
-type GateFn = Arc<dyn Fn(&ToolCall, &HookCx) -> GateDecision + Send + Sync>;
+type GateFn = Arc<dyn Fn(&Action, &HookCx) -> GateDecision + Send + Sync>;
 
-/// A synchronous decision gate evaluated by [`Durable`] on each unseen tool call before writing
-/// [`CallRecord::Started`].
+/// A decision on each tool call, made before it runs; see [`Durable::gates`].
 #[derive(Clone)]
 pub struct Gate {
     f: GateFn,
 }
 
 impl Gate {
-    /// Builds a gate from a predicate/classifier function.
+    /// A gate deciding with `f`.
     pub fn new<F>(f: F) -> Self
     where
-        F: Fn(&ToolCall, &HookCx) -> GateDecision + Send + Sync + 'static,
+        F: Fn(&Action, &HookCx) -> GateDecision + Send + Sync + 'static,
     {
         Self { f: Arc::new(f) }
-    }
-
-    fn eval(&self, call: &ToolCall, cx: &HookCx) -> GateDecision {
-        (self.f)(call, cx)
     }
 }
 
@@ -73,72 +74,78 @@ impl fmt::Debug for Gate {
     }
 }
 
-/// Durable execution coordinator and [`Hooks`] factory.
+/// Durable execution: a [`Journal`] for [`Actions`] that keeps each call in [`Storage`], so a
+/// turn survives a crash or a suspension of hours without running a call twice.
 ///
-/// Attach [`Durable::hooks`] to an `Agent` or `Runtime`. When a process crashes or a turn
-/// suspends mid-batch:
-/// - Tool calls that already completed are replayed via `ToolDecision::Result` (along with their
-///   recorded `ToolCx::set_state` writes and custom records) without re-executing.
-/// - Tool calls that were in flight (`Started` without `Completed`) obey the configured
-///   [`CrashRecovery`] policy (default: suspend for human/operator confirmation so side effects
-///   are never silently double-executed).
-/// - Tool calls waiting on a [`Gate`] suspend cleanly via `ToolDecision::Suspend` and resume once
-///   answered in the [`Journal`].
-/// - Once `Role::Tool` commits to `Store`, the batch's ephemeral journal entries are garbage
-///   collected automatically.
+/// It has two parts, each registered where it belongs:
+///
+/// - as the journal of the runtime's [`Actions`] runner ([`Actions::journal`]): a call that
+///   completed is replayed with its writes and doesn't run again; one that started before a
+///   crash and has no outcome does what [`CrashRecovery`] says; a different call under a
+///   recorded call's id suspends;
+/// - its [`hooks`](Self::hooks): the session's unanswered calls, after a restart, go back
+///   through [`Actions`] rather than being interrupted.
+///
+/// Each part refuses to work without the other: a session whose runner isn't [`Actions`] with
+/// a `Durable` journal stops (`no_durable_journal`), and a call in a session where the hooks
+/// haven't run is suspended (`journal`).
+///
+/// [`gates`](Self::gates) adds waits answered from any process, such as approvals
+/// ([`DurableApprovals`](crate::DurableApprovals)).
 #[derive(Clone)]
 pub struct Durable {
-    journal: Arc<dyn Journal>,
+    storage: Arc<dyn Storage>,
     idempotent: Arc<HashSet<String>>,
     recovery: Option<RecoveryFn>,
-    gates: Vec<Gate>,
-    /// Tracks the active `BatchKey` per session so `Event::MessageAppended(Role::Tool)` can GC it.
-    active_batches: Arc<Mutex<HashMap<SessionId, BatchKey>>>,
+    /// The sessions whose hooks have run in this process.
+    sessions: Arc<Mutex<HashSet<SessionId>>>,
 }
 
 impl fmt::Debug for Durable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Durable")
             .field("idempotent", &self.idempotent)
-            .field("gates", &self.gates.len())
             .field("custom_recovery", &self.recovery.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl Durable {
-    /// Creates a durable coordinator backed by `journal`.
+    /// Durable execution kept in `storage`.
     ///
-    /// By default, any tool call found in `Started` without `Completed` after a crash suspends
-    /// with `kind = "durable.interrupted"` so side effects are never blindly re-run. Configure
-    /// safe retries with [`idempotent_tools`](Self::idempotent_tools) or
+    /// A call found started without an outcome after a crash suspends, with `kind`
+    /// `"durable.interrupted"`, so a side effect never runs twice unasked. Name the tools safe
+    /// to repeat with [`idempotent_tools`](Self::idempotent_tools), or decide with
     /// [`on_crash`](Self::on_crash).
-    pub fn new(journal: Arc<dyn Journal>) -> Self {
+    pub fn new(storage: impl Storage) -> Self {
+        Self::with(Arc::new(storage))
+    }
+
+    /// As [`new`](Self::new), with storage that is shared, such as with
+    /// [`DurableApprovals`](crate::DurableApprovals).
+    pub fn with(storage: Arc<dyn Storage>) -> Self {
         Self {
-            journal,
-            idempotent: Arc::new(HashSet::new()),
+            storage,
+            idempotent: Arc::default(),
             recovery: None,
-            gates: Vec::new(),
-            active_batches: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::default(),
         }
     }
 
-    /// Marks tool names as safe to retry automatically if a process crashes mid-call.
+    /// Tools that run again after a crash, as they are safe to repeat.
     pub fn idempotent_tools<I, S>(mut self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
         let mut set = (*self.idempotent).clone();
-        for name in names {
-            set.insert(name.into());
-        }
+        set.extend(names.into_iter().map(Into::into));
         self.idempotent = Arc::new(set);
         self
     }
 
-    /// Sets a custom crash-recovery classifier for calls found in [`CallRecord::Started`] without
-    /// [`CallRecord::Completed`]. Checked after [`idempotent_tools`](Self::idempotent_tools).
+    /// Decides what happens to a call found started without an outcome after a crash, for
+    /// tools [`idempotent_tools`](Self::idempotent_tools) doesn't name.
     pub fn on_crash<F>(mut self, f: F) -> Self
     where
         F: Fn(&ToolCall) -> CrashRecovery + Send + Sync + 'static,
@@ -147,33 +154,73 @@ impl Durable {
         self
     }
 
-    /// Appends a [`Gate`] evaluated in order on every brand-new tool call before it starts.
-    pub fn gate(mut self, gate: Gate) -> Self {
-        self.gates.push(gate);
-        self
+    /// The [`Storage`].
+    pub fn storage(&self) -> &Arc<dyn Storage> {
+        &self.storage
     }
 
-    /// The underlying [`Journal`].
-    pub fn journal(&self) -> &Arc<dyn Journal> {
-        &self.journal
-    }
-
-    /// Answers a pending wait `token` in the journal, returning its [`PendingWait`] metadata (for
-    /// example, to know which session to call `Session::resume()` on).
+    /// Answers the pending wait `token`, and gives it, with the session to resume.
     pub async fn answer(
         &self,
         token: &str,
         decision: WaitDecision,
-    ) -> Result<PendingWait, JournalError> {
-        self.journal.answer_wait(token, decision).await
+    ) -> Result<PendingWait, StorageError> {
+        self.storage.answer_wait(token, decision).await
     }
 
-    /// Lists currently pending waits in the journal, optionally filtered to one `session`.
+    /// The pending waits, of one `session` or of all.
     pub async fn pending_waits(
         &self,
         session: Option<&SessionId>,
-    ) -> Result<Vec<PendingWait>, JournalError> {
-        self.journal.list_waiting(session).await
+    ) -> Result<Vec<PendingWait>, StorageError> {
+        self.storage.list_waiting(session).await
+    }
+
+    /// The hooks durable execution needs in each session:
+    ///
+    /// - when the session opens, it is marked as one the journal may keep calls for;
+    /// - at the start of a turn, the turn stops (`Error::Stopped`, kind `no_durable_journal`)
+    ///   unless the session's runner is [`Actions`] with a `Durable` journal;
+    /// - unanswered calls a turn finds, after a crash or a suspension, are continued: they go
+    ///   back through [`Actions`], which replays, recovers or runs each as its record says.
+    pub fn hooks(&self) -> Hooks {
+        let sessions = self.sessions.clone();
+        Hooks::new()
+            .on(move |_: hook::SessionStart, cx: HookCx| {
+                sessions.lock().unwrap().insert(cx.session_id().clone());
+                async {}
+            })
+            .on(|_: hook::TurnStart, cx: HookCx| async move {
+                let durable = cx
+                    .runner::<Actions>()
+                    .is_some_and(|a| a.journal_as::<Durable>().is_some());
+                if !durable {
+                    cx.stop(
+                        "no_durable_journal",
+                        json!({ "session": cx.session_id().to_string() }),
+                    );
+                }
+            })
+            .on(|e: hook::UnfinishedCalls, _cx: HookCx| async move {
+                hook::UnfinishedDecision::Continue(e.tools)
+            })
+    }
+
+    /// [`Authorize`] hooks asking `gates`, in order, about each tool call before it runs: the
+    /// first that refuses or suspends decides. A suspension is kept in [`Storage`] as a
+    /// [`PendingWait`]; once answered ([`answer`](Self::answer)), resuming the session runs
+    /// the call, refuses it, or answers it with the result given. Gates decide tool calls
+    /// only, not what a tool asks about while it runs. They include
+    /// [`manifatura_actions::required`].
+    pub fn gates(&self, gates: impl IntoIterator<Item = Gate>) -> Hooks {
+        let gates: Arc<Vec<Gate>> = Arc::new(gates.into_iter().collect());
+        let storage = self.storage.clone();
+        Hooks::new()
+            .on(move |e: Authorize, cx: HookCx| {
+                let (gates, storage) = (gates.clone(), storage.clone());
+                async move { gate(&gates, storage.as_ref(), &e.action, &cx).await }
+            })
+            .and(manifatura_actions::required())
     }
 
     fn classify_crash(&self, call: &ToolCall) -> CrashRecovery {
@@ -185,310 +232,37 @@ impl Durable {
         }
         CrashRecovery::Suspend {
             kind: "durable.interrupted".into(),
-            data: json!({
-                "call_id": call.id,
-                "tool": call.name,
-                "input": call.input,
-            }),
+            data: json!({ "input": call.input }),
         }
     }
 
-    /// Builds the composable [`Hooks`] bundle to attach to an `Agent` or `Runtime`.
-    ///
-    /// When composing with external `ToolCall` hooks such as `manifatura-policy` or
-    /// `actions::Approvals`, use [`wrap`](Self::wrap) instead so completed calls replay *before*
-    /// policy prompts and `Started` is only written *after* policy allows the call.
-    pub fn hooks(&self) -> Hooks {
-        self.wrap(Hooks::new())
-    }
-
-    /// Wraps `inner` `ToolCall` hooks (such as `policy.tool_calls(&approvals)`) between
-    /// `Durable`'s replay/recovery stage and its write-ahead `Started` / gate stage:
-    ///
-    /// 1. **Before `inner`:** replays `Completed`, `Denied`, `Waiting`, and `Answered` calls (so
-    ///    `inner` never re-prompts for already-finished calls) and applies [`CrashRecovery`] for
-    ///    previously `Started` calls. Unseen calls pass through *without* writing `Started`.
-    /// 2. **`inner`:** runs policy rules or interactive approval modals. If the process exits
-    ///    while `inner` is waiting on a modal, no false `Started` marker exists in the [`Journal`].
-    /// 3. **After `inner`:** evaluates any configured [`Gate`]s, writes write-ahead
-    ///    [`CallRecord::Started`] right before execution, checkpoints each `ToolResult`, and clears
-    ///    the batch once `Role::Tool` commits.
-    pub fn wrap(&self, inner: Hooks) -> Hooks {
-        let durable_before = self.clone();
-        let durable_after = self.clone();
-        let durable_result = self.clone();
-        let durable_event = self.clone();
-
-        let mut hooks = Hooks::new()
-            .on(|e: hook::UnfinishedCalls, _cx: HookCx| async move {
-                hook::UnfinishedDecision::Continue(e.tools)
-            })
-            .on(move |e: hook::ToolCall, cx: HookCx| {
-                let durable = durable_before.clone();
-                async move { durable.on_tool_call_before(e, &cx).await }
-            });
-        hooks.extend(inner);
-        hooks
-            .on(move |e: hook::ToolCall, cx: HookCx| {
-                let durable = durable_after.clone();
-                async move { durable.on_tool_call_after(e, &cx).await }
-            })
-            .on(move |e: hook::ToolResult, cx: HookCx| {
-                let durable = durable_result.clone();
-                async move { durable.on_tool_result(e, &cx).await }
-            })
-            .on(move |ev: Event, cx: HookCx| {
-                let durable = durable_event.clone();
-                async move {
-                    if let Event::MessageAppended { message, .. } = ev
-                        && message.role == Role::Tool
-                    {
-                        durable.on_tool_batch_committed(cx.session_id()).await;
-                    }
-                }
-            })
-    }
-
-    fn batch_key(cx: &HookCx) -> Option<BatchKey> {
-        let msg = cx.last_message_entry()?;
-        Some(BatchKey::new(
-            cx.session_id().clone(),
-            msg,
-            cx.last_branch().map(str::to_string),
-        ))
-    }
-
-    async fn on_tool_call_before(&self, e: hook::ToolCall, cx: &HookCx) -> hook::ToolDecision {
-        let Some(key) = Self::batch_key(cx) else {
-            return hook::ToolDecision::Run(e);
-        };
-        self.active_batches
-            .lock()
-            .unwrap()
-            .insert(cx.session_id().clone(), key.clone());
-
-        let batch = match self.journal.load_batch(&key).await {
-            Ok(b) => b,
-            Err(err) => return journal_suspend(&e.call, err),
-        };
-
-        match batch.get(&e.call.id) {
-            Some(CallRecord::Completed {
-                result,
-                state_writes,
-                custom,
-            }) => {
-                for (k, v) in state_writes {
-                    if v.is_null() {
-                        cx.clear_state(k.clone());
-                    } else {
-                        cx.set_state(k.clone(), v.clone());
-                    }
-                }
-                for (kind, data) in custom {
-                    cx.custom(kind.clone(), data.clone());
-                }
-                hook::ToolDecision::Result(result.clone())
-            }
-            Some(CallRecord::Denied { reason }) => hook::ToolDecision::Deny(reason.clone()),
-            Some(CallRecord::Waiting { token, kind, data }) => hook::ToolDecision::Suspend {
-                kind: kind.clone(),
-                data: suspend_payload(token, &e.call, data),
-            },
-            Some(CallRecord::Answered { decision, .. }) => match decision.clone() {
-                WaitDecision::Allow => hook::ToolDecision::Run(e),
-                WaitDecision::Deny { reason } => {
-                    let _ = self
-                        .journal
-                        .record_call(
-                            &key,
-                            &e.call.id,
-                            &e.call.name,
-                            CallRecord::Denied {
-                                reason: reason.clone(),
-                            },
-                        )
-                        .await;
-                    hook::ToolDecision::Deny(reason)
-                }
-                WaitDecision::Result { result } => {
-                    let _ = self
-                        .journal
-                        .record_call(
-                            &key,
-                            &e.call.id,
-                            &e.call.name,
-                            CallRecord::Completed {
-                                result: result.clone(),
-                                state_writes: Vec::new(),
-                                custom: Vec::new(),
-                            },
-                        )
-                        .await;
-                    hook::ToolDecision::Result(result)
-                }
-            },
-            Some(CallRecord::Started) => match self.classify_crash(&e.call) {
-                CrashRecovery::Retry => hook::ToolDecision::Run(e),
-                CrashRecovery::Deny(reason) => {
-                    let _ = self
-                        .journal
-                        .record_call(
-                            &key,
-                            &e.call.id,
-                            &e.call.name,
-                            CallRecord::Denied {
-                                reason: reason.clone(),
-                            },
-                        )
-                        .await;
-                    hook::ToolDecision::Deny(reason)
-                }
-                CrashRecovery::Suspend { kind, data } => {
-                    let token = new_id();
-                    if let Err(err) = self
-                        .journal
-                        .record_call(
-                            &key,
-                            &e.call.id,
-                            &e.call.name,
-                            CallRecord::Waiting {
-                                token: token.clone(),
-                                kind: kind.clone(),
-                                data: data.clone(),
-                            },
-                        )
-                        .await
-                    {
-                        return journal_suspend(&e.call, err);
-                    }
-                    hook::ToolDecision::Suspend {
-                        kind,
-                        data: suspend_payload(&token, &e.call, &data),
-                    }
-                }
-            },
-            None => hook::ToolDecision::Run(e),
+    /// The batch of `key`, refused for a session whose hooks haven't run.
+    fn batch(&self, key: &CallKey) -> Result<BatchKey, JournalError> {
+        if !self.sessions.lock().unwrap().contains(&key.session) {
+            return Err(JournalError::new(format!(
+                "durable's hooks aren't registered in session {}",
+                key.session
+            )));
         }
+        Ok(BatchKey::new(key.session.clone(), key.batch.clone()))
     }
 
-    async fn on_tool_call_after(&self, e: hook::ToolCall, cx: &HookCx) -> hook::ToolDecision {
-        let Some(key) = Self::batch_key(cx) else {
-            return hook::ToolDecision::Run(e);
-        };
-        let batch = match self.journal.load_batch(&key).await {
-            Ok(b) => b,
-            Err(err) => return journal_suspend(&e.call, err),
-        };
-        match batch.get(&e.call.id) {
-            Some(CallRecord::Started) => hook::ToolDecision::Run(e),
-            Some(CallRecord::Answered {
-                decision: WaitDecision::Allow,
-                ..
-            }) => {
-                if let Err(err) = self
-                    .journal
-                    .record_call(&key, &e.call.id, &e.call.name, CallRecord::Started)
-                    .await
-                {
-                    return journal_suspend(&e.call, err);
-                }
-                hook::ToolDecision::Run(e)
-            }
-            _ => {
-                for gate in &self.gates {
-                    match gate.eval(&e.call, cx) {
-                        GateDecision::Allow => {}
-                        GateDecision::Deny(reason) => {
-                            let _ = self
-                                .journal
-                                .record_call(
-                                    &key,
-                                    &e.call.id,
-                                    &e.call.name,
-                                    CallRecord::Denied {
-                                        reason: reason.clone(),
-                                    },
-                                )
-                                .await;
-                            return hook::ToolDecision::Deny(reason);
-                        }
-                        GateDecision::Suspend { kind, data } => {
-                            let token = new_id();
-                            if let Err(err) = self
-                                .journal
-                                .record_call(
-                                    &key,
-                                    &e.call.id,
-                                    &e.call.name,
-                                    CallRecord::Waiting {
-                                        token: token.clone(),
-                                        kind: kind.clone(),
-                                        data: data.clone(),
-                                    },
-                                )
-                                .await
-                            {
-                                return journal_suspend(&e.call, err);
-                            }
-                            return hook::ToolDecision::Suspend {
-                                kind,
-                                data: suspend_payload(&token, &e.call, &data),
-                            };
-                        }
-                    }
-                }
-                if let Err(err) = self
-                    .journal
-                    .record_call(&key, &e.call.id, &e.call.name, CallRecord::Started)
-                    .await
-                {
-                    return journal_suspend(&e.call, err);
-                }
-                hook::ToolDecision::Run(e)
-            }
-        }
-    }
-
-    async fn on_tool_result(&self, e: hook::ToolResult, cx: &HookCx) -> hook::ToolResult {
-        let Some(key) = Self::batch_key(cx) else {
-            return e;
-        };
-        let record = match &e.result {
-            Ok(r) => CallRecord::Completed {
-                result: r.clone(),
-                state_writes: e.state_writes.clone(),
-                custom: e.custom.clone(),
-            },
-            Err(ToolFailure::Denied { reason }) => CallRecord::Denied {
-                reason: reason.clone(),
-            },
-            // Interrupted / Panicked / UnknownTool / InvalidInput: do not overwrite a `Started`
-            // marker with `Completed` when interrupted; record non-interrupted failures as
-            // completed error results only if the call actually failed deterministically.
-            Err(ToolFailure::Interrupted) => return e,
-            Err(other) => CallRecord::Completed {
-                result: manifatura_core::ToolResult::error(other.to_string()),
-                state_writes: Vec::new(),
-                custom: Vec::new(),
-            },
-        };
-        let _ = self
-            .journal
-            .record_call(&key, &e.call.id, &e.call.name, record)
-            .await;
-        e
-    }
-
-    async fn on_tool_batch_committed(&self, session: &SessionId) {
-        let key = self.active_batches.lock().unwrap().remove(session);
-        if let Some(key) = key {
-            let _ = self.journal.clear_batch(&key).await;
-        }
+    async fn entry(
+        &self,
+        batch: &BatchKey,
+        call: &ToolCall,
+    ) -> Result<Option<CallEntry>, JournalError> {
+        let mut calls = self.storage.load_batch(batch).await.map_err(error)?;
+        Ok(calls.remove(&call.id))
     }
 }
 
-fn suspend_payload(token: &str, call: &ToolCall, data: &Value) -> Value {
+fn error(e: StorageError) -> JournalError {
+    JournalError::new(e)
+}
+
+/// What the waiting code and whoever answers get to know about a wait.
+fn wait_payload(token: &str, call: &ToolCall, data: &Value) -> Value {
     json!({
         "token": token,
         "call_id": call.id,
@@ -497,13 +271,154 @@ fn suspend_payload(token: &str, call: &ToolCall, data: &Value) -> Value {
     })
 }
 
-fn journal_suspend(call: &ToolCall, err: JournalError) -> hook::ToolDecision {
-    hook::ToolDecision::Suspend {
-        kind: "durable.journal_error".into(),
-        data: json!({
-            "call_id": call.id,
-            "tool": call.name,
-            "error": err.to_string(),
-        }),
+#[async_trait]
+impl Journal for Durable {
+    async fn lookup(&self, key: &CallKey, call: &ToolCall) -> Result<Found, JournalError> {
+        let batch = self.batch(key)?;
+        let Some(entry) = self.entry(&batch, call).await? else {
+            return Ok(Found::New);
+        };
+        if !entry.is_for(call) {
+            return Ok(Found::Changed);
+        }
+        Ok(match entry.record {
+            CallRecord::Completed {
+                result,
+                state_writes,
+                custom,
+            } => {
+                let mut r = Recorded::new(Ok(result));
+                r.state_writes = state_writes;
+                r.custom = custom;
+                Found::Completed(r)
+            }
+            CallRecord::Failed { failure } => Found::Completed(Recorded::new(Err(failure))),
+            CallRecord::Answered { decision, .. } => match decision {
+                WaitDecision::Deny { reason } => {
+                    Found::Completed(Recorded::new(Err(ToolFailure::Denied { reason })))
+                }
+                WaitDecision::Result { result } => Found::Completed(Recorded::new(Ok(result))),
+                // Allowed: asked about again, where the gate that waited allows it.
+                _ => Found::New,
+            },
+            // Still waiting: the gate that waits suspends it again.
+            CallRecord::Waiting { .. } => Found::New,
+            CallRecord::Started => match self.classify_crash(call) {
+                CrashRecovery::Retry => Found::Started(Restart::RunAgain),
+                CrashRecovery::Deny(reason) => {
+                    Found::Started(Restart::Answer(Err(ToolFailure::Denied { reason })))
+                }
+                CrashRecovery::Suspend { kind, data } => {
+                    let token = new_id();
+                    let payload = wait_payload(&token, call, &data);
+                    let waiting = CallRecord::Waiting {
+                        token,
+                        kind: kind.clone(),
+                        data,
+                    };
+                    self.storage
+                        .record_call(&batch, call, waiting)
+                        .await
+                        .map_err(error)?;
+                    Found::Started(Restart::Answer(Err(ToolFailure::Suspended {
+                        kind,
+                        data: payload,
+                    })))
+                }
+            },
+        })
     }
+
+    async fn start(&self, key: &CallKey, call: &ToolCall) -> Result<(), JournalError> {
+        let batch = self.batch(key)?;
+        self.storage
+            .record_call(&batch, call, CallRecord::Started)
+            .await
+            .map_err(error)
+    }
+
+    async fn record(
+        &self,
+        key: &CallKey,
+        call: &ToolCall,
+        recorded: &Recorded,
+    ) -> Result<(), JournalError> {
+        let batch = self.batch(key)?;
+        let record = match &recorded.outcome {
+            Ok(result) => CallRecord::Completed {
+                result: result.clone(),
+                state_writes: recorded.state_writes.clone(),
+                custom: recorded.custom.clone(),
+            },
+            Err(failure) => CallRecord::Failed {
+                failure: failure.clone(),
+            },
+        };
+        self.storage
+            .record_call(&batch, call, record)
+            .await
+            .map_err(error)
+    }
+}
+
+/// What `gates` say about `action`, keeping a suspension as a wait.
+async fn gate(
+    gates: &[Gate],
+    storage: &dyn Storage,
+    action: &Action,
+    cx: &HookCx,
+) -> Authorization {
+    let (Some(id), Some(entry)) = (&action.call_id, cx.last_message_entry()) else {
+        return Authorization::Allow;
+    };
+    let call = ToolCall {
+        id: id.clone(),
+        name: action.name.clone(),
+        input: action.input.clone(),
+    };
+    let batch = BatchKey::new(cx.session_id().clone(), entry);
+    let suspend_on = |e: StorageError| Authorization::Suspend {
+        kind: "journal".into(),
+        data: json!({ "error": e.to_string() }),
+    };
+    let kept = match storage.load_batch(&batch).await {
+        Ok(mut calls) => calls.remove(id).filter(|e| e.is_for(&call)),
+        Err(e) => return suspend_on(e),
+    };
+    match kept.map(|e| e.record) {
+        Some(CallRecord::Answered {
+            decision: WaitDecision::Allow,
+            ..
+        }) => return Authorization::Allow,
+        Some(CallRecord::Waiting { token, kind, data }) => {
+            return Authorization::Suspend {
+                kind,
+                data: wait_payload(&token, &call, &data),
+            };
+        }
+        _ => {}
+    }
+    for gate in gates {
+        match (gate.f)(action, cx) {
+            GateDecision::Allow => {}
+            GateDecision::Deny(reason) => return Authorization::Deny(reason),
+            GateDecision::Suspend { kind, data } => {
+                let token = new_id();
+                let payload = wait_payload(&token, &call, &data);
+                let waiting = CallRecord::Waiting {
+                    token,
+                    kind: kind.clone(),
+                    data,
+                };
+                if let Err(e) = storage.record_call(&batch, &call, waiting).await {
+                    return suspend_on(e);
+                }
+                return Authorization::Suspend {
+                    kind,
+                    data: payload,
+                };
+            }
+        }
+    }
+    Authorization::Allow
 }

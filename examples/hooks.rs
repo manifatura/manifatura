@@ -1,6 +1,7 @@
 //! Behaviour as hooks: the loop decides nothing, the app composes what it wants.
 //!
-//! - an approval gate: `delete_note` asks on the terminal before it runs;
+//! - an approval: `delete_note` asks on the terminal before it runs (`actions::ask`, with the
+//!   `Actions` runner that asks it);
 //! - the words the model reads when a call fails, the agent's own;
 //! - an input hook: `/notes` is answered locally, without a model call;
 //! - a context meter after every step;
@@ -13,7 +14,7 @@
 use std::io::{BufRead, Write};
 
 use manifatura::{
-    Agent, ErrorKind, Event, Hooks, Runtime, SessionId, Tool, ToolFailure, ToolResult, hook,
+    Agent, ErrorKind, Event, Runtime, SessionId, Tool, ToolFailure, ToolResult, actions, hook,
     providers,
 };
 use schemars::JsonSchema;
@@ -24,27 +25,21 @@ struct Note {
     text: String,
 }
 
-/// Asks before tools named in `tools` run. A bundle is just a function returning `Hooks`.
-fn approve(tools: &'static [&'static str]) -> Hooks {
-    Hooks::new().on(move |e: hook::ToolCall, _cx| async move {
-        if !tools.contains(&e.call.name.as_str()) {
-            return hook::ToolDecision::Run(e);
-        }
-        let question = format!("\nallow {} {}? [y/N] ", e.call.name, e.call.input);
-        let yes = tokio::task::spawn_blocking(move || {
-            eprint!("{question}");
-            let mut line = String::new();
-            std::io::stdin().lock().read_line(&mut line).ok();
-            line.trim().eq_ignore_ascii_case("y")
-        })
-        .await
-        .unwrap_or(false);
-        if yes {
-            hook::ToolDecision::Run(e)
-        } else {
-            hook::ToolDecision::Deny("the user declined".into())
-        }
+/// Your UI: asks on the terminal whether `action` may happen.
+async fn ask_on_the_terminal(action: actions::Action) -> actions::Answer {
+    let question = format!("\nallow {} {}? [y/N] ", action.name, action.input);
+    let yes = tokio::task::spawn_blocking(move || {
+        eprint!("{question}");
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line).ok();
+        line.trim().eq_ignore_ascii_case("y")
     })
+    .await
+    .unwrap_or(false);
+    match yes {
+        true => actions::Answer::Allow,
+        false => actions::Answer::Deny(Some("the user declined".into())),
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -65,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let agent = Agent::new("You keep the user's notes with your tools.")
         .tools([&add, &delete])
-        .hooks(approve(&["delete_note"]))
+        .hooks(actions::ask(["delete_note"], ask_on_the_terminal))
         // The loop reports why a call has no result; the agent says it to the model.
         .on(|mut e: hook::ToolResult, _cx| async move {
             if let Err(failure) = &e.result {
@@ -100,7 +95,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             hook::Recover::Fail
         });
 
-    let rt = Runtime::builder().provider(providers::from_env()?).build();
+    let rt = Runtime::builder()
+        .provider(providers::from_env()?)
+        // Asks the `Authorize` hooks, such as the one `ask` added, before each call runs.
+        .runner(actions::Actions::new())
+        .build();
     let session = rt.session(&agent, SessionId::new());
     let prompt = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
     let prompt = if prompt.is_empty() {

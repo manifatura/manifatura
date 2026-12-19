@@ -1,27 +1,30 @@
-//! Durable execution for [`manifatura_core`]: crash-resumable turns, write-ahead tool journaling,
-//! idempotency policies, and process-surviving approvals.
+//! Durable execution for manifatura: turns that survive a crash, calls that never run twice
+//! unasked, and approvals that outlive the process.
 //!
-//! Everything in this crate builds strictly on `manifatura-core`'s public API (`Hooks`,
-//! [`Session::resume`](manifatura_core::Session::resume),
-//! [`hook::UnfinishedCalls`](manifatura_core::hook::UnfinishedCalls), and
-//! [`ToolDecision::Suspend`](manifatura_core::hook::ToolDecision::Suspend)). Conversation history
-//! stays in [`Store`](manifatura_core::Store), while ephemeral in-flight checkpoints and pending
-//! wait indexes live in a [`Journal`].
+//! [`Durable`] is a journal for `manifatura-actions`' [`Actions`](manifatura_actions::Actions)
+//! runner, keeping each call in [`Storage`]: the conversation stays in the session's
+//! [`Store`](manifatura_core::Store), the calls in flight and the waits on them here. Its
+//! [`hooks`](Durable::hooks) send unanswered calls back through `Actions` after a restart, and
+//! its [`gates`](Durable::gates) keep waits answered from any process.
 //!
 //! ```no_run
-//! # async fn demo(rt: manifatura_core::Runtime) -> Result<(), manifatura_core::Error> {
+//! # async fn demo(provider: impl manifatura_core::Provider + 'static) -> Result<(), manifatura_core::Error> {
 //! use std::sync::Arc;
-//! use manifatura_core::{Agent, SessionId};
-//! use manifatura_durable::{Durable, DurableApprovals, MemoryJournal};
+//! use manifatura_actions::Actions;
+//! use manifatura_core::{Agent, Runtime, SessionId};
+//! use manifatura_durable::{Durable, DurableApprovals, FileStorage, Storage};
 //!
-//! let journal = Arc::new(MemoryJournal::new());
-//! let approvals = DurableApprovals::new(journal.clone());
-//! let durable = Durable::new(journal)
-//!     .idempotent_tools(["read", "grep", "glob"])
-//!     .gate(approvals.gate_by(|call| call.name == "exec_command", "approval"));
+//! let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(".durable").unwrap());
+//! let approvals = DurableApprovals::new(storage.clone());
+//! let durable = Durable::with(storage).idempotent_tools(["read", "grep", "glob"]);
 //!
-//! let agent = Agent::new("Be helpful.").hooks(durable.hooks());
-//! let session = rt.session(&agent, SessionId::from("job-1"));
+//! let rt = Runtime::builder()
+//!     .provider(provider)
+//!     .runner(Actions::new().journal(durable.clone()))
+//!     .hooks(durable.hooks())
+//!     .hooks(durable.gates([approvals.gate_by(|a| a.name == "exec_command", "approval")]))
+//!     .build();
+//! let session = rt.session(&Agent::new("Be helpful."), SessionId::from("job-1"));
 //! let outcome = session.prompt("Inspect the repo").await?.wait().await?;
 //! # let _ = outcome;
 //! # Ok(()) }
@@ -32,7 +35,7 @@
 
 mod approve;
 mod durable;
-mod journal;
+mod storage;
 
 #[cfg(feature = "testing")]
 #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
@@ -40,7 +43,7 @@ pub mod testing;
 
 pub use approve::DurableApprovals;
 pub use durable::{CrashRecovery, Durable, Gate, GateDecision};
-pub use journal::{
-    BatchKey, CallRecord, FileJournal, Journal, JournalError, MemoryJournal, PendingWait,
-    WaitDecision,
+pub use storage::{
+    BatchKey, CallEntry, CallRecord, FileStorage, MemoryStorage, PendingWait, Storage,
+    StorageError, WaitDecision,
 };

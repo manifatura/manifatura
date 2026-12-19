@@ -51,8 +51,8 @@ impl std::fmt::Display for Reply {
     }
 }
 
-/// A turn paused cleanly by a hook ([`ToolDecision::Suspend`](crate::hook::ToolDecision::Suspend)
-/// or [`HookCx::suspend`](crate::HookCx::suspend)). Continue later with [`Session::resume`].
+/// A turn paused cleanly: by a hook ([`HookCx::suspend`](crate::HookCx::suspend)) or a call
+/// that ended [`ToolFailure::Suspended`](crate::ToolFailure::Suspended). Continue later with [`Session::resume`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct Suspended {

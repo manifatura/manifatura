@@ -2,7 +2,7 @@
 
 use std::ops::ControlFlow;
 
-use manifatura_core::{HookEvent, ToolCx};
+use manifatura_core::{HookEvent, Tool, ToolCx};
 use serde_json::Value;
 
 use crate::Action;
@@ -16,6 +16,8 @@ use crate::Action;
 pub struct Authorize {
     /// What is asked about.
     pub action: Action,
+    /// The tool, when the action is a tool call.
+    pub tool: Option<Tool>,
 }
 
 impl Authorize {
@@ -23,7 +25,14 @@ impl Authorize {
     pub fn new(action: impl Into<Action>) -> Self {
         Self {
             action: action.into(),
+            tool: None,
         }
+    }
+
+    /// Says which tool the call runs.
+    pub fn tool(mut self, tool: Tool) -> Self {
+        self.tool = Some(tool);
+        self
     }
 }
 

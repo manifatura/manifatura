@@ -1,6 +1,6 @@
 # Approvals
 
-An approval is a question to a person before an action happens: a tool call, or anything else the app asks about, such as a connection to a host ([`Authorize`](hooks.md#asking-hooks-from-a-tool)). `actions::ask` asks through a callback, for an app where the question and the answer happen in one place ([hooks](hooks.md#ask-before-a-tool-runs)). This guide covers the two pieces for the rest: `actions::Approvals`, pending requests any client can answer, and `manifatura-policy`, rules deciding which calls ask at all.
+An approval is a question to a person before an action happens: a tool call, or anything else the app asks about, such as a connection to a host ([`Authorize`](actions.md#authorize)). `actions::ask` asks through a callback, for an app where the question and the answer happen in one place ([hooks](hooks.md#ask-before-a-tool-runs)). This guide covers the two pieces for the rest: `actions::Approvals`, pending requests any client can answer, and `manifatura-policy`, rules deciding which calls ask at all.
 
 The hooks that ask about tool calls answer `actions::Authorize`, which `actions::Actions`, the runtime's tool runner, asks before each call runs. Without it they would never be asked, so they stop the turn (`Error::Stopped`, kind `no_actions_runner`) instead.
 
@@ -47,7 +47,7 @@ When the turn is aborted, or whatever asked goes away unanswered (its session cl
 
 ## Policy
 
-The `policy` feature (the `manifatura-policy` crate) decides which actions happen, which ask and which are refused, from rules. An action is a tool call, or anything a tool or hook asks to authorize ([`Authorize`](hooks.md#asking-hooks-from-a-tool)), such as a connection to a host:
+The `policy` feature (the `manifatura-policy` crate) decides which actions happen, which ask and which are refused, from rules. An action is a tool call, or anything a tool asks to authorize ([`Authorize`](actions.md#authorize)), such as a connection to a host:
 
 ```toml
 allow = ["exec_command(git commit)", "web_fetch(*.rust-lang.org)", "mcp__exa__*"]
@@ -95,7 +95,8 @@ let policy = Policy::new()
 `Policy::session_tree` names the tree of sessions an "always" answer holds in, such as a session and its children (`|cx| cx.root().to_string()`, [`HookCx::root`](child-agents.md#child-sessions)). `Policy::denies_tool` says whether a `deny` rule refuses every call of a tool, and `Policy::hide_denied` is a `Step` hook that leaves such tools out of every model call, worked out again at each step so a rule added or removed mid-session counts at the next call; a rule with a pattern hides nothing. Register it after the hooks that add tools and before `kit::catalog`, so a hidden deferred tool cannot be found or run either. The call is still checked when made: hiding is not the guarantee. A request names the agent acting (`Request::agent`).
 
 ```rust
-use manifatura::policy::{Action, Effect, Policy, Resources, Rules};
+use manifatura::actions::Actions;
+use manifatura::policy::{Effect, Policy, Resources, Rules};
 
 let rules: Rules = toml::from_str(&std::fs::read_to_string(".myapp/rules.toml")?)?;
 let policy = Policy::new()
@@ -110,14 +111,11 @@ let policy = Policy::new()
     .on_grant(|rule, place| save_rule(rule, place)); // keep what "allow and remember" adds
 let agent = Agent::new("…")
     .hooks(policy.hide_denied())
-    .hooks(policy.tool_calls(&approvals))
-    // A redirect `web_fetch` asks about is decided as a fetch of where it goes.
-    .hooks(policy.authorize(&approvals, |r: &tools::fetch::Redirect| {
-        Action::new("web_fetch", json!({ "url": r.to }))
-            .summary(format!("follow a redirect from {} to {}", r.from, r.to))
-    }));
+    // Every call, and every redirect `web_fetch` asks about, decided as a fetch of where it goes.
+    .hooks(policy.hooks(&approvals));
+let rt = Runtime::builder().provider(provider).runner(Actions::new()).build();
 ```
 
-`Policy::tool_calls` runs the policy as a `ToolCall` hook, and `Policy::authorize` as an `Authorize<T>` hook, turning each `T` into an `Action`; both ask through `Approvals`. A question about an action with resources offers grants, the rules that would allow it next time, one per resource not yet allowed (`exec_command(git add), exec_command(git commit)`; `web_fetch(docs.rs)`), and none when any of them has no grant or they could not all be read. The code asking may propose its own (`Action::grant`, such as `*.github.com` for a fetch from `api.github.com`), offered when they cover every such resource. The reason shown is the action's `justification` field when it has one (as an `exec_command` asking to leave the sandbox does), or the guard or rule that asks. A denial or a question names the rule, with its agent and source. A grant kept in one session holds in every session sharing the policy. With `Policy::grant_in(place, source)`, a question offers each place to keep grants in, the first by default, and `on_grant` hears the rule and the place chosen. A grant kept in a place joins as its source at once, limits included, and a place whose source a `limit` keeps from allowing the action is not offered for it. An action without resources offers no grant, unless `Policy::grant_whole` picks it: then one that asks with no rule deciding it offers a rule for the whole action, by its alias. "Always" holds for the same input of an action with resources, and for the whole action otherwise. `Policy::defaults` lists the defaults named with `Policy::when_named` or `Policy::default_for`, with the overall default last.
+`Policy::hooks` runs the policy as an `actions::Authorize` hook, for every action `Actions` asks about: each tool call, named by its tool with its alias, and what a tool asks about while it runs (`actions::authorize`). It asks through `Approvals`. A question about an action with resources offers grants, the rules that would allow it next time, one per resource not yet allowed (`exec_command(git add), exec_command(git commit)`; `web_fetch(docs.rs)`), and none when any of them has no grant or they could not all be read. The code asking may propose its own (`Action::grant`, such as `*.github.com` for a fetch from `api.github.com`), offered when they cover every such resource. The reason shown is the action's `justification` field when it has one (as an `exec_command` asking to leave the sandbox does), or the guard or rule that asks. A denial or a question names the rule, with its agent and source. A grant kept in one session holds in every session sharing the policy. With `Policy::grant_in(place, source)`, a question offers each place to keep grants in, the first by default, and `on_grant` hears the rule and the place chosen. A grant kept in a place joins as its source at once, limits included, and a place whose source a `limit` keeps from allowing the action is not offered for it. An action without resources offers no grant, unless `Policy::grant_whole` picks it: then one that asks with no rule deciding it offers a rule for the whole action, by its alias. "Always" holds for the same input of an action with resources, and for the whole action otherwise. `Policy::defaults` lists the defaults named with `Policy::when_named` or `Policy::default_for`, with the overall default last.
 
 Rules are not a security boundary: a program can be renamed or reached through a script. Keep commands in a [sandbox](tools.md#a-sandbox) and let rules decide what may leave it.

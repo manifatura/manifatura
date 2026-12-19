@@ -96,6 +96,43 @@ async fn resume_handles_empty_finished_and_user_leaves() {
     assert!(p2.requests().is_empty());
 }
 
+/// A runner that answers a call from its checkpoint, suspends `b` until approved, and
+/// checkpoints what each call it runs returns.
+struct Checkpoints {
+    cp: Arc<Mutex<Vec<(String, String)>>>,
+    approved: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ToolRunner for Checkpoints {
+    async fn run(&self, call: &ToolCall, tool: &Tool, cx: ToolCx) -> ToolOutcome {
+        let kept = self
+            .cp
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| *id == call.id)
+            .cloned();
+        if let Some((_, out)) = kept {
+            return Ok(ToolResult::ok(out));
+        }
+        if call.name == "b" && !self.approved.load(Ordering::SeqCst) {
+            return Err(ToolFailure::Suspended {
+                kind: "approval".into(),
+                data: json!({ "call_id": call.id }),
+            });
+        }
+        let outcome = tool.call(call.input.clone(), cx).await;
+        if let Ok(r) = &outcome {
+            self.cp
+                .lock()
+                .unwrap()
+                .push((call.id.clone(), r.output.clone()));
+        }
+        outcome
+    }
+}
+
 #[tokio::test]
 async fn suspend_mid_batch_runs_planned_calls_and_resumes_cleanly_across_restarts() {
     let store = mem();
@@ -114,8 +151,6 @@ async fn suspend_mid_batch_runs_planned_calls_and_resumes_cleanly_across_restart
                        ran_c: Arc<AtomicUsize>,
                        cp: Arc<Mutex<Vec<(String, String)>>>,
                        approved: Arc<AtomicBool>| {
-        let cp_call = cp.clone();
-        let cp_res = cp;
         Agent::new("x")
             .tool(counting_tool("a", ran_a, "res-a"))
             .tool(counting_tool("b", ran_b, "res-b"))
@@ -123,43 +158,10 @@ async fn suspend_mid_batch_runs_planned_calls_and_resumes_cleanly_across_restart
             .on(|e: hook::UnfinishedCalls, _cx| async move {
                 hook::UnfinishedDecision::Continue(e.tools)
             })
-            .on(move |e: hook::ToolCall, _cx| {
-                let cp_call = cp_call.clone();
-                let approved = approved.clone();
-                async move {
-                    if let Some((_, out)) = cp_call
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .find(|(id, _)| *id == e.call.id)
-                        .cloned()
-                    {
-                        return hook::ToolDecision::Result(ToolResult::ok(out));
-                    }
-                    if e.call.name == "b" && !approved.load(Ordering::SeqCst) {
-                        return hook::ToolDecision::Suspend {
-                            kind: "approval".into(),
-                            data: json!({ "call_id": e.call.id }),
-                        };
-                    }
-                    hook::ToolDecision::Run(e)
-                }
-            })
-            .on(move |e: hook::ToolResult, _cx| {
-                let cp_res = cp_res.clone();
-                async move {
-                    if let Ok(r) = &e.result {
-                        cp_res
-                            .lock()
-                            .unwrap()
-                            .push((e.call.id.clone(), r.output.clone()));
-                    }
-                    e
-                }
-            })
+            .runner(Checkpoints { cp, approved })
     };
 
-    // First process: model calls [a, b, c]; a runs and checkpoints, b suspends, c never starts.
+    // First process: model calls [a, b, c]; a and c run and checkpoint, b suspends.
     let p1 = ScriptedProvider::new().calls(&[("a", json!({})), ("b", json!({})), ("c", json!({}))]);
     let rt1 = runtime(&p1, store.clone());
     let agent1 = build_agent(
@@ -189,7 +191,7 @@ async fn suspend_mid_batch_runs_planned_calls_and_resumes_cleanly_across_restart
     );
     assert_eq!(ran_a.load(Ordering::SeqCst), 1);
     assert_eq!(ran_b.load(Ordering::SeqCst), 0);
-    assert_eq!(ran_c.load(Ordering::SeqCst), 0);
+    assert_eq!(ran_c.load(Ordering::SeqCst), 1);
 
     // No Role::Tool message was committed yet; all 3 calls remain unanswered.
     let snap = s1.inspect().await.unwrap();
@@ -227,7 +229,7 @@ async fn suspend_mid_batch_runs_planned_calls_and_resumes_cleanly_across_restart
         .into_reply()
         .expect("replied");
     assert_eq!(reply.text, "all three done");
-    // `a` was replayed from checkpoint (still 1); `b` and `c` ran once each.
+    // `a` and `c` were replayed from checkpoint (still 1); `b` ran once.
     assert_eq!(ran_a.load(Ordering::SeqCst), 1);
     assert_eq!(ran_b.load(Ordering::SeqCst), 1);
     assert_eq!(ran_c.load(Ordering::SeqCst), 1);
@@ -342,7 +344,7 @@ async fn hook_cx_boundary_getters_and_tool_result_writes_stay_in_sync() {
                     cx.last_branch().map(str::to_string),
                     cx.entry_count(),
                 ));
-                hook::ToolDecision::Run(e)
+                e
             }
         })
         .on(move |e: hook::ToolResult, _cx: HookCx| {

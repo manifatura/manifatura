@@ -34,7 +34,7 @@
 //!     .build();
 //! let agent = Agent::new(instructions)
 //!     .tools(tools)
-//!     // A skill already in the context is not loaded again.
+//!     // After a compaction, a skill loads in full again.
 //!     .hooks(skills.hooks())
 //!     // The skill tool keeps its results, so trimming leaves the instructions whole.
 //!     .hooks(compaction::trim_results(8_000, 2_000));
@@ -47,7 +47,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use manifatura_core::{Env, FileKind, Hooks, Tool, ToolError, ToolResult, hook};
+use manifatura_core::{Env, FileKind, Hooks, Tool, ToolError, hook};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -484,6 +484,13 @@ impl SkillSet {
                         .get("name")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
+                    // Its instructions are still in the context.
+                    if cx.state::<bool>(&format!("{LOADED}{name}")) == Some(true) {
+                        return Ok(format!(
+                            "The skill {name:?} is already loaded earlier in this conversation; \
+                             its instructions there still apply."
+                        ));
+                    }
                     let known = set.visibility(name).for_model();
                     match set
                         .activation(name, cx.env().as_ref())
@@ -507,38 +514,21 @@ impl SkillSet {
         )
     }
 
-    /// Hooks that load each skill once, as the [Agent Skills](https://agentskills.io) guide
-    /// advises: a [`SKILL_TOOL`] call for a skill the tool already loaded in the session is
-    /// answered with a short note instead of the instructions again, since they are still in
-    /// the context. A compaction forgets what was loaded, as its summary may have dropped the
-    /// instructions, so the next call loads them in full. Register them beside the
-    /// [tool](Self::tool); without them every call loads the skill.
+    /// Hooks that forget, at a compaction, which skills the [tool](Self::tool) loaded. The
+    /// tool loads each skill once, as the [Agent Skills](https://agentskills.io) guide advises:
+    /// a call for a skill it already loaded in the session gets a short note instead of the
+    /// instructions again, since they are still in the context. A compaction's summary may
+    /// have dropped them, so after one these hooks let the next call load them in full.
+    /// Register them beside the tool.
     pub fn hooks(&self) -> Hooks {
-        Hooks::new()
-            .on(|e: hook::ToolCall, cx| {
-                let name = (e.call.name == SKILL_TOOL)
-                    .then(|| e.call.input.get("name").and_then(Value::as_str))
-                    .flatten()
-                    .filter(|name| cx.state::<bool>(&format!("{LOADED}{name}")) == Some(true))
-                    .map(str::to_owned);
-                async move {
-                    match name {
-                        Some(name) => hook::ToolDecision::Result(ToolResult::ok(format!(
-                            "The skill {name:?} is already loaded earlier in this conversation; \
-                             its instructions there still apply."
-                        ))),
-                        None => hook::ToolDecision::Run(e),
-                    }
+        Hooks::new().on(|_: hook::Compacted, cx| {
+            for key in cx.state_map().into_keys() {
+                if key.starts_with(LOADED) {
+                    cx.clear_state(key);
                 }
-            })
-            .on(|_: hook::Compacted, cx| {
-                for key in cx.state_map().into_keys() {
-                    if key.starts_with(LOADED) {
-                        cx.clear_state(key);
-                    }
-                }
-                async {}
-            })
+            }
+            async {}
+        })
     }
 
     /// The skills' names.
