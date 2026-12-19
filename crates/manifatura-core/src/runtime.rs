@@ -25,6 +25,7 @@ use crate::record::{
     Entry, Lineage, MemoryStore, Origin, RECORD_VERSION, Record, SessionId, Store, StoreError,
     new_id,
 };
+use crate::runner::{Runner, ToolRunner};
 use crate::turn::{self, TurnInput, TurnJob};
 use crate::types::{
     Effort, ErrorKind, Message, ModelRequest, Response, Role, StreamEvent, ToolSpec, Usage,
@@ -155,6 +156,7 @@ pub(crate) struct RtInner {
     model: Option<String>,
     hooks: Hooks,
     env: Arc<dyn Env>,
+    runner: Option<Runner>,
     sessions: Mutex<HashMap<SessionId, LiveRef>>,
 }
 
@@ -171,6 +173,7 @@ pub struct RuntimeBuilder {
     model: Option<String>,
     hooks: Hooks,
     env: Option<Arc<dyn Env>>,
+    runner: Option<Runner>,
 }
 
 impl std::fmt::Debug for RuntimeBuilder {
@@ -201,9 +204,17 @@ impl RuntimeBuilder {
         self
     }
 
-    /// The environment tools act in, unless an agent sets its own.
+    /// The environment tools act in, unless an agent sets its own or a session inherits its
+    /// parent's.
     pub fn env(mut self, env: impl Env + 'static) -> Self {
         self.env = Some(Arc::new(env));
+        self
+    }
+
+    /// How tool calls run ([`ToolRunner`]), unless an agent sets its own or a session inherits
+    /// its parent's. Without one, the loop invokes each call's tool.
+    pub fn runner(mut self, runner: impl ToolRunner) -> Self {
+        self.runner = Some(Runner::new(runner));
         self
     }
 
@@ -234,6 +245,7 @@ impl RuntimeBuilder {
                 model: self.model,
                 hooks: self.hooks,
                 env: self.env.unwrap_or_else(no_env_arc),
+                runner: self.runner,
                 sessions: Mutex::default(),
             }),
         }
@@ -269,11 +281,25 @@ impl Runtime {
     /// runtime returns that session, with the agent it was opened with. Must be called inside a
     /// tokio runtime.
     pub fn session(&self, agent: &Agent, id: SessionId) -> Session {
-        open(&self.inner, agent, id, None)
+        open(&self.inner, agent, id, None, None)
     }
 }
 
-fn open(rt: &Arc<RtInner>, agent: &Agent, id: SessionId, lineage: Option<Lineage>) -> Session {
+/// What a session started by another takes from it, unless its agent sets its own: where its
+/// tools act and how its calls run.
+#[derive(Clone)]
+pub(crate) struct Inherit {
+    pub(crate) env: Arc<dyn Env>,
+    pub(crate) runner: Option<Runner>,
+}
+
+fn open(
+    rt: &Arc<RtInner>,
+    agent: &Agent,
+    id: SessionId,
+    lineage: Option<Lineage>,
+    inherit: Option<Inherit>,
+) -> Session {
     let mut sessions = rt.sessions.lock().unwrap();
     sessions.retain(|_, r| r.shared.strong_count() > 0);
     if let Some(r) = sessions.get(&id)
@@ -285,7 +311,7 @@ fn open(rt: &Arc<RtInner>, agent: &Agent, id: SessionId, lineage: Option<Lineage
             link: None,
         };
     }
-    start(&mut sessions, rt, agent, id, lineage, None)
+    start(&mut sessions, rt, agent, id, lineage, None, inherit)
 }
 
 fn start(
@@ -295,9 +321,16 @@ fn start(
     id: SessionId,
     lineage: Option<Lineage>,
     fork: Option<Vec<Entry>>,
+    inherit: Option<Inherit>,
 ) -> Session {
     let hooks = rt.hooks.clone().and(agent.hooks.clone());
+    let (env, runner) = match inherit {
+        Some(i) => (i.env, i.runner),
+        None => (rt.env.clone(), rt.runner.clone()),
+    };
     let shared = Arc::new(Shared {
+        env: agent.env.clone().unwrap_or(env),
+        runner: agent.runner.clone().or(runner),
         status: Mutex::default(),
         leaf: Mutex::default(),
         id: id.clone(),
@@ -345,6 +378,7 @@ pub(crate) fn open_child(
     origin: Origin,
     turn: Option<String>,
     link: Option<Abort>,
+    inherit: Inherit,
 ) -> Session {
     let (root, depth) = match parent_lineage {
         Some(l) => (l.root, l.depth + 1),
@@ -357,7 +391,7 @@ pub(crate) fn open_child(
         origin,
         turn,
     };
-    let mut child = open(rt, agent, id, Some(lineage));
+    let mut child = open(rt, agent, id, Some(lineage), Some(inherit));
     child.link = link;
     child
 }
@@ -413,6 +447,10 @@ pub(crate) struct Shared {
     pub(crate) rt: Arc<RtInner>,
     pub(crate) agent: Agent,
     pub(crate) hooks: Hooks,
+    /// Where its tools act: its agent's env, else its parent's, else the runtime's.
+    env: Arc<dyn Env>,
+    /// How its calls run, chosen as the env is.
+    pub(crate) runner: Option<Runner>,
     pub(crate) events: broadcast::Sender<Event>,
     /// What the session has that isn't recorded, as of the last event sent: events are sent
     /// under this lock, so [`Session::watch`] takes it and subscribes in one breath.
@@ -496,7 +534,16 @@ impl Shared {
             origin,
             turn,
             link,
+            self.inherit(),
         )
+    }
+
+    /// What a session started from this one inherits.
+    pub(crate) fn inherit(&self) -> Inherit {
+        Inherit {
+            env: self.env.clone(),
+            runner: self.runner.clone(),
+        }
     }
 
     /// Records that an append failed: the store may hold part of it.
@@ -619,7 +666,7 @@ impl Shared {
     }
 
     pub(crate) fn env(&self) -> &Arc<dyn Env> {
-        self.agent.env.as_ref().unwrap_or(&self.rt.env)
+        &self.env
     }
 
     pub(crate) fn status(&self) -> SessionStatus {
@@ -1503,7 +1550,15 @@ async fn fork(shared: &Shared, message_id: String, id: SessionId) -> Result<Sess
         if sessions.contains_key(&id) {
             return Err(StoreError::conflict(format!("session {id} exists")).into());
         }
-        start(&mut sessions, rt, &shared.agent, id, None, Some(log))
+        start(
+            &mut sessions,
+            rt,
+            &shared.agent,
+            id,
+            None,
+            Some(log),
+            Some(shared.inherit()),
+        )
     };
     session.shared.init().await?;
     Ok(session)

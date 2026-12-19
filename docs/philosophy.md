@@ -19,7 +19,7 @@ Core writes no text the model reads, no text a person reads, and no wire format.
 
 ## Events go to hooks, strategies are traits
 
-When the loop announces something, it runs hooks: every point an app may watch or change is a hook event. When the loop needs something done, it calls a trait: `Provider` answers, `Env` acts, `Store` keeps, `Tool` runs, `Estimator` counts. There is no third way to extend it.
+When the loop announces something, it runs hooks: every point an app may watch or change is a hook event. When the loop needs something done, it calls a trait: `Provider` answers, `Env` acts, `Store` keeps, `Tool` works, `ToolRunner` runs it, `Estimator` counts. There is no third way to extend it.
 
 ## Kit is an app
 

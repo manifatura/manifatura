@@ -6,18 +6,21 @@
 //! - [`FailingStore`] fails a store's writes or sessions when told to.
 //! - [`MemoryEnv`] keeps files in memory, and fails an operation on a path when told to.
 //! - [`tools`] has tools that misbehave.
-//! - [`EnvChecks`] and [`StoreChecks`] check an [`Env`](manifatura_core::Env) or a
-//!   [`Store`](manifatura_core::Store) against everything its docs promise.
+//! - [`EnvChecks`], [`StoreChecks`] and [`RunnerChecks`] check an
+//!   [`Env`](manifatura_core::Env), a [`Store`](manifatura_core::Store) or a
+//!   [`ToolRunner`](manifatura_core::ToolRunner) against everything its docs promise.
 
 #![warn(missing_debug_implementations, missing_docs)]
 
 mod env;
 mod env_checks;
 pub(crate) mod report;
+mod runner_checks;
 mod store_checks;
 pub use env::{EnvOp, MemoryEnv};
 pub use env_checks::{EnvChecks, Fresh};
 pub use report::{Failure, Report, Skipped};
+pub use runner_checks::RunnerChecks;
 pub use store_checks::StoreChecks;
 
 use std::collections::VecDeque;

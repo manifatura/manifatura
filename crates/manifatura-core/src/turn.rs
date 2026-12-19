@@ -701,8 +701,35 @@ enum BatchOutcome {
     Suspended { kind: String, data: Value },
 }
 
+/// How one call ended: with a result for the batch, or suspended
+/// ([`ToolFailure::Suspended`]), which holds the batch back.
+enum Ran {
+    Done(usize, ToolResult, CallWrites),
+    Suspended { kind: String, data: Value },
+}
+
+/// What the calls run so far left: their results, and the first suspension.
+#[derive(Default)]
+struct Settled {
+    done: Vec<Option<(ToolResult, CallWrites)>>,
+    suspended: Option<(String, Value)>,
+}
+
+impl Settled {
+    fn take(&mut self, ran: Ran) {
+        match ran {
+            Ran::Done(i, r, w) => self.done[i] = Some((r, w)),
+            Ran::Suspended { kind, data } => {
+                self.suspended.get_or_insert((kind, data));
+            }
+        }
+    }
+}
+
 /// Runs the `ToolCall` hooks in call order, then the calls still to run (in parallel, except
-/// sequential tools), each followed by its `ToolResult` hooks.
+/// sequential tools), each followed by its `ToolResult` hooks. A call that ends
+/// [`ToolFailure::Suspended`] lets the calls running beside it finish, starts no later one,
+/// and suspends the batch.
 async fn run_tools(
     shared: &Arc<Shared>,
     live: &Live,
@@ -756,31 +783,44 @@ async fn run_tools(
         return BatchOutcome::Suspended { kind, data };
     }
 
-    let mut done: Vec<Option<(ToolResult, CallWrites)>> = (0..calls.len()).map(|_| None).collect();
+    let mut settled = Settled {
+        done: (0..calls.len()).map(|_| None).collect(),
+        suspended: None,
+    };
     let mut group = Vec::new();
     for (i, p) in plans.iter().enumerate() {
         match p {
             Plan::Done(call, r) => {
                 let r = finish(shared, cx, turn, call, r.clone(), 0, &[], &[]).await;
-                done[i] = Some((r, CallWrites::default()));
+                settled.done[i] = Some((r, CallWrites::default()));
             }
             Plan::Run(call, tool) => {
-                let fut = run_one(shared, live, cx, turn, i, call, tool);
                 if tool.is_sequential() {
-                    for (j, r, w) in futures_util::future::join_all(group.drain(..)).await {
-                        done[j] = Some((r, w));
+                    for ran in futures_util::future::join_all(group.drain(..)).await {
+                        settled.take(ran);
                     }
-                    let (j, r, w) = fut.await;
-                    done[j] = Some((r, w));
+                    // A suspended call holds the batch: no call starts after it.
+                    if settled.suspended.is_some() {
+                        break;
+                    }
+                    let ran = run_one(shared, live, cx, turn, i, call, tool).await;
+                    settled.take(ran);
+                    if settled.suspended.is_some() {
+                        break;
+                    }
                 } else {
-                    group.push(fut);
+                    group.push(run_one(shared, live, cx, turn, i, call, tool));
                 }
             }
         }
     }
-    for (j, r, w) in futures_util::future::join_all(group).await {
-        done[j] = Some((r, w));
+    for ran in futures_util::future::join_all(group).await {
+        settled.take(ran);
     }
+    if let Some((kind, data)) = settled.suspended {
+        return BatchOutcome::Suspended { kind, data };
+    }
+    let done = settled.done;
 
     let mut batch = Batch {
         results: Vec::with_capacity(calls.len()),
@@ -822,7 +862,7 @@ async fn run_one(
     i: usize,
     call: &ToolCall,
     tool: &Tool,
-) -> (usize, ToolResult, CallWrites) {
+) -> Ran {
     let writes: Writes = Arc::default();
     let custom: Writes = Arc::default();
     let waited: Arc<std::sync::atomic::AtomicU64> = Arc::default();
@@ -838,6 +878,8 @@ async fn run_one(
         agent: shared.agent.clone(),
         lineage: shared.lineage().cloned(),
         turn: Some(turn.to_string()),
+        message_entry: cx.last_message_entry.clone(),
+        runner: shared.runner.clone(),
         hooks: Some(cx.clone()),
         waited: waited.clone(),
         log: {
@@ -867,7 +909,7 @@ async fn run_one(
     let abort = cx.abort.clone();
     let grace = shared.agent.abort_grace;
     let r = tokio::select! {
-        r = AssertUnwindSafe(tool.call(call.input.clone(), tcx)).catch_unwind() => {
+        r = AssertUnwindSafe(crate::runner::run(shared.runner.as_ref(), call, tool, tcx)).catch_unwind() => {
             r.unwrap_or_else(|payload| {
                 Err(ToolFailure::Panicked {
                     message: crate::hooks::panic_message(payload.as_ref()),
@@ -886,6 +928,10 @@ async fn run_one(
             }
         } => Err(ToolFailure::Interrupted),
     };
+    // Unsettled: nothing it wrote is kept, and its result hooks wait for the call to settle.
+    if let Err(ToolFailure::Suspended { kind, data }) = r {
+        return Ran::Suspended { kind, data };
+    }
     // How long it ran: not the time its hooks took to answer, such as a person approving.
     let ran_ms = (started.elapsed().as_millis() as u64)
         .saturating_sub(waited.load(std::sync::atomic::Ordering::Relaxed));
@@ -915,7 +961,7 @@ async fn run_one(
         state: state_writes,
         custom,
     };
-    (i, r, w)
+    Ran::Done(i, r, w)
 }
 
 /// Runs the `ToolResult` hooks for one call and reports what the model will read. A failure

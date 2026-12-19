@@ -2,7 +2,7 @@
 
 Tools never touch the filesystem or start processes themselves. They go through an `Env`: read, write, list and remove files, and run commands. The env decides where that happens. `tools::Local` is this machine; `sandbox::Sandbox` wraps an env so its commands run in a sandbox; a container, a VM or a remote host is an `Env` of your own. The tools do not change.
 
-The runtime has one env (`RuntimeBuilder::env`), and an agent can have its own (`Agent::env`). A tool reaches it as `cx.env()`. The [tools guide](tools.md#environments) covers `Local` and `Sandbox`.
+The runtime has one env (`RuntimeBuilder::env`), and an agent can have its own (`Agent::env`); a session another one started acts in its parent's env unless its agent sets one. A tool reaches it as `cx.env()`. The [tools guide](tools.md#environments) covers `Local` and `Sandbox`.
 
 This guide is about writing an env. The running example is [`examples/container-env.rs`](../examples/container-env.rs): a `Container` that works in a running Docker container through the `docker` CLI. `read`, `grep`, `glob`, `apply_patch`, `exec_command` and `write_stdin` all work in it unchanged:
 

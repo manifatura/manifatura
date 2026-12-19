@@ -83,6 +83,8 @@ The closure's second argument is a `ToolCx`:
 | `log(text)` | A line shown live as `action.log`, not sent to the model. |
 | `abort()` | Fires when the turn is aborted: long work should stop. With `Agent::abort_grace` set, a call still running after it is dropped and ends with `ToolFailure::Interrupted`. |
 | `call_id()`, `session_id()`, `runtime()` | Where the call comes from. |
+| `message_entry()` | The entry of the assistant message the call came from: with `call_id()`, it tells one batch of calls from another. |
+| `runner::<R>()` | The session's [runner](#how-calls-run), if it is an `R`. |
 
 A tool that needs a person (a confirmation, a choice) gets a handle to the app's UI in its closure, as any Rust closure would.
 
@@ -98,6 +100,32 @@ A tool that panics, or gets input that doesn't fit, ends with a `ToolFailure` (`
 | `.guideline(text)` | A line for the system prompt on when and how to use the tool (see [system prompts](system-prompts.md)). |
 
 A tool returning `ToolResult::ok(text).terminate()` ends the turn after its batch, without another model call.
+
+### How calls run
+
+Once the `ToolCall` hooks have changed a call and its tool is known, the loop runs it. Without a runner it invokes the tool. A `ToolRunner` runs it instead, deciding what happens around the run (asking first, keeping a record) and answering with the call's outcome:
+
+```rust
+struct Timed;
+
+#[async_trait]
+impl ToolRunner for Timed {
+    async fn run(&self, call: &ToolCall, tool: &Tool, cx: ToolCx) -> ToolOutcome {
+        let started = std::time::Instant::now();
+        let outcome = tool.call(call.input.clone(), cx.clone()).await;
+        cx.log(format!("{} took {:?}", call.name, started.elapsed()));
+        outcome
+    }
+}
+
+let rt = Runtime::builder().provider(p).runner(Timed).build();
+```
+
+A session has one runner, chosen as its env is: its agent's own (`Agent::runner`), else its parent's for a session another one started, else the runtime's (`RuntimeBuilder::runner`). A call the loop can't resolve (an unknown tool, input that isn't an object) never reaches it. `manifatura_testing::RunnerChecks` checks a runner against the trait's contract.
+
+### A call that can't settle yet
+
+A runner or a tool that can't answer yet, such as while a person decides, ends the call with `ToolFailure::Suspended { kind, data }`. The other calls of the batch finish and no later one starts; no `ToolResult` hook runs for the suspended call; the batch isn't recorded, and the turn ends `TurnOutcome::Suspended` with that `kind` and `data`. On `Session::resume` its calls are unanswered again, and the `UnfinishedCalls` hooks decide what happens to them, as for calls a crash left behind ([Sessions](sessions.md)). Without a hook that continues them, they are interrupted, and nothing keeps the results of the calls that finished: a batch that must survive suspension keeps them in a journal.
 
 ## File tools
 
@@ -123,7 +151,7 @@ let agent = Agent::new("You review code; you change nothing.")
 
 ## Environments
 
-Tools act through an `Env`: run a command, read, write, list and remove files. The runtime has one (`RuntimeBuilder::env`), and an agent can have its own (`Agent::env`).
+Tools act through an `Env`: run a command, read, write, list and remove files. The runtime has one (`RuntimeBuilder::env`), and an agent can have its own (`Agent::env`). A session another one started, such as a subagent's, acts in its parent's env unless its agent sets one.
 
 `tools::Local` is this machine, with no isolation: commands run as the current user, in the workspace directory. By default they get only the core variables (`PATH`, `HOME`, `USER`, `LANG`, `LC_ALL`, `TERM`), with `TMPDIR` set to a private scratch directory, and none of the process's own secrets unless named:
 

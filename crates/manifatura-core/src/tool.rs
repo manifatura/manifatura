@@ -16,7 +16,8 @@ use crate::agent::Agent;
 use crate::env::Env;
 use crate::provider::Abort;
 use crate::record::{Lineage, Origin, SessionId};
-use crate::runtime::{Runtime, Session, open_child};
+use crate::runner::{Runner, ToolRunner};
+use crate::runtime::{Inherit, Runtime, Session, open_child};
 use crate::types::{Grammar, TEXT_INPUT, ToolSpec};
 
 /// What a tool hands back to the model (flue's `{output, terminate}` envelope).
@@ -93,6 +94,17 @@ pub enum ToolFailure {
     /// [`Agent::abort_grace`](crate::Agent::abort_grace) ran out, or no result was recorded
     /// before the process stopped.
     Interrupted,
+    /// The call hasn't settled, and the turn pauses here: a runner or the tool can't answer
+    /// yet, such as while a person decides. The other calls of the batch finish and no later
+    /// one starts; no `ToolResult` hook runs for this call, the batch isn't recorded, and the
+    /// turn ends [`Suspended`](crate::TurnOutcome::Suspended) with this `kind` and `data`.
+    Suspended {
+        /// What it waits for, in the terms of whoever suspended it.
+        #[serde(rename = "suspend_kind")]
+        kind: String,
+        /// What it needs to go on.
+        data: Value,
+    },
 }
 
 impl std::fmt::Display for ToolFailure {
@@ -105,6 +117,7 @@ impl std::fmt::Display for ToolFailure {
             Self::Panicked { message } => write!(f, "the tool panicked: {message}"),
             Self::Output { error } => write!(f, "could not serialise the output: {error}"),
             Self::Interrupted => f.write_str("interrupted before it finished"),
+            Self::Suspended { kind, .. } => write!(f, "suspended: {kind}"),
         }
     }
 }
@@ -564,6 +577,10 @@ pub struct ToolCx {
     /// The lineage of the session the call runs in.
     pub(crate) lineage: Option<Lineage>,
     pub(crate) turn: Option<String>,
+    /// The entry of the assistant message the call came from; none when detached.
+    pub(crate) message_entry: Option<String>,
+    /// How the session runs its calls; none when it invokes them directly.
+    pub(crate) runner: Option<Runner>,
     /// The session's hooks, for the events a tool runs them for; none when detached.
     pub(crate) hooks: Option<crate::hooks::HookCx>,
     /// Milliseconds spent waiting on those hooks, left out of the call's run time.
@@ -595,6 +612,8 @@ impl ToolCx {
             agent: Agent::new(""),
             lineage: None,
             turn: None,
+            message_entry: None,
+            runner: None,
             hooks: None,
             waited: Arc::default(),
         }
@@ -634,6 +653,18 @@ impl ToolCx {
     /// The environment this tool acts in.
     pub fn env(&self) -> &Arc<dyn Env> {
         &self.env
+    }
+
+    /// The id of the entry holding the assistant message the call came from: with the call id,
+    /// it tells one batch of calls from another, such as the same call ids in two turns. `None`
+    /// when detached.
+    pub fn message_entry(&self) -> Option<&str> {
+        self.message_entry.as_deref()
+    }
+
+    /// The runner the session's calls run through ([`ToolRunner`]), if it is an `R`.
+    pub fn runner<R: ToolRunner>(&self) -> Option<&R> {
+        self.runner.as_ref().and_then(Runner::get)
     }
 
     /// The id of the call being answered.
@@ -680,6 +711,10 @@ impl ToolCx {
             },
             self.turn.clone(),
             Some(self.abort.clone()),
+            Inherit {
+                env: self.env.clone(),
+                runner: self.runner.clone(),
+            },
         )
     }
 

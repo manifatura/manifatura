@@ -319,6 +319,15 @@ impl HookCx {
         &self.abort
     }
 
+    /// The runner the session's calls run through ([`ToolRunner`](crate::ToolRunner)), if it is
+    /// an `R`.
+    pub fn runner<R: crate::ToolRunner>(&self) -> Option<&R> {
+        self.shared
+            .runner
+            .as_ref()
+            .and_then(crate::runner::Runner::get)
+    }
+
     /// The environment the agent's tools act in.
     pub fn env(&self) -> &Arc<dyn Env> {
         self.shared.env()
