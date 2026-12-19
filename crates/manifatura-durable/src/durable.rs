@@ -14,13 +14,33 @@ use crate::storage::{
     BatchKey, CallEntry, CallRecord, PendingWait, Storage, StorageError, WaitDecision,
 };
 
-/// What [`Durable`] does with a call that started before a crash and has no outcome.
+/// A call [`Durable`] found kept when a batch resumes, which the app decides: one that
+/// started and has no outcome, as after a crash, or one that finished under code other than
+/// this (see [`Durable::new`]).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Resuming<'a> {
+    /// The call.
+    pub call: &'a ToolCall,
+    /// Whether its outcome is kept; `false` when it started and has none.
+    pub finished: bool,
+    /// The app's identity for the code that recorded it; `None` when none was given.
+    pub code: Option<&'a str>,
+    /// How many times it started, across processes: a call that brings its process down
+    /// each time it runs starts again and again.
+    pub starts: u32,
+}
+
+/// What [`Durable`] does with a call it found when a batch resumes ([`Resuming`]).
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
-pub enum CrashRecovery {
-    /// Run it again: for tools that are safe to repeat.
-    Retry,
-    /// Don't run it again; refuse it with `reason`, so the model decides what next.
+pub enum Resume {
+    /// Answer with its kept outcome. A call with none is answered
+    /// [`ToolFailure::Interrupted`].
+    Replay,
+    /// Ask about it and run it again: for tools that are safe to repeat.
+    RunAgain,
+    /// Don't run it; refuse it with `reason`, so the model decides what next.
     Deny(String),
     /// Suspend the turn with a wait kept in [`Storage`], so a person can say whether to run it
     /// again, refuse it, or give its result.
@@ -49,7 +69,7 @@ pub enum GateDecision {
     },
 }
 
-type RecoveryFn = Arc<dyn Fn(&ToolCall) -> CrashRecovery + Send + Sync>;
+type ResumeFn = Arc<dyn Fn(&Resuming<'_>) -> Resume + Send + Sync>;
 type GateFn = Arc<dyn Fn(&Action, &HookCx) -> GateDecision + Send + Sync>;
 
 /// A decision on each tool call, made before it runs; see [`Durable::gates`].
@@ -81,8 +101,8 @@ impl fmt::Debug for Gate {
 ///
 /// - as the journal of the runtime's [`Actions`] runner ([`Actions::new`]): a call that
 ///   completed is replayed with its writes and doesn't run again; one that started before a
-///   crash and has no outcome does what [`CrashRecovery`] says; a different call under a
-///   recorded call's id suspends;
+///   crash and has no outcome, or finished under other code, does what `on_resume` says
+///   ([`Resume`]); a different call under a recorded call's id suspends;
 /// - its [`hooks`](Self::hooks): the session's unanswered calls, after a restart, go back
 ///   through [`Actions`] rather than being interrupted.
 ///
@@ -95,7 +115,8 @@ impl fmt::Debug for Gate {
 #[derive(Clone)]
 pub struct Durable {
     storage: Arc<dyn Storage>,
-    on_crash: RecoveryFn,
+    code: Option<String>,
+    on_resume: ResumeFn,
     /// The sessions whose hooks have run in this process.
     sessions: Arc<Mutex<HashSet<SessionId>>>,
 }
@@ -108,30 +129,42 @@ impl fmt::Debug for Durable {
 
 impl Durable {
     /// Durable execution kept in `storage`, which can be shared, such as with
-    /// [`DurableApprovals`](crate::DurableApprovals). `on_crash` decides what happens to a
-    /// call found started without an outcome after a crash: whether its tool is safe to run
-    /// again, or the call is refused, or waits for a person.
+    /// [`DurableApprovals`](crate::DurableApprovals).
+    ///
+    /// `code` is the app's identity for the code running now, such as its version: each call
+    /// is kept with it. `on_resume` decides each call a resuming batch finds kept that started
+    /// and has no outcome, as after a crash, and, when `code` is given, each call that
+    /// finished under another identity. A call that finished under the same one is replayed.
     ///
     /// ```
     /// # use std::sync::Arc;
-    /// use manifatura_durable::{CrashRecovery, Durable, MemoryStorage};
+    /// use manifatura_durable::{Durable, MemoryStorage, Resume};
     ///
-    /// let durable = Durable::new(Arc::new(MemoryStorage::new()), |call| match call.name.as_str() {
-    ///     "read" | "grep" => CrashRecovery::Retry,
-    ///     _ => CrashRecovery::Suspend {
-    ///         kind: "interrupted".into(),
-    ///         data: serde_json::json!({ "tool": call.name, "input": call.input }),
+    /// let durable = Durable::new(
+    ///     Arc::new(MemoryStorage::new()),
+    ///     Some(env!("CARGO_PKG_VERSION").into()),
+    ///     |r| match (r.finished, r.call.name.as_str()) {
+    ///         // Finished under other code: what it did still holds.
+    ///         (true, _) => Resume::Replay,
+    ///         // Safe to repeat, unless it keeps bringing the process down.
+    ///         (false, "read" | "grep") if r.starts < 3 => Resume::RunAgain,
+    ///         _ => Resume::Suspend {
+    ///             kind: "interrupted".into(),
+    ///             data: serde_json::json!({ "tool": r.call.name, "input": r.call.input }),
+    ///         },
     ///     },
-    /// });
+    /// );
     /// # let _ = durable;
     /// ```
     pub fn new(
         storage: Arc<dyn Storage>,
-        on_crash: impl Fn(&ToolCall) -> CrashRecovery + Send + Sync + 'static,
+        code: Option<String>,
+        on_resume: impl Fn(&Resuming<'_>) -> Resume + Send + Sync + 'static,
     ) -> Self {
         Self {
             storage,
-            on_crash: Arc::new(on_crash),
+            code,
+            on_resume: Arc::new(on_resume),
             sessions: Arc::default(),
         }
     }
@@ -197,10 +230,11 @@ impl Durable {
     pub fn gates(&self, gates: impl IntoIterator<Item = Gate>) -> Hooks {
         let gates: Arc<Vec<Gate>> = Arc::new(gates.into_iter().collect());
         let storage = self.storage.clone();
+        let code = self.code.clone();
         Hooks::new()
             .on(move |e: Authorize, cx: HookCx| {
-                let (gates, storage) = (gates.clone(), storage.clone());
-                async move { gate(&gates, storage.as_ref(), &e.action, &cx).await }
+                let (gates, storage, code) = (gates.clone(), storage.clone(), code.clone());
+                async move { gate(&gates, storage.as_ref(), code, &e.action, &cx).await }
             })
             .and(manifatura_actions::required())
     }
@@ -224,6 +258,16 @@ impl Durable {
         let mut calls = self.storage.load_batch(batch).await.map_err(error)?;
         Ok(calls.remove(&call.id))
     }
+
+    /// How many times `call` started, as kept; `0` for one not kept, or another call kept
+    /// under its id.
+    async fn starts(&self, batch: &BatchKey, call: &ToolCall) -> Result<u32, JournalError> {
+        Ok(self
+            .entry(batch, call)
+            .await?
+            .filter(|e| e.is_for(call))
+            .map_or(0, |e| e.starts))
+    }
 }
 
 fn error(e: StorageError) -> JournalError {
@@ -240,6 +284,34 @@ fn wait_payload(token: &str, call: &ToolCall, data: &Value) -> Value {
     })
 }
 
+/// The outcome kept for a finished `record`; `None` for one that hasn't finished.
+fn finished(record: &CallRecord) -> Option<Recorded> {
+    match record {
+        CallRecord::Completed {
+            result,
+            state_writes,
+            custom,
+        } => {
+            let mut r = Recorded::new(Ok(result.clone()));
+            r.state_writes = state_writes.clone();
+            r.custom = custom.clone();
+            Some(r)
+        }
+        CallRecord::Failed { failure } => Some(Recorded::new(Err(failure.clone()))),
+        CallRecord::Answered {
+            decision: WaitDecision::Deny { reason },
+            ..
+        } => Some(Recorded::new(Err(ToolFailure::Denied {
+            reason: reason.clone(),
+        }))),
+        CallRecord::Answered {
+            decision: WaitDecision::Result { result },
+            ..
+        } => Some(Recorded::new(Ok(result.clone()))),
+        _ => None,
+    }
+}
+
 #[async_trait]
 impl Journal for Durable {
     async fn lookup(&self, key: &CallKey, call: &ToolCall) -> Result<Found, JournalError> {
@@ -250,58 +322,61 @@ impl Journal for Durable {
         if !entry.is_for(call) {
             return Ok(Found::Changed);
         }
-        Ok(match entry.record {
-            CallRecord::Completed {
-                result,
-                state_writes,
-                custom,
-            } => {
-                let mut r = Recorded::new(Ok(result));
-                r.state_writes = state_writes;
-                r.custom = custom;
-                Found::Completed(r)
+        let kept = finished(&entry.record);
+        match (&entry.record, &kept) {
+            // Allowed: asked about again, where the gate that waited allows it. Still waiting:
+            // the gate that waits suspends it again.
+            (CallRecord::Answered { .. } | CallRecord::Waiting { .. }, None) => {
+                return Ok(Found::New);
             }
-            CallRecord::Failed { failure } => Found::Completed(Recorded::new(Err(failure))),
-            CallRecord::Answered { decision, .. } => match decision {
-                WaitDecision::Deny { reason } => {
-                    Found::Completed(Recorded::new(Err(ToolFailure::Denied { reason })))
-                }
-                WaitDecision::Result { result } => Found::Completed(Recorded::new(Ok(result))),
-                // Allowed: asked about again, where the gate that waited allows it.
-                _ => Found::New,
+            // Finished under this code, or with no identity to compare: replayed.
+            (_, Some(r)) if self.code.is_none() || entry.code == self.code => {
+                return Ok(Found::Completed(r.clone()));
+            }
+            _ => {}
+        }
+        let resuming = Resuming {
+            call,
+            finished: kept.is_some(),
+            code: entry.code.as_deref(),
+            starts: entry.starts,
+        };
+        Ok(match (self.on_resume)(&resuming) {
+            Resume::Replay => match kept {
+                Some(r) => Found::Completed(r),
+                None => Found::Started(Restart::Answer(Err(ToolFailure::Interrupted))),
             },
-            // Still waiting: the gate that waits suspends it again.
-            CallRecord::Waiting { .. } => Found::New,
-            CallRecord::Started => match (self.on_crash)(call) {
-                CrashRecovery::Retry => Found::Started(Restart::RunAgain),
-                CrashRecovery::Deny(reason) => {
-                    Found::Started(Restart::Answer(Err(ToolFailure::Denied { reason })))
-                }
-                CrashRecovery::Suspend { kind, data } => {
-                    let token = new_id();
-                    let payload = wait_payload(&token, call, &data);
-                    let waiting = CallRecord::Waiting {
-                        token,
-                        kind: kind.clone(),
-                        data,
-                    };
-                    self.storage
-                        .record_call(&batch, call, waiting)
-                        .await
-                        .map_err(error)?;
-                    Found::Started(Restart::Answer(Err(ToolFailure::Suspended {
-                        kind,
-                        data: payload,
-                    })))
-                }
-            },
+            Resume::RunAgain => Found::Started(Restart::RunAgain),
+            Resume::Deny(reason) => {
+                Found::Started(Restart::Answer(Err(ToolFailure::Denied { reason })))
+            }
+            Resume::Suspend { kind, data } => {
+                let token = new_id();
+                let payload = wait_payload(&token, call, &data);
+                let waiting = CallRecord::Waiting {
+                    token,
+                    kind: kind.clone(),
+                    data,
+                };
+                let entry = CallEntry::new(call, waiting, self.code.clone(), entry.starts);
+                self.storage
+                    .record_call(&batch, &call.id, entry)
+                    .await
+                    .map_err(error)?;
+                Found::Started(Restart::Answer(Err(ToolFailure::Suspended {
+                    kind,
+                    data: payload,
+                })))
+            }
         })
     }
 
     async fn start(&self, key: &CallKey, call: &ToolCall) -> Result<(), JournalError> {
         let batch = self.batch(key)?;
+        let starts = self.starts(&batch, call).await? + 1;
+        let entry = CallEntry::new(call, CallRecord::Started, self.code.clone(), starts);
         self.storage
-            .record_call(&batch, call, CallRecord::Started)
+            .record_call(&batch, &call.id, entry)
             .await
             .map_err(error)
     }
@@ -323,8 +398,10 @@ impl Journal for Durable {
                 failure: failure.clone(),
             },
         };
+        let starts = self.starts(&batch, call).await?;
+        let entry = CallEntry::new(call, record, self.code.clone(), starts);
         self.storage
-            .record_call(&batch, call, record)
+            .record_call(&batch, &call.id, entry)
             .await
             .map_err(error)
     }
@@ -334,6 +411,7 @@ impl Journal for Durable {
 async fn gate(
     gates: &[Gate],
     storage: &dyn Storage,
+    code: Option<String>,
     action: &Action,
     cx: &HookCx,
 ) -> Authorization {
@@ -354,6 +432,7 @@ async fn gate(
         Ok(mut calls) => calls.remove(id).filter(|e| e.is_for(&call)),
         Err(e) => return suspend_on(e),
     };
+    let starts = kept.as_ref().map_or(0, |e| e.starts);
     match kept.map(|e| e.record) {
         Some(CallRecord::Answered {
             decision: WaitDecision::Allow,
@@ -379,7 +458,8 @@ async fn gate(
                     kind: kind.clone(),
                     data,
                 };
-                if let Err(e) = storage.record_call(&batch, &call, waiting).await {
+                let entry = CallEntry::new(&call, waiting, code, starts);
+                if let Err(e) = storage.record_call(&batch, &call.id, entry).await {
                     return suspend_on(e);
                 }
                 return Authorization::Suspend {

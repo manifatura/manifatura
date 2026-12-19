@@ -20,18 +20,18 @@ Each call is kept under its session, the entry of the assistant message that mad
 ```rust
 use std::sync::Arc;
 use manifatura::actions::Actions;
-use manifatura::durable::{CrashRecovery, Durable, DurableApprovals, FileStorage, Storage};
+use manifatura::durable::{Resume, Durable, DurableApprovals, FileStorage, Storage};
 use manifatura::{Agent, Runtime, SessionId, TurnOutcome};
 use serde_json::json;
 
 let storage: Arc<dyn Storage> = Arc::new(FileStorage::open("./durable")?);
 let approvals = DurableApprovals::new(storage.clone());
-let durable = Durable::new(storage, |call| match call.name.as_str() {
+let durable = Durable::new(storage, None, |r| match r.call.name.as_str() {
     // Safe to run again after a crash; anything else waits for a person.
-    "read" | "grep" | "glob" => CrashRecovery::Retry,
-    _ => CrashRecovery::Suspend {
+    "read" | "grep" | "glob" => Resume::RunAgain,
+    _ => Resume::Suspend {
         kind: "interrupted".into(),
-        data: json!({ "tool": call.name, "input": call.input }),
+        data: json!({ "tool": r.call.name, "input": r.call.input }),
     },
 });
 
@@ -60,11 +60,22 @@ With `manifatura-policy` or `actions::Approvals` too, register their hooks besid
 | Kept for the call | What `Actions` does |
 | --- | --- |
 | nothing | Asks the `Authorize` hooks, then runs it. |
-| `Completed`, `Failed` | Replays the outcome, its state writes and custom records; the tool doesn't run. |
-| `Started`, no outcome | What `on_crash` says: `Retry` runs it again; `Deny` refuses it; `Suspend` waits for a person, who allows it, refuses it, or gives its result. |
+| `Completed`, `Failed` under the same code, or with no `code` given | Replays the outcome, its state writes and custom records; the tool doesn't run. |
+| `Started`, no outcome | What `on_resume` says: `RunAgain` asks about it and runs it again; `Replay` answers `ToolFailure::Interrupted`; `Deny` refuses it; `Suspend` waits for a person, who allows it, refuses it, or gives its result. |
+| `Completed`, `Failed` under other code | When `Durable::new` was given a `code` and the call was kept under another: what `on_resume` says, as above, with `Replay` answering the kept outcome. |
 | `Waiting` | The gate that waits suspends the turn again, with the same token. |
 | `Answered` | Allowed: asked about again, and the gate allows it. Denied: fails `ToolFailure::Denied`. A result: answered with it, without running the tool. |
 | another tool or input | Suspends the turn (`changed_call`). |
+
+`on_resume` gets a `Resuming`: the call, whether its outcome is kept, the `code` that recorded it, and `starts`, how many times it started across processes. Give `Durable::new` a `code`, such as the app's version, to be asked about calls a deploy left finished under other code; with `None`, those are replayed. `starts` tells a call that brings the process down each time it runs, which the app can stop running again:
+
+```rust
+let durable = Durable::new(storage, Some(env!("CARGO_PKG_VERSION").into()), |r| match r.call.name.as_str() {
+    _ if r.finished => Resume::Replay,
+    "read" | "grep" if r.starts < 3 => Resume::RunAgain,
+    _ => Resume::Suspend { kind: "interrupted".into(), data: json!({ "tool": r.call.name }) },
+});
+```
 
 ## What runs again on resume
 
@@ -76,7 +87,7 @@ Resuming runs the turn on from the session's history. The journal keeps what eac
 | `SessionStart`, `TurnStart` | Run again. |
 | `UnfinishedCalls` | `durable.hooks()` answers it, sending the calls back through `Actions`; the first answer that continues wins, so hooks after it aren't asked. |
 | `ToolCall` | Runs again for every unfinished call, replayed or not. |
-| `Authorize` | Only for a call that runs: one never started, one `on_crash` retries, one an answer allows. Not for a replayed one. |
+| `Authorize` | Only for a call that runs: one never started, one `on_resume` runs again, one an answer allows. Not for a replayed one. |
 | `ToolResult` | Runs again for every unfinished call, on the replayed outcome too. |
 | `Step`, `Request`, `Response`, `StepEnd`, `TurnEnd` | The turn goes on to its next model call. |
 
@@ -88,7 +99,8 @@ A hook that does something outside the session, such as posting a message, does 
 | --- | --- |
 | A call never started is asked about and run | `a_new_process_resumes_from_each_point_a_crash_can_stop_at` (`crates/manifatura/tests/composition.rs`) |
 | A finished call is replayed with its state writes and custom records, never run again | `a_turn_survives_a_restart_and_replays_what_finished` (`crates/manifatura-durable/tests/durable.rs`), `a_new_process_resumes_from_each_point_a_crash_can_stop_at`, `a_resumed_batch_replays_its_finished_calls` (`crates/manifatura-actions/tests/actions.rs`) |
-| A call started without an outcome does what `on_crash` says | `after_a_crash_a_side_effect_waits_and_a_safe_call_runs_again`, `on_crash_can_refuse_a_call_that_started`, `a_new_process_resumes_from_each_point_a_crash_can_stop_at` |
+| A call started without an outcome, or finished under other code, does what `on_resume` says | `after_a_crash_a_side_effect_waits_and_a_safe_call_runs_again`, `on_resume_can_refuse_a_call_that_started`, `a_new_process_resumes_from_each_point_a_crash_can_stop_at`, `a_call_finished_under_other_code_is_decided_by_on_resume` |
+| Each start of a call is counted, across processes | `each_start_of_a_call_is_counted_across_processes` |
 | A wait suspends again with the same token until answered, from any process | `a_turn_survives_a_restart_and_replays_what_finished` |
 | An answer allows, refuses or gives the result | `a_turn_survives_a_restart_and_replays_what_finished`, `an_answer_can_refuse_a_call_or_give_its_result` |
 | Another call under a recorded id is never replayed | `a_different_call_under_a_recorded_id_is_never_replayed` |

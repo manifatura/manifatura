@@ -10,7 +10,9 @@ use manifatura::actions::{
     self, Actions, Answer, ApprovalEvent, Approvals, Authorization, Authorize, CallKey, Found,
     Journal, JournalError, MemoryJournal, Recorded,
 };
-use manifatura::durable::{BatchKey, CallRecord, CrashRecovery, Durable, FileStorage, Storage};
+use manifatura::durable::{
+    BatchKey, CallEntry, CallRecord, Durable, FileStorage, Resume, Resuming, Storage,
+};
 use manifatura::policy::{Effect, Policy};
 use manifatura::testing::{MemoryEnv, ScriptedProvider};
 use manifatura::{
@@ -245,12 +247,12 @@ async fn every_registration_order_runs_the_same_call_the_same_way() {
 // Batches, restarts and crashes, on files.
 
 /// Runs `safe` again after a crash, and suspends the rest as `"interrupted"`.
-fn retry_only(safe: &'static [&'static str]) -> impl Fn(&ToolCall) -> CrashRecovery + Send + Sync {
-    move |call| match safe.contains(&call.name.as_str()) {
-        true => CrashRecovery::Retry,
-        false => CrashRecovery::Suspend {
+fn retry_only(safe: &'static [&'static str]) -> impl Fn(&Resuming<'_>) -> Resume + Send + Sync {
+    move |r| match safe.contains(&r.call.name.as_str()) {
+        true => Resume::RunAgain,
+        false => Resume::Suspend {
             kind: "interrupted".into(),
-            data: json!({ "input": call.input }),
+            data: json!({ "input": r.call.input }),
         },
     }
 }
@@ -265,7 +267,7 @@ fn process(
     asked: &Arc<AtomicUsize>,
 ) -> (Runtime, Arc<dyn Storage>) {
     let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(&dir.0).unwrap());
-    let durable = Durable::new(storage.clone(), retry_only(safe));
+    let durable = Durable::new(storage.clone(), None, retry_only(safe));
     let asked = asked.clone();
     let rt = Runtime::builder()
         .provider(p.clone())
@@ -384,7 +386,8 @@ async fn killed(store: &Arc<dyn Store>, storage: &dyn Storage, kill: Kill) -> Se
         }),
     };
     if let Some(record) = record {
-        storage.record_call(&key, &call, record).await.unwrap();
+        let entry = CallEntry::new(&call, record, None, 1);
+        storage.record_call(&key, &call.id, entry).await.unwrap();
     }
     id
 }
@@ -523,7 +526,7 @@ async fn a_composition_missing_a_piece_refuses_to_run_calls() {
     let agent = Agent::new("x").tool(counting("t", &Arc::default()));
     let p = || ScriptedProvider::new().call("t", json!({})).text("ok");
     let storage: Arc<dyn Storage> = Arc::new(manifatura::durable::MemoryStorage::new());
-    let durable = Durable::new(storage, retry_only(&[]));
+    let durable = Durable::new(storage, None, retry_only(&[]));
 
     // Policy without `Actions`: its hooks would never be asked.
     let policy = Policy::new().default(Effect::Allow);
