@@ -15,7 +15,7 @@ use manifatura::policy::{Effect, Policy};
 use manifatura::testing::{MemoryEnv, ScriptedProvider};
 use manifatura::{
     Agent, Content, Entry, Error, Hooks, MemoryStore, Message, RECORD_VERSION, Record, Role,
-    Runtime, SessionId, Store, Tool, ToolCall, ToolCx, ToolResult, kit, new_id,
+    Runtime, SessionId, Store, Tool, ToolCall, ToolCx, ToolResult, hook, kit, new_id,
 };
 use serde_json::{Value, json};
 
@@ -577,4 +577,127 @@ async fn a_composition_missing_a_piece_refuses_to_run_calls() {
         outcome.unwrap().into_suspended().expect("suspended").kind,
         "journal"
     );
+}
+
+/// Hooks that log the name of each hook point they run at.
+fn hook_log(log: &Arc<Mutex<Vec<&'static str>>>) -> Hooks {
+    let at = |name: &'static str| {
+        let log = log.clone();
+        move || log.lock().unwrap().push(name)
+    };
+    let (a, b, c, d, e) = (
+        at("SessionStart"),
+        at("Input"),
+        at("TurnStart"),
+        at("UnfinishedCalls"),
+        at("Step"),
+    );
+    let (f, g, h, i, j) = (
+        at("Request"),
+        at("Response"),
+        at("StepEnd"),
+        at("ToolCall"),
+        at("Authorize"),
+    );
+    let (k, l) = (at("ToolResult"), at("TurnEnd"));
+    Hooks::new()
+        .on(move |_: hook::SessionStart, _| {
+            a();
+            async {}
+        })
+        .on(move |i: hook::Input, _| {
+            b();
+            async move { Some(i) }
+        })
+        .on(move |_: hook::TurnStart, _| {
+            c();
+            async {}
+        })
+        .on(move |_: hook::UnfinishedCalls, _| {
+            d();
+            async { hook::UnfinishedDecision::Interrupt }
+        })
+        .on(move |s: hook::Step, _| {
+            e();
+            async move { s }
+        })
+        .on(move |r: hook::Request, _| {
+            f();
+            async move { r }
+        })
+        .on(move |r: hook::Response, _| {
+            g();
+            async move { r }
+        })
+        .on(move |_: hook::StepEnd, _| {
+            h();
+            async {}
+        })
+        .on(move |t: hook::ToolCall, _| {
+            i();
+            async move { t }
+        })
+        .on(move |_: Authorize, _| {
+            j();
+            async { Authorization::Allow }
+        })
+        .on(move |r: hook::ToolResult, _| {
+            k();
+            async move { r }
+        })
+        .on(move |_: hook::TurnEnd, _| {
+            l();
+            async { hook::Next::Done }
+        })
+}
+
+/// What runs again when a session resumes a batch a crash cut off, as `docs/durable.md` says:
+/// no `Input`; `SessionStart` and `TurnStart`; `durable.hooks()` answers `UnfinishedCalls`, so
+/// later hooks aren't asked; `ToolCall` and `ToolResult` for the call, replayed or not;
+/// `Authorize` only when it runs; then the turn goes on to the next model call.
+#[tokio::test(flavor = "multi_thread")]
+async fn which_hooks_run_again_on_resume() {
+    let after = ["Step", "Request", "Response", "StepEnd", "TurnEnd"];
+    for (kill, safe, call) in [
+        // Completed before the crash: replayed.
+        (Kill::BeforeCommit, &[][..], &["ToolCall", "ToolResult"][..]),
+        // Started, safe to repeat: run again.
+        (
+            Kill::AfterStarted,
+            &["charge"][..],
+            &["ToolCall", "Authorize", "ToolResult"][..],
+        ),
+        // Never started: run.
+        (
+            Kill::BeforeStarted,
+            &[][..],
+            &["ToolCall", "Authorize", "ToolResult"][..],
+        ),
+    ] {
+        let dir = TempDir::new("hooks");
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let storage = FileStorage::open(&dir.0).unwrap();
+        let id = killed(&store, &storage, kill).await;
+        drop(storage);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::new("x")
+            .tool(counting("charge", &runs))
+            .hooks(hook_log(&log));
+        let p = ScriptedProvider::new().text("handled");
+        let (rt, _) = process(&dir, &store, &p, safe, &Arc::new(AtomicUsize::new(0)));
+        rt.session(&agent, id)
+            .resume()
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let expected: Vec<&str> = ["SessionStart", "TurnStart"]
+            .into_iter()
+            .chain(call.iter().copied())
+            .chain(after)
+            .collect();
+        assert_eq!(*log.lock().unwrap(), expected, "{kill:?}");
+    }
 }

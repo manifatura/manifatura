@@ -65,3 +65,34 @@ With `manifatura-policy` or `actions::Approvals` too, register their hooks besid
 | `Waiting` | The gate that waits suspends the turn again, with the same token. |
 | `Answered` | Allowed: asked about again, and the gate allows it. Denied: fails `ToolFailure::Denied`. A result: answered with it, without running the tool. |
 | another tool or input | Suspends the turn (`changed_call`). |
+
+## What runs again on resume
+
+Resuming runs the turn on from the session's history. The journal keeps what each call did, not what hooks did, so the hooks around an unfinished batch run again:
+
+| Hook point | On resume |
+| --- | --- |
+| `Input` | Doesn't run: there is no new input. |
+| `SessionStart`, `TurnStart` | Run again. |
+| `UnfinishedCalls` | `durable.hooks()` answers it, sending the calls back through `Actions`; the first answer that continues wins, so hooks after it aren't asked. |
+| `ToolCall` | Runs again for every unfinished call, replayed or not. |
+| `Authorize` | Only for a call that runs: one never started, one `on_crash` retries, one an answer allows. Not for a replayed one. |
+| `ToolResult` | Runs again for every unfinished call, on the replayed outcome too. |
+| `Step`, `Request`, `Response`, `StepEnd`, `TurnEnd` | The turn goes on to its next model call. |
+
+A hook that does something outside the session, such as posting a message, does it again on resume. Such a hook decides for itself whether it already did: from what the session or the call's result says, or from a record of its own.
+
+## Each promise and its test
+
+| Promise | Tests |
+| --- | --- |
+| A call never started is asked about and run | `a_new_process_resumes_from_each_point_a_crash_can_stop_at` (`crates/manifatura/tests/composition.rs`) |
+| A finished call is replayed with its state writes and custom records, never run again | `a_turn_survives_a_restart_and_replays_what_finished` (`crates/manifatura-durable/tests/durable.rs`), `a_new_process_resumes_from_each_point_a_crash_can_stop_at`, `a_resumed_batch_replays_its_finished_calls` (`crates/manifatura-actions/tests/actions.rs`) |
+| A call started without an outcome does what `on_crash` says | `after_a_crash_a_side_effect_waits_and_a_safe_call_runs_again`, `on_crash_can_refuse_a_call_that_started`, `a_new_process_resumes_from_each_point_a_crash_can_stop_at` |
+| A wait suspends again with the same token until answered, from any process | `a_turn_survives_a_restart_and_replays_what_finished` |
+| An answer allows, refuses or gives the result | `a_turn_survives_a_restart_and_replays_what_finished`, `an_answer_can_refuse_a_call_or_give_its_result` |
+| Another call under a recorded id is never replayed | `a_different_call_under_a_recorded_id_is_never_replayed` |
+| A session keeps one batch, which survives a restart | `a_batch_is_kept_until_the_next_and_survives_a_restart_uncommitted` |
+| A call isn't run unrecorded | `a_journal_error_suspends_rather_than_run_unrecorded`, `each_part_refuses_to_work_without_the_other`, `a_composition_missing_a_piece_refuses_to_run_calls` |
+| What runs again on resume, as above | `which_hooks_run_again_on_resume` |
+| `MemoryStorage` and `FileStorage` keep the `Storage` contract | `memory_and_file_storage_keep_the_storage_contract` (`StorageChecks`) |
