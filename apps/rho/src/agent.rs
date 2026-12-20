@@ -88,6 +88,8 @@ pub(crate) struct ChatOptions {
     /// Headless mode (`rho -p`): calls the rules ask about suspend, kept in `Storage` by `Durable`,
     /// instead of waiting on an approval on the screen.
     pub(crate) headless: bool,
+    /// Run commands without rho's sandbox, for use inside an isolated container.
+    pub(crate) no_sandbox: bool,
 }
 
 /// The agent and its session, set up once rho is connected.
@@ -127,7 +129,7 @@ pub(crate) struct Prepared {
     /// Media attachment hooks (`Content::Media`) for `@path` and `--attach`.
     pub(crate) media: media::MediaContext,
     /// Where the tools act.
-    pub(crate) env: Arc<Sandbox<Local>>,
+    pub(crate) env: Arc<dyn Env>,
     /// The sandbox, described.
     pub(crate) sandbox: String,
     /// The MCP servers in the config, and where each stands.
@@ -266,14 +268,19 @@ pub(crate) async fn prepare(
         .or_else(|| recorded_effort.map_or(options.default_effort, Option::from));
 
     let local = options.command_env.apply(Local::new(&cwd)?);
-    let env = Arc::new(
-        Sandbox::new(local)
-            .context("starting the sandbox")?
-            .protect(".rho")
-            .allow_unsandboxed(true),
-    );
+    let env: Arc<dyn Env> = if options.no_sandbox {
+        Arc::new(local)
+    } else {
+        Arc::new(
+            Sandbox::new(local)
+                .context("starting the sandbox")?
+                .protect(".rho")
+                .allow_unsandboxed(true),
+        )
+    };
     let sandbox = env.describe();
-    let exec = Exec::new().escalation(true);
+    // Without a sandbox there is nothing to leave, so the model isn't offered a way out of one.
+    let exec = Exec::new().escalation(!options.no_sandbox);
     let mut tools = tools::built_in(&exec);
     let (progress, watched) = tokio::sync::mpsc::unbounded_channel();
     let project = paths::project_config(&cwd)?;

@@ -2247,6 +2247,7 @@ mod tests {
             notices: Vec::new(),
             context_window: None,
             headless: false,
+            no_sandbox: false,
         }
     }
 

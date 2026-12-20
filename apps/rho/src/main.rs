@@ -59,6 +59,9 @@ struct Cli {
     /// With `-p`: enable auto mode for this headless run (guards still suspend for approval).
     #[arg(long)]
     auto: bool,
+    /// With `-p`: run commands without rho's sandbox. Use only inside an isolated container.
+    #[arg(long)]
+    no_sandbox: bool,
 }
 
 #[derive(Subcommand)]
@@ -205,6 +208,7 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
             hooks: config.hooks.clone(),
             notices,
             headless: true,
+            no_sandbox: cli.no_sandbox,
         };
         let mut mcp: Vec<_> = config.mcp.into_iter().collect();
         if !mcp.is_empty() {
@@ -231,6 +235,10 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
         }
         return Ok(());
     }
+    anyhow::ensure!(
+        !cli.no_sandbox,
+        "--no-sandbox is only for headless runs (-p)"
+    );
     anyhow::ensure!(
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
         "rho needs a terminal"
@@ -264,6 +272,7 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
         hooks: config.hooks.clone(),
         notices,
         headless: false,
+        no_sandbox: false,
     };
     let ui_options = ui::UiOptions {
         logs: cli.logs,
