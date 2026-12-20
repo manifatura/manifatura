@@ -49,10 +49,12 @@ The config runs four short CPU-only tasks from
 ./apps/rho/bench/run-tb.sh
 ```
 
-Extra Harbor flags are passed through. For example, run only one task:
+Extra Harbor flags are passed through. To run only one task, name the dataset too,
+since Harbor applies `--include-task-name` only to a dataset given on the command line:
 
 ```sh
-./apps/rho/bench/run-tb.sh --include-task-name terminal-bench/bun-sourcemap-leak
+./apps/rho/bench/run-tb.sh -d terminal-bench/terminal-bench-cpu-only@2 \
+  --include-task-name terminal-bench/bun-sourcemap-leak
 ```
 
 Results go to `apps/rho/bench/jobs/`. Use
