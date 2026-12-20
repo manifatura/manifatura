@@ -468,8 +468,8 @@ pub(crate) async fn prepare(
 /// What a resumed call does: one that finished, even under an earlier rho, is replayed; one a crash left started
 /// runs again if its tool only reads and it has started fewer than three times; anything else waits for you
 /// (`durable.interrupted`), since it may have changed something already.
-pub(crate) fn on_resume(r: &Resuming<'_>) -> Resume {
-    let call = r.call;
+pub(crate) async fn on_resume(r: Resuming) -> Resume {
+    let call = &r.call;
     match call.name.as_str() {
         // What a call did under an earlier rho still holds.
         _ if r.finished => Resume::Replay,
