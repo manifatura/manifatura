@@ -9,6 +9,7 @@
 //! | [`compaction::on_overflow`] | A `ModelError` hook: compacts once and retries |
 //! | [`compaction::auto`] | A `StepEnd` hook: compacts past a share of the window |
 //! | [`context`] | `AGENTS.md` files from the repository root down, a system prompt around them, and [`ContextFiles::nested`](context::ContextFiles::nested): those in directories reached later, as notes |
+//! | [`command`] | Programs as hooks, in the Agent Plugins portable hooks contract: a user's own hooks |
 //! | [`catalog`], [`CatalogProvider`] | Deferred tools behind `find_tools` and `run_tool` |
 //! | [`repair`] | Coerces tool inputs to the schema |
 //! | [`retry`], [`Retry`] | A `ModelError` hook: retries rate limits, server and network failures, with backoff |
@@ -38,6 +39,7 @@
 
 pub mod agents;
 mod catalog;
+pub mod command;
 pub mod compaction;
 pub mod context;
 mod failures;

@@ -20,10 +20,12 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
-tokio = { workspace = true, features = ["macros", "sync", "time"] }
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
 
 [dev-dependencies]
 manifatura-testing.workspace = true
+manifatura-tools.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 
 [package.metadata.docs.rs]
