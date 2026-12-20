@@ -247,13 +247,17 @@ async fn every_registration_order_runs_the_same_call_the_same_way() {
 // Batches, restarts and crashes, on files.
 
 /// Runs `safe` again after a crash, and suspends the rest as `"interrupted"`.
-fn retry_only(safe: &'static [&'static str]) -> impl Fn(&Resuming<'_>) -> Resume + Send + Sync {
-    move |r| match safe.contains(&r.call.name.as_str()) {
-        true => Resume::RunAgain,
-        false => Resume::Suspend {
-            kind: "interrupted".into(),
-            data: json!({ "input": r.call.input }),
-        },
+fn retry_only(
+    safe: &'static [&'static str],
+) -> impl Fn(Resuming) -> std::future::Ready<Resume> + Send + Sync {
+    move |r| {
+        std::future::ready(match safe.contains(&r.call.name.as_str()) {
+            true => Resume::RunAgain,
+            false => Resume::Suspend {
+                kind: "interrupted".into(),
+                data: json!({ "input": r.call.input }),
+            },
+        })
     }
 }
 

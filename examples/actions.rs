@@ -33,12 +33,14 @@ struct Deploy {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(".manifatura-actions-example")?);
     // After a crash, a note is written again; a deploy waits for someone to say.
-    let durable = Durable::new(storage.clone(), None, |r| match r.call.name.as_str() {
-        "note" => Resume::RunAgain,
-        _ => Resume::Suspend {
-            kind: "interrupted".into(),
-            data: serde_json::json!({ "tool": r.call.name, "input": r.call.input }),
-        },
+    let durable = Durable::new(storage.clone(), None, |r| async move {
+        match r.call.name.as_str() {
+            "note" => Resume::RunAgain,
+            _ => Resume::Suspend {
+                kind: "interrupted".into(),
+                data: serde_json::json!({ "tool": r.call.name, "input": r.call.input }),
+            },
+        }
     });
     let waits = DurableApprovals::new(storage);
     let approvals = Approvals::new();
