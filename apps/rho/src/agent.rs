@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use manifatura::actions::{Actions, Approvals};
-use manifatura::durable::{CrashRecovery, Durable, Storage};
+use manifatura::durable::{Durable, Resume, Resuming, Storage};
 use manifatura::kit::context::{ContextFile, ContextFiles};
 use manifatura::kit::task::{Progress, Task};
 use manifatura::kit::{self, Summarizer};
@@ -242,7 +242,7 @@ pub(crate) async fn prepare(
     // A flag, else what the session chose (the model's default included), else the config's.
     let effort = options
         .effort
-        .or_else(|| recorded_effort.unwrap_or(options.default_effort));
+        .or_else(|| recorded_effort.map_or(options.default_effort, Option::from));
 
     let local = options.command_env.apply(Local::new(&cwd)?);
     let env = Arc::new(
@@ -343,7 +343,11 @@ pub(crate) async fn prepare(
 
     // rho's own repository, outside the workspace: git writes there unsandboxed, which only rho asks for.
     let snapshots = Snapshots::new(paths::snapshots_dir(&cwd)).unsandboxed(true);
-    let durable = Durable::new(journal.clone(), on_crash);
+    let durable = Durable::new(
+        journal.clone(),
+        Some(env!("CARGO_PKG_VERSION").into()),
+        on_resume,
+    );
     let media = media::MediaContext::default();
     let approvals = Approvals::new();
     let mcp_connections = crate::mcp::Connections::default();
@@ -461,14 +465,23 @@ pub(crate) async fn prepare(
     })
 }
 
-/// What a call a crash left started does on resume: tools that only read run again; anything else waits for you
+/// What a resumed call does: one that finished, even under an earlier rho, is replayed; one a crash left started
+/// runs again if its tool only reads and it has started fewer than three times; anything else waits for you
 /// (`durable.interrupted`), since it may have changed something already.
-pub(crate) fn on_crash(call: &manifatura::ToolCall) -> CrashRecovery {
+pub(crate) fn on_resume(r: &Resuming<'_>) -> Resume {
+    let call = r.call;
     match call.name.as_str() {
-        "read" | "grep" | "glob" | "web_fetch" | "find_tools" | "skill" => CrashRecovery::Retry,
-        _ => CrashRecovery::Suspend {
+        // What a call did under an earlier rho still holds.
+        _ if r.finished => Resume::Replay,
+        // Safe to repeat, unless it keeps bringing rho down.
+        "read" | "grep" | "glob" | "web_fetch" | "find_tools" | "skill" if r.starts < 3 => {
+            Resume::RunAgain
+        }
+        _ => Resume::Suspend {
             kind: "durable.interrupted".into(),
-            data: serde_json::json!({ "call_id": call.id, "tool": call.name, "input": call.input }),
+            data: serde_json::json!({
+                "call_id": call.id, "tool": call.name, "input": call.input, "starts": r.starts,
+            }),
         },
     }
 }

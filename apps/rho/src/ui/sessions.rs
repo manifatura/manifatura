@@ -295,8 +295,11 @@ impl App {
                     if let Some(model) = model {
                         self.model = qualified(&model);
                     }
-                    self.effort =
-                        fit_effort(&ready.models, &self.model, effort.unwrap_or(self.effort));
+                    self.effort = fit_effort(
+                        &ready.models,
+                        &self.model,
+                        effort.map_or(self.effort, Option::from),
+                    );
                     self.view.clear();
                     let history = manifatura::Entry::history(&entries);
                     super::restore_view(
@@ -371,7 +374,7 @@ impl App {
         self.effort = fit_effort(
             &ready.models,
             &self.model,
-            status.session_reasoning.unwrap_or(self.effort),
+            status.session_reasoning.map_or(self.effort, Option::from),
         );
     }
 

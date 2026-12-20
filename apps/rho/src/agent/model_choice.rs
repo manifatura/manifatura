@@ -1,14 +1,13 @@
 //! Recovers session model choices and selects, parses, and labels reasoning effort.
 
-use manifatura::Effort;
+use manifatura::{Effort, EffortChoice};
 
 use crate::provider::Model;
 
-/// The model and effort a session last recorded, from its entries: an effort of `Some(None)` is the model's
-/// default.
+/// The model and effort a session last recorded, from its entries.
 pub(crate) fn recorded_choice(
     entries: &[manifatura::Entry],
-) -> (Option<String>, Option<Option<Effort>>) {
+) -> (Option<String>, Option<EffortChoice>) {
     let (mut model, mut effort) = (None, None);
     for entry in entries {
         if let manifatura::Record::ModelChange {
@@ -109,20 +108,20 @@ mod tests {
             )
         };
         let entries = [
-            change(Some("a"), Some(Some(Effort::Low))),
+            change(Some("a"), Some(EffortChoice::Set(Effort::Low))),
             change(Some("b"), None),
-            change(None, Some(Some(Effort::High))),
+            change(None, Some(EffortChoice::Set(Effort::High))),
         ];
         assert_eq!(
             recorded_choice(&entries),
-            (Some("b".to_string()), Some(Some(Effort::High)))
+            (Some("b".to_string()), Some(EffortChoice::Set(Effort::High)))
         );
         // Going back to the default is a choice too.
         let back = [
-            change(None, Some(Some(Effort::High))),
-            change(None, Some(None)),
+            change(None, Some(EffortChoice::Set(Effort::High))),
+            change(None, Some(EffortChoice::Default)),
         ];
-        assert_eq!(recorded_choice(&back), (None, Some(None)));
+        assert_eq!(recorded_choice(&back), (None, Some(EffortChoice::Default)));
         assert_eq!(recorded_choice(&[]), (None, None));
     }
 

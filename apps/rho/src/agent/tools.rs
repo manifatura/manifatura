@@ -21,11 +21,25 @@ pub(super) fn built_in(exec: &Exec) -> Vec<Tool> {
 }
 
 pub(super) fn web_fetch() -> Tool {
-    // A redirect to another host is asked about as a fetch of where it goes: the same rules decide it.
-    manifatura::tools::fetch::WebFetch::new(manifatura::tools::fetch::OtherHost::Authorize)
-        .user_agent(format!("rho/{}", env!("CARGO_PKG_VERSION")))
-        .private_hosts(true)
-        .tool()
+    use manifatura::tools::fetch::{FetchLimits, OtherHost, PrivateHosts, WebFetch};
+    use std::time::Duration;
+    WebFetch {
+        // A redirect to another host is asked about as a fetch of where it goes: the same rules decide it.
+        other_host: OtherHost::Authorize,
+        // Local servers are reachable; the policy asks about each host.
+        private_hosts: PrivateHosts::Allow,
+        user_agent: format!("rho/{}", env!("CARGO_PKG_VERSION")),
+        limits: FetchLimits {
+            redirects: 10,
+            url_chars: 2000,
+            page_bytes: 10 * 1024 * 1024,
+            chars: 50_000,
+            connect_timeout: Duration::from_secs(15),
+            read_timeout: Duration::from_secs(30),
+            deadline: Duration::from_secs(120),
+        },
+    }
+    .tool()
 }
 
 /// The files and directories a built-in tool call reached, for finding the `AGENTS.md` files that apply to them:

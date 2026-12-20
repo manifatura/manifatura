@@ -138,7 +138,7 @@ pub(crate) async fn run(
         let _ = session.set_model(prepared.model.clone()).await;
     }
     if prepared.effort.is_some() {
-        let _ = session.set_reasoning(prepared.effort).await;
+        let _ = session.set_reasoning(prepared.effort.into()).await;
     }
     if !attachments.is_empty() {
         prepared.media.queue(&session_id, attachments);
@@ -284,7 +284,7 @@ mod tests {
             .default(Effect::Ask)
             .default_for("read", Effect::Allow);
         let journal: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
-        let durable = Durable::new(journal.clone(), crate::agent::on_crash);
+        let durable = Durable::new(journal.clone(), None, crate::agent::on_resume);
 
         let read_runs = Arc::new(AtomicUsize::new(0));
         let exec_runs = Arc::new(AtomicUsize::new(0));

@@ -1746,7 +1746,7 @@ impl App {
         // `None` is the model's default, a choice like any other.
         if effort != self.effort {
             match started {
-                true => match ready.session().set_reasoning(effort).await {
+                true => match ready.session().set_reasoning(effort.into()).await {
                     Ok(()) => self.effort = effort,
                     Err(error) => self
                         .view
@@ -1946,8 +1946,8 @@ impl App {
                 .notice(Level::Warn, format!("could not record the model: {error}"));
         }
         // The model's default (`None`) is pinned too, so a later default in the config does not move it.
-        if status.session_reasoning != Some(self.effort)
-            && let Err(error) = ready.session().set_reasoning(self.effort).await
+        if status.session_reasoning != Some(self.effort.into())
+            && let Err(error) = ready.session().set_reasoning(self.effort.into()).await
         {
             self.view
                 .notice(Level::Warn, format!("could not record the effort: {error}"));
@@ -3237,7 +3237,7 @@ mod tests {
             entries.iter().any(|e| matches!(
                 &e.record,
                 manifatura::Record::ModelChange {
-                    reasoning: Some(Some(Effort::High)),
+                    reasoning: Some(manifatura::EffortChoice::Set(Effort::High)),
                     ..
                 }
             )),
