@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::agent::Estimator;
 use crate::record::{Entry, Record};
-use crate::types::{Content, Effort, Message, Role, ToolCall};
+use crate::types::{Content, Effort, EffortChoice, Message, Role, ToolCall};
 
 /// A read-only summary of a session's current branch ([`Session::inspect`](crate::Session::inspect)).
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -33,8 +33,8 @@ pub struct SessionSnapshot {
     pub entry_count: usize,
 }
 
-/// A session's effort choice: `None` until it makes one, `Some(None)` for the model's default.
-type Choice = Option<Option<Effort>>;
+/// A session's effort choice: `None` until it makes one.
+type Choice = Option<EffortChoice>;
 
 #[derive(Default)]
 pub(crate) struct Live {
@@ -229,7 +229,8 @@ impl Live {
             let Some(i) = self.ids.iter().position(|id| id == after) else {
                 continue;
             };
-            let (from, to) = (from.unwrap_or(inherited), to.unwrap_or(inherited));
+            let effort = |c: &Choice| c.map_or(inherited, Option::from);
+            let (from, to) = (effort(from), effort(to));
             // A choice of what the agent already asked for changes nothing.
             if from == to {
                 continue;
@@ -484,7 +485,7 @@ mod tests {
             },
             Record::ModelChange {
                 model: None,
-                reasoning: Some(Some(Effort::Off)),
+                reasoning: Some(EffortChoice::Set(Effort::Off)),
             },
             Record::Label {
                 name: "fix bug".into(),
@@ -492,7 +493,7 @@ mod tests {
         ]);
         let live = Live::project(&entries);
         assert_eq!(live.model.as_deref(), Some("x/y"));
-        assert_eq!(live.reasoning, Some(Some(Effort::Off)));
+        assert_eq!(live.reasoning, Some(EffortChoice::Set(Effort::Off)));
         assert_eq!(live.label.as_deref(), Some("fix bug"));
         assert_eq!(live.state.get("k"), Some(&serde_json::json!(1)));
         assert!(

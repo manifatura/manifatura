@@ -28,7 +28,8 @@ use crate::record::{
 use crate::runner::{Runner, ToolRunner};
 use crate::turn::{self, TurnInput, TurnJob};
 use crate::types::{
-    Effort, ErrorKind, Message, ModelRequest, Response, Role, StreamEvent, ToolSpec, Usage,
+    Effort, EffortChoice, ErrorKind, Message, ModelRequest, Response, Role, StreamEvent, ToolSpec,
+    Usage,
 };
 use crate::watch::InFlight;
 
@@ -423,9 +424,9 @@ pub struct SessionStatus {
     /// The model the session itself last recorded ([`Session::set_model`]); `None` when it uses
     /// the agent's or the runtime's.
     pub session_model: Option<String>,
-    /// The effort the session itself last recorded ([`Session::set_reasoning`]): `None` when it
-    /// uses the agent's, `Some(None)` when it chose the model's default.
-    pub session_reasoning: Option<Option<Effort>>,
+    /// The effort the session itself last chose ([`Session::set_reasoning`]); `None` when it
+    /// uses the agent's.
+    pub session_reasoning: Option<EffortChoice>,
     /// The session's label, if it has one.
     pub label: Option<String>,
     /// Input tokens of the current context, as the next request would send it: what the
@@ -706,7 +707,7 @@ impl Shared {
         let mut s = self.status.lock().unwrap();
         s.context_window = model.as_deref().and_then(|m| self.window(m));
         s.model = model;
-        s.reasoning = live.reasoning.unwrap_or(self.agent.reasoning);
+        s.reasoning = live.reasoning.map_or(self.agent.reasoning, Option::from);
         s.session_model = live.model.clone();
         s.session_reasoning = live.reasoning;
         s.label = live.label.clone();
@@ -1072,12 +1073,12 @@ impl Session {
         .await
     }
 
-    /// Records the reasoning effort for the session's next model calls, over the agent's. `None`
-    /// sends no effort, so the model reasons at its default.
-    pub async fn set_reasoning(&self, effort: Option<Effort>) -> Result<(), Error> {
+    /// Records the reasoning effort for the session's next model calls, over the agent's.
+    /// [`EffortChoice::Default`] sends no effort, so the model reasons at its default.
+    pub async fn set_reasoning(&self, choice: EffortChoice) -> Result<(), Error> {
         self.record(Record::ModelChange {
             model: None,
-            reasoning: Some(effort),
+            reasoning: Some(choice),
         })
         .await
     }

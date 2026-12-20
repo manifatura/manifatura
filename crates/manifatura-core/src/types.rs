@@ -487,6 +487,32 @@ pub enum Effort {
     Ultra,
 }
 
+/// A session's choice of effort: the model's own default, or a level. Stored as `null` and
+/// the level's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "Option<Effort>", into = "Option<Effort>")]
+pub enum EffortChoice {
+    /// No effort sent: the model reasons at its default.
+    Default,
+    /// This level.
+    Set(Effort),
+}
+
+impl From<Option<Effort>> for EffortChoice {
+    fn from(effort: Option<Effort>) -> Self {
+        effort.map_or(EffortChoice::Default, EffortChoice::Set)
+    }
+}
+
+impl From<EffortChoice> for Option<Effort> {
+    fn from(choice: EffortChoice) -> Self {
+        match choice {
+            EffortChoice::Default => None,
+            EffortChoice::Set(effort) => Some(effort),
+        }
+    }
+}
+
 impl Effort {
     /// Every level, from none to the most.
     pub const ALL: [Effort; 7] = [
