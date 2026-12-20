@@ -97,11 +97,13 @@ pub(crate) async fn run(
     if prepared.connections.is_empty() {
         bail!("no provider connected; run `rho auth login` or set a provider API key");
     }
+    // Listing the models is also how a provider learns each one's window and reasoning levels, which compaction
+    // and efforts go by, so it happens even when `--model` names one.
+    let (models, problems) = prepared.connections.models(&prepared.registry).await;
+    for problem in problems {
+        eprintln!("warning: could not list models: {problem}");
+    }
     if prepared.model.is_empty() {
-        let (models, problems) = prepared.connections.models(&prepared.registry).await;
-        for problem in problems {
-            eprintln!("warning: could not list models: {problem}");
-        }
         let Some(first) = models.first() else {
             bail!("no model configured and no connected provider lists models; pass `--model`");
         };
