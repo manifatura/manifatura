@@ -17,7 +17,8 @@ use crate::{Action, Authorization, Authorize, tool_alias};
 ///
 /// 1. **Replay.** If the journal has the call, a completed one gives back its outcome and
 ///    writes and doesn't run; a started one does what the journal says; a changed one (another
-///    tool or other input under the same key) suspends.
+///    tool or other input under the same key) suspends. A turn aborted while the journal looks
+///    the call up stops the lookup, and the call is [`ToolFailure::Interrupted`].
 /// 2. **Authorize.** It asks the [`Authorize`] hooks about the call as it will run. A denial
 ///    becomes [`ToolFailure::Denied`]; a suspension, [`ToolFailure::Suspended`]. A turn
 ///    aborted before they answer stops the hooks waiting, and the call, which never ran, is
@@ -116,7 +117,13 @@ impl ToolRunner for Actions {
             call.id.clone(),
         );
 
-        match journal.lookup(&key, call).await {
+        // An abort ends the lookup, which may be the app's own, such as asking another system
+        // whether a call that started took effect.
+        let found = tokio::select! {
+            f = journal.lookup(&key, call) => f,
+            _ = cx.abort().aborted() => return Err(ToolFailure::Interrupted),
+        };
+        match found {
             Err(e) => return journal_failure(e),
             Ok(Found::Completed(r)) => {
                 for (k, v) in r.state_writes {
