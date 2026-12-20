@@ -77,6 +77,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 #### Changes
 
 - Added `generate` (`generate_text`, `generate_json`, `generate_object<T>`, `Generated<T>`, `GenerateError`) for single-shot, non-loop structured generation on any `Provider`.
+- Added `command`: programs as hooks, in the Agent Plugins portable hooks contract (§7.3). `CommandHook::new(event, argv, limits, on_failure)` on `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` or `Stop`; `CommandHooks::new(commands, env, profile)` and `hooks()`. Limits and failure handling are required; programs run through an env; `CommandHook::digest` for keeping trust.
 
 ### manifatura-mcp
 

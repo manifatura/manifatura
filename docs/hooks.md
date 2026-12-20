@@ -176,6 +176,42 @@ Asking someone before a call lives in `manifatura-actions` (the `actions` featur
 
 Each brings `actions::required()`, which stops a turn whose runner isn't `Actions`, and continues a batch `Actions` suspended in this process when the session resumes.
 
+## Programs as hooks
+
+A hook a user writes without building the app is a program: it runs on an event, gets the event as JSON on its standard input, and answers with JSON on its standard output. `kit::command` turns such programs into the hooks above, in the contract of the Agent Plugins specification's portable hooks (§7.3), which Codex and Copilot also read:
+
+| Event | The hook it becomes | What the program can do |
+| --- | --- | --- |
+| `SessionStart` | `SessionStart` | add context |
+| `UserPromptSubmit` | `Input`, for prompts and steers | refuse the prompt (`deny`), add context |
+| `PreToolUse` | `actions::Authorize`, for tool calls | refuse the call (`deny`), add context; `allow` only means no objection |
+| `PostToolUse` | `ToolResult` | add context |
+| `Stop` | `TurnEnd` | keep the turn going (`continue`, with `reason` as the next message) |
+
+```rust
+use std::time::Duration;
+use manifatura::kit::command::{CommandHook, CommandHooks, HookEnv, HookPoint, Limits, OnFailure};
+
+let check = CommandHook::new(
+    HookPoint::PreToolUse,
+    ["/usr/local/bin/check-push"],
+    Limits::new(Duration::from_secs(10), 64 * 1024),
+    OnFailure::Block,
+)
+.matching(|a| a.name == "exec_command");
+let hooks = CommandHooks::new([check], HookEnv::Session, |a| {
+    (a.name == "exec_command").then(|| "shell".to_string())
+})?;
+let agent = Agent::new("You help.").hooks(hooks.hooks());
+```
+
+- **What counts as an answer.** Exit 0 and nothing printed is no opinion; exit 0 and a JSON object (`decision`, `reason`, `additional_context`) is an answer. Anything else is a failure, never a decision: another exit code, running past the timeout, printing past the output limit, output that isn't a JSON object, a decision the event doesn't take. `OnFailure::Ignore` treats a failure as no opinion; `OnFailure::Block` refuses the prompt or the call, and only applies where there is one to refuse.
+- **Every limit is the app's.** `Limits` (timeout, output bytes) and `OnFailure` are required: manifatura has no default for either. Nothing bounds how often a `Stop` program keeps a turn going; `kit::max_steps` does. `continuation_active` tells it the turn is already going on from a `continue`.
+- **Where they run.** Each program starts through an env (`Env::spawn`): the session's (`HookEnv::Session`), with its sandbox, or one the app gives (`HookEnv::Given`), such as a sandbox set up for hooks alone.
+- **Several on one event** run at once, and what they say doesn't depend on the order they finish in: any `deny` refuses, contexts are added in the order the hooks were given, `continue` reasons are joined. Context reaches the model as a note.
+- **What it can't do.** A program can't change a tool's input or result; a closure can.
+- **Trust is the app's.** `CommandHook::digest` hashes a hook's definition and the files its argv names, for an app keeping which hooks a person trusts. Each run is kept as a custom record (`command_hook`): its event, argv, what it said or why it failed, how long it took.
+
 ## Recipes
 
 ### Ask before a tool runs
