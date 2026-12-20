@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -19,13 +21,16 @@ use crate::storage::{
 /// this (see [`Durable::new`]).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
-pub struct Resuming<'a> {
+pub struct Resuming {
+    /// Where the call is: its session, batch and id, such as for finding a mark the tool left
+    /// on what it made.
+    pub key: CallKey,
     /// The call.
-    pub call: &'a ToolCall,
+    pub call: ToolCall,
     /// Whether its outcome is kept; `false` when it started and has none.
     pub finished: bool,
     /// The app's identity for the code that recorded it; `None` when none was given.
-    pub code: Option<&'a str>,
+    pub code: Option<String>,
     /// How many times it started, across processes: a call that brings its process down
     /// each time it runs starts again and again.
     pub starts: u32,
@@ -50,6 +55,10 @@ pub enum Resume {
         /// What to show the person.
         data: Value,
     },
+    /// Answer it with what the app found out, such as by asking the system it wrote to:
+    /// kept as its outcome under this code, with the state writes and custom records given,
+    /// and replayed from then on.
+    Answer(Recorded),
 }
 
 /// What a [`Gate`] says about a call.
@@ -69,7 +78,7 @@ pub enum GateDecision {
     },
 }
 
-type ResumeFn = Arc<dyn Fn(&Resuming<'_>) -> Resume + Send + Sync>;
+type ResumeFn = Arc<dyn Fn(Resuming) -> Pin<Box<dyn Future<Output = Resume> + Send>> + Send + Sync>;
 type GateFn = Arc<dyn Fn(&Action, &HookCx) -> GateDecision + Send + Sync>;
 
 /// A decision on each tool call, made before it runs; see [`Durable::gates`].
@@ -136,6 +145,11 @@ impl Durable {
     /// and has no outcome, as after a crash, and, when `code` is given, each call that
     /// finished under another identity. A call that finished under the same one is replayed.
     ///
+    /// `on_resume` is async, so it can find out what a call did before deciding, such as
+    /// asking the system it wrote to, and answer with that ([`Resume::Answer`]). How long it
+    /// may take is the app's to bound; an aborted turn stops it, and the call is asked about
+    /// again on the next resume.
+    ///
     /// ```
     /// # use std::sync::Arc;
     /// use manifatura_durable::{Durable, MemoryStorage, Resume};
@@ -143,28 +157,30 @@ impl Durable {
     /// let durable = Durable::new(
     ///     Arc::new(MemoryStorage::new()),
     ///     Some(env!("CARGO_PKG_VERSION").into()),
-    ///     |r| match (r.finished, r.call.name.as_str()) {
-    ///         // Finished under other code: what it did still holds.
-    ///         (true, _) => Resume::Replay,
-    ///         // Safe to repeat, unless it keeps bringing the process down.
-    ///         (false, "read" | "grep") if r.starts < 3 => Resume::RunAgain,
-    ///         _ => Resume::Suspend {
-    ///             kind: "interrupted".into(),
-    ///             data: serde_json::json!({ "tool": r.call.name, "input": r.call.input }),
-    ///         },
+    ///     |r| async move {
+    ///         match (r.finished, r.call.name.as_str()) {
+    ///             // Finished under other code: what it did still holds.
+    ///             (true, _) => Resume::Replay,
+    ///             // Safe to repeat, unless it keeps bringing the process down.
+    ///             (false, "read" | "grep") if r.starts < 3 => Resume::RunAgain,
+    ///             _ => Resume::Suspend {
+    ///                 kind: "interrupted".into(),
+    ///                 data: serde_json::json!({ "tool": r.call.name, "input": r.call.input }),
+    ///             },
+    ///         }
     ///     },
     /// );
     /// # let _ = durable;
     /// ```
-    pub fn new(
-        storage: Arc<dyn Storage>,
-        code: Option<String>,
-        on_resume: impl Fn(&Resuming<'_>) -> Resume + Send + Sync + 'static,
-    ) -> Self {
+    pub fn new<F, Fut>(storage: Arc<dyn Storage>, code: Option<String>, on_resume: F) -> Self
+    where
+        F: Fn(Resuming) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Resume> + Send + 'static,
+    {
         Self {
             storage,
             code,
-            on_resume: Arc::new(on_resume),
+            on_resume: Arc::new(move |r| Box::pin(on_resume(r))),
             sessions: Arc::default(),
         }
     }
@@ -284,6 +300,20 @@ fn wait_payload(token: &str, call: &ToolCall, data: &Value) -> Value {
     })
 }
 
+/// How `recorded` is kept.
+fn outcome_record(recorded: &Recorded) -> CallRecord {
+    match &recorded.outcome {
+        Ok(result) => CallRecord::Completed {
+            result: result.clone(),
+            state_writes: recorded.state_writes.clone(),
+            custom: recorded.custom.clone(),
+        },
+        Err(failure) => CallRecord::Failed {
+            failure: failure.clone(),
+        },
+    }
+}
+
 /// The outcome kept for a finished `record`; `None` for one that hasn't finished.
 fn finished(record: &CallRecord) -> Option<Recorded> {
     match record {
@@ -336,12 +366,13 @@ impl Journal for Durable {
             _ => {}
         }
         let resuming = Resuming {
-            call,
+            key: key.clone(),
+            call: call.clone(),
             finished: kept.is_some(),
-            code: entry.code.as_deref(),
+            code: entry.code.clone(),
             starts: entry.starts,
         };
-        Ok(match (self.on_resume)(&resuming) {
+        Ok(match (self.on_resume)(resuming).await {
             Resume::Replay => match kept {
                 Some(r) => Found::Completed(r),
                 None => Found::Started(Restart::Answer(Err(ToolFailure::Interrupted))),
@@ -368,6 +399,19 @@ impl Journal for Durable {
                     data: payload,
                 })))
             }
+            Resume::Answer(recorded) => {
+                let entry = CallEntry::new(
+                    call,
+                    outcome_record(&recorded),
+                    self.code.clone(),
+                    entry.starts,
+                );
+                self.storage
+                    .record_call(&batch, &call.id, entry)
+                    .await
+                    .map_err(error)?;
+                Found::Completed(recorded)
+            }
         })
     }
 
@@ -388,18 +432,8 @@ impl Journal for Durable {
         recorded: &Recorded,
     ) -> Result<(), JournalError> {
         let batch = self.batch(key)?;
-        let record = match &recorded.outcome {
-            Ok(result) => CallRecord::Completed {
-                result: result.clone(),
-                state_writes: recorded.state_writes.clone(),
-                custom: recorded.custom.clone(),
-            },
-            Err(failure) => CallRecord::Failed {
-                failure: failure.clone(),
-            },
-        };
         let starts = self.starts(&batch, call).await?;
-        let entry = CallEntry::new(call, record, self.code.clone(), starts);
+        let entry = CallEntry::new(call, outcome_record(recorded), self.code.clone(), starts);
         self.storage
             .record_call(&batch, &call.id, entry)
             .await

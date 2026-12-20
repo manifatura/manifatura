@@ -16,13 +16,15 @@
 //!
 //! let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(".durable").unwrap());
 //! let approvals = DurableApprovals::new(storage.clone());
-//! let durable = Durable::new(storage, None, |r| match r.call.name.as_str() {
-//!     // Safe to run again after a crash; anything else waits for a person.
-//!     "read" | "grep" | "glob" => Resume::RunAgain,
-//!     _ => Resume::Suspend {
-//!         kind: "interrupted".into(),
-//!         data: serde_json::json!({ "tool": r.call.name, "input": r.call.input }),
-//!     },
+//! let durable = Durable::new(storage, None, |r| async move {
+//!     match r.call.name.as_str() {
+//!         // Safe to run again after a crash; anything else waits for a person.
+//!         "read" | "grep" | "glob" => Resume::RunAgain,
+//!         _ => Resume::Suspend {
+//!             kind: "interrupted".into(),
+//!             data: serde_json::json!({ "tool": r.call.name, "input": r.call.input }),
+//!         },
+//!     }
 //! });
 //!
 //! let rt = Runtime::builder()

@@ -15,13 +15,15 @@ use manifatura::policy::{Effect, Policy, Resources};
 use manifatura::{Runtime, providers};
 
 let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(".durable")?);
-let durable = Durable::new(storage.clone(), None, |r| match r.call.name.as_str() {
-    // Safe to run again after a crash; anything else waits for a person.
-    "read" | "grep" | "glob" => Resume::RunAgain,
-    _ => Resume::Suspend {
-        kind: "interrupted".into(),
-        data: json!({ "tool": r.call.name, "input": r.call.input }),
-    },
+let durable = Durable::new(storage.clone(), None, |r| async move {
+    match r.call.name.as_str() {
+        // Safe to run again after a crash; anything else waits for a person.
+        "read" | "grep" | "glob" => Resume::RunAgain,
+        _ => Resume::Suspend {
+            kind: "interrupted".into(),
+            data: json!({ "tool": r.call.name, "input": r.call.input }),
+        },
+    }
 });
 let waits = DurableApprovals::new(storage);   // answered from any process
 let approvals = Approvals::new();             // answered while the turn waits
@@ -44,7 +46,7 @@ Each line adds one thing, and any of the hooks can go:
 | Line | What it adds |
 | --- | --- |
 | `.runner(Actions::new(durable.clone()))` | Runs each call in a fixed order: replay, authorize, mark started, run, record, keeping each call in `durable`'s `Storage`, so a restart replays what finished. `Actions::new(MemoryJournal::new())` keeps them only while the process runs. |
-| `Durable::new(storage, code, on_resume)` | `on_resume` decides each call a resuming batch finds started without an outcome, as after a crash, and, when `code` names the code running now, each call that finished under other code: replay it, run it again, refuse it, or wait for a person. |
+| `Durable::new(storage, code, on_resume)` | `on_resume` decides each call a resuming batch finds started without an outcome, as after a crash, and, when `code` names the code running now, each call that finished under other code: replay it, run it again, refuse it, wait for a person, or answer it with what the app found out. It is async, so it can ask the system the call wrote to. |
 | `.hooks(durable.hooks())` | After a restart, the session's unanswered calls go back through `Actions` instead of being interrupted. |
 | `.hooks(durable.gates(…))` | Waits answered from any process, hours later if need be. |
 | `.hooks(policy.hooks(&approvals))` | Rules that allow, ask about or deny each action, asking through `approvals`. |
