@@ -55,7 +55,7 @@ The hook bundles can be registered in any order: each answers `Authorize`, and e
 
 The `ToolCall` hooks run first and change the call as they like, such as repairing its input. `Actions` then sees the call as it will run:
 
-1. **Replay.** If its journal has the call, a completed one gives back its outcome and its state writes and custom records, and doesn't run. One that started and has no outcome does what the journal says. A different call under the same id (another tool or other input) suspends the turn (`changed_call`).
+1. **Replay.** If its journal has the call, a completed one gives back its outcome and its state writes and custom records, and doesn't run. One that started and has no outcome does what the journal says. A different call under the same id (another tool or other input) suspends the turn (`changed_call`). A turn aborted while the journal looks a call up, as a journal asking another system whether the call took effect may take a while, ends the call `ToolFailure::Interrupted`.
 2. **Authorize.** It asks the `Authorize` hooks about the call. The first that denies decides, and the call fails `ToolFailure::Denied`. The first that suspends pauses the turn (`ToolFailure::Suspended`). With no hook, the call is allowed.
 3. **Mark started** in the journal.
 4. **Run** the tool.

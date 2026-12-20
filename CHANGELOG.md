@@ -20,6 +20,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 - `required()`, the hooks every bundle relying on `Actions` brings: a turn whose runner isn't `Actions` stops (`no_actions_runner`), and a batch `Actions` suspended in this process continues when the session resumes.
 - `ask`, `ask_when`, `ask_by` and `Approvals::ask_by`, `Authorize` hooks that ask someone, formerly `kit::approve`, `approve_when`, `approve_by` and `Approvals::approve_by`; `scope` and `when` functions take an `Action`.
 - Moved from `manifatura-kit`: `Action`, `Answer`, `ApprovalEvent`, `Approvals`, `Request`, `approval_key`, `call_scope`, `record`, `tool_alias`, `tool_matches` and `name_matches`.
+- An abort while the journal looks a call up ends it as `ToolFailure::Interrupted`.
 - An abort while the `Authorize` hooks wait ends the call as `ToolFailure::Interrupted`, not as a denial: `ask`, `ask_when`, `ask_by` and `Approvals` no longer answer for the person. `Approvals::ask` takes no `Abort`; a request whose asker goes away is cancelled. Breaking.
 - `Authorize::tool`, the tool a call runs, for hooks that name tools their own way; `Actions::journal_as`, its journal by type.
 

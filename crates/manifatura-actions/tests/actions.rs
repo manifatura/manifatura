@@ -248,6 +248,50 @@ async fn a_journal_error_suspends_rather_than_run_unrecorded() {
     assert_eq!(runs.load(Ordering::SeqCst), 0);
 }
 
+/// A journal whose lookup never ends, as one asking a system that doesn't answer.
+struct Hanging(Arc<tokio::sync::Notify>);
+
+#[async_trait]
+impl Journal for Hanging {
+    async fn lookup(&self, _: &CallKey, _: &ToolCall) -> Result<Found, JournalError> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+    async fn start(&self, _: &CallKey, _: &ToolCall) -> Result<(), JournalError> {
+        Ok(())
+    }
+    async fn record(&self, _: &CallKey, _: &ToolCall, _: &Recorded) -> Result<(), JournalError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_abort_while_the_journal_looks_up_interrupts_the_call() {
+    let looking = Arc::new(tokio::sync::Notify::new());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let agent = Agent::new("x").tool(counting("t", runs.clone())).on(
+        |mut e: hook::ToolResult, _cx| async move {
+            if let Err(failure) = &e.result {
+                e.result = Ok(ToolResult::error(format!("{failure:?}")));
+            }
+            e
+        },
+    );
+    let p = ScriptedProvider::new().call("t", json!({})).text("x");
+    let rt = runtime(&p, mem(), Actions::new(Hanging(looking.clone())));
+    let s = rt.session(&agent, SessionId::new());
+    let turn = s.prompt("go").await.unwrap();
+    looking.notified().await;
+    turn.abort();
+    assert!(matches!(turn.wait().await, Err(Error::Aborted)));
+    let h = s.history().await.unwrap();
+    match &h.last().unwrap().content[0] {
+        Content::ToolResult { output, .. } => assert_eq!(output, "Interrupted"),
+        c => panic!("{c:?}"),
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+}
+
 /// Suspends the first time it is asked about `wait`, and allows from then on.
 fn suspend_once() -> Hooks {
     let asked = Arc::new(AtomicUsize::new(0));
