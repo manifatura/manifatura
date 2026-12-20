@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use manifatura_actions::{Action, Actions, Authorization, Authorize, MemoryJournal};
 use manifatura_core::*;
 use manifatura_testing::ScriptedProvider;
-use manifatura_tools::fetch::{OtherHost, WebFetch};
+use manifatura_tools::fetch::{FetchLimits, OtherHost, PrivateHosts, WebFetch};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -103,6 +103,23 @@ fn route(path: &str, port: u16) -> (&'static str, &'static str, String, Vec<u8>)
     }
 }
 
+fn fetch(other_host: OtherHost, private_hosts: PrivateHosts) -> WebFetch {
+    WebFetch {
+        other_host,
+        private_hosts,
+        user_agent: "test".into(),
+        limits: FetchLimits {
+            redirects: 10,
+            url_chars: 2000,
+            page_bytes: 10 * 1024 * 1024,
+            chars: 50_000,
+            connect_timeout: std::time::Duration::from_secs(15),
+            read_timeout: std::time::Duration::from_secs(30),
+            deadline: std::time::Duration::from_secs(120),
+        },
+    }
+}
+
 async fn call(fetch: &WebFetch, input: Value) -> ToolResult {
     fetch
         .tool()
@@ -112,10 +129,10 @@ async fn call(fetch: &WebFetch, input: Value) -> ToolResult {
 }
 
 #[tokio::test]
-async fn private_addresses_are_refused_by_default() {
+async fn private_addresses_are_refused_unless_allowed() {
     let port = serve().await;
     let r = call(
-        &WebFetch::new(OtherHost::Authorize),
+        &fetch(OtherHost::Authorize, PrivateHosts::Refuse),
         json!({"url": format!("http://127.0.0.1:{port}/page")}),
     )
     .await;
@@ -130,7 +147,7 @@ async fn private_addresses_are_refused_by_default() {
 #[tokio::test]
 async fn pages_come_back_as_markdown_or_as_they_are() {
     let port = serve().await;
-    let fetch = WebFetch::new(OtherHost::Authorize).private_hosts(true);
+    let fetch = fetch(OtherHost::Authorize, PrivateHosts::Allow);
     let url = |p: &str| json!({"url": format!("http://127.0.0.1:{port}{p}")});
 
     let r = call(&fetch, url("/page")).await;
@@ -182,7 +199,7 @@ async fn pages_come_back_as_markdown_or_as_they_are() {
 #[tokio::test]
 async fn redirects_within_a_host_are_followed_and_loops_end() {
     let port = serve().await;
-    let fetch = WebFetch::new(OtherHost::Authorize).private_hosts(true);
+    let fetch = fetch(OtherHost::Authorize, PrivateHosts::Allow);
     let r = call(
         &fetch,
         json!({"url": format!("http://127.0.0.1:{port}/same")}),
@@ -217,11 +234,7 @@ async fn in_a_session(
     let asked = Arc::new(Mutex::new(Vec::new()));
     let seen = asked.clone();
     let agent = Agent::new("x")
-        .tool(
-            WebFetch::new(OtherHost::Authorize)
-                .private_hosts(true)
-                .tool(),
-        )
+        .tool(fetch(OtherHost::Authorize, PrivateHosts::Allow).tool())
         .on(move |a: Authorize, _| {
             let (seen, answer) = (seen.clone(), answer.clone());
             async move {
@@ -307,7 +320,7 @@ async fn a_redirect_to_another_host_is_asked_about_first() {
 #[tokio::test]
 async fn stop_leaves_a_redirect_to_another_host_to_the_model() {
     let port = serve().await;
-    let fetch = WebFetch::new(OtherHost::Stop).private_hosts(true);
+    let fetch = fetch(OtherHost::Stop, PrivateHosts::Allow);
     let same = call(
         &fetch,
         json!({"url": format!("http://127.0.0.1:{port}/same")}),

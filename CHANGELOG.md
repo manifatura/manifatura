@@ -115,7 +115,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura-tools
 
-- `WebFetch::new(other_host)` and `web_fetch(other_host)` take what to do with a redirect to another host: `OtherHost::Stop` leaves it to the model, and `OtherHost::Authorize` asks with `manifatura_actions::authorize`, as a `web_fetch` of where it goes (`fetch::redirect`), so the rules for that host decide it. Removed `fetch::Redirect` and `WebFetch`'s `Default`. Breaking. The `fetch` feature depends on `manifatura-actions`.
+- `WebFetch` is a struct the app writes out in full, with no defaults: `other_host` (what to do with a redirect to another host: `OtherHost::Stop` leaves it to the model, `OtherHost::Authorize` asks with `manifatura_actions::authorize`, as a `web_fetch` of where it goes, `fetch::redirect`, so the rules for that host decide it), `private_hosts` (`PrivateHosts::Refuse` or `Allow`), `user_agent`, and `limits` (`FetchLimits`: redirects, URL length, page bytes, characters a call, connect and read timeouts, a call's deadline). `WebFetch::tool()` builds the tool. Removed `WebFetch::new`, `user_agent`, `private_hosts`, `web_fetch`, `fetch::Redirect`, `WebFetch`'s `Default`, and the `MAX_BODY`, `MAX_CHARS`, `MAX_URL` and `MAX_REDIRECTS` constants. Breaking. The `fetch` feature depends on `manifatura-actions`.
 
 ## 0.12.0
 

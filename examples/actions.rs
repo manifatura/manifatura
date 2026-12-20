@@ -9,11 +9,12 @@
 
 use std::io::{BufRead, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
 use manifatura::actions::{Actions, Answer, ApprovalEvent, Approvals};
 use manifatura::durable::{CrashRecovery, Durable, DurableApprovals, FileStorage, Storage};
 use manifatura::policy::{Effect, Policy};
-use manifatura::tools::fetch::{OtherHost, WebFetch};
+use manifatura::tools::fetch::{FetchLimits, OtherHost, PrivateHosts, WebFetch};
 use manifatura::{Agent, Event, Runtime, SessionId, Tool, TurnOutcome, providers};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -59,7 +60,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let deploy = Tool::new("deploy", "Deploy to a target.")
         .run(|d: Deploy, _cx| async move { Ok(format!("deployed to {}", d.target)) });
     // A redirect to another host is a fetch of where it goes, decided by the policy.
-    let fetch = WebFetch::new(OtherHost::Authorize).tool();
+    let fetch = WebFetch {
+        other_host: OtherHost::Authorize,
+        private_hosts: PrivateHosts::Refuse,
+        user_agent: "actions-example/1.0".into(),
+        limits: FetchLimits {
+            redirects: 10,
+            url_chars: 2000,
+            page_bytes: 10 * 1024 * 1024,
+            chars: 50_000,
+            connect_timeout: Duration::from_secs(15),
+            read_timeout: Duration::from_secs(30),
+            deadline: Duration::from_secs(120),
+        },
+    }
+    .tool();
     let agent = Agent::new("You take notes, read the web and deploy.").tools([note, deploy, fetch]);
     let session = rt.session(&agent, SessionId::from("actions-example"));
 

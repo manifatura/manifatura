@@ -246,18 +246,34 @@ For an app, `Exec::watch()` gives the commands kept for every session and the ev
 `tools::fetch` (the `fetch` feature) has `web_fetch`, which fetches a URL and returns the page as Markdown:
 
 ```rust
-use manifatura::tools::fetch::{OtherHost, WebFetch};
+use std::time::Duration;
+use manifatura::tools::fetch::{FetchLimits, OtherHost, PrivateHosts, WebFetch};
 
-let agent = Agent::new("You are a coding agent.")
-    .tool(WebFetch::new(OtherHost::Stop).user_agent("my-agent/1.0").tool());
+let fetch = WebFetch {
+    other_host: OtherHost::Stop,
+    private_hosts: PrivateHosts::Refuse,
+    user_agent: "my-agent/1.0".into(),
+    limits: FetchLimits {
+        redirects: 10,
+        url_chars: 2000,
+        page_bytes: 10 * 1024 * 1024,
+        chars: 50_000,
+        connect_timeout: Duration::from_secs(15),
+        read_timeout: Duration::from_secs(30),
+        deadline: Duration::from_secs(120),
+    },
+};
+let agent = Agent::new("You are a coding agent.").tool(fetch.tool());
 ```
 
-- It takes `url` and an optional `offset`. A call returns up to 50,000 characters of the page, headed by its URL, and says which `offset` reads on.
-- It fetches over HTTPS: an `http` URL is upgraded, except on a loopback host. It sends GET only, with `Accept` preferring Markdown, and refuses URLs over 2,000 characters or with a user name or password.
+Everything it decides is written out: there are no defaults. The rest of this section uses the values above.
+
+- It takes `url` and an optional `offset`. A call returns up to `chars` characters of the page, headed by its URL, and says which `offset` reads on.
+- It fetches over HTTPS: an `http` URL is upgraded, except on a loopback host. It sends GET only, with `Accept` preferring Markdown, and refuses URLs over `url_chars` characters or with a user name or password.
 - A page served as Markdown, plain text or JSON comes back as it is. HTML is converted, without scripts, styles, navigation and forms. Binary content, such as an image or a PDF, is named with its type and size, not shown.
-- It reads 10 MB at most, waits 30 s at most for data, and gives up after 2 minutes. An error status comes back as an error, with the start of the body.
-- It never connects to a loopback, private, link-local or other non-public address. A name is resolved first and only its public addresses are connected to, so a name that points at the local network is refused too. `WebFetch::private_hosts(true)` allows them, for a server on this machine or the local network, and the tool's description then tells the model they are reached. It uses no proxy.
-- It follows up to 10 redirects itself. One within the host (or between it and its `www.` name) is followed. What it does with one to another host is the app's choice, `WebFetch::new(other_host)`:
+- It reads `page_bytes` at most, waits `connect_timeout` to connect and `read_timeout` for data, and gives up after `deadline`. An error status comes back as an error, with the start of the body.
+- It never connects to a loopback, private, link-local or other non-public address. A name is resolved first and only its public addresses are connected to, so a name that points at the local network is refused too. `PrivateHosts::Allow` allows them, for a server on this machine or the local network, and the tool's description then tells the model they are reached. It uses no proxy.
+- It follows up to `redirects` redirects itself. One within the host (or between it and its `www.` name) is followed. What it does with one to another host is `other_host`:
   - `OtherHost::Stop`: it isn't followed. The call fails saying where it goes, and the model can fetch that with a call of its own, which the app's runner decides like any other.
   - `OtherHost::Authorize`: it asks first ([`actions::authorize`](actions.md#authorize)), as a `web_fetch` of where it goes, with `url` and `from` in its input (`tools::fetch::redirect`). Any hook's deny stops it, and the reason comes back to the model; a hook that suspends stops it too, since a running call can't pause. With no hooks, it is followed.
 
@@ -268,7 +284,7 @@ let policy = Policy::new()
     .resources("web_fetch", Resources::host("url"))
     .default_for("web_fetch", Effect::Ask);
 let agent = Agent::new("…")
-    .tool(WebFetch::new(OtherHost::Authorize).tool())
+    .tool(WebFetch { other_host: OtherHost::Authorize, ..fetch }.tool())
     .hooks(policy.hooks(&approvals));
 let rt = Runtime::builder().provider(provider).runner(Actions::new(MemoryJournal::new())).build();
 ```
