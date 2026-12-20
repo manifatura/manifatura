@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use manifatura::actions::{Actions, Answer, ApprovalEvent, Approvals};
-use manifatura::durable::{CrashRecovery, Durable, DurableApprovals, FileStorage, Storage};
+use manifatura::durable::{Durable, DurableApprovals, FileStorage, Resume, Storage};
 use manifatura::policy::{Effect, Policy};
 use manifatura::tools::fetch::{FetchLimits, OtherHost, PrivateHosts, WebFetch};
 use manifatura::{Agent, Event, Runtime, SessionId, Tool, TurnOutcome, providers};
@@ -33,11 +33,11 @@ struct Deploy {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(".manifatura-actions-example")?);
     // After a crash, a note is written again; a deploy waits for someone to say.
-    let durable = Durable::new(storage.clone(), |call| match call.name.as_str() {
-        "note" => CrashRecovery::Retry,
-        _ => CrashRecovery::Suspend {
+    let durable = Durable::new(storage.clone(), None, |r| match r.call.name.as_str() {
+        "note" => Resume::RunAgain,
+        _ => Resume::Suspend {
             kind: "interrupted".into(),
-            data: serde_json::json!({ "tool": call.name, "input": call.input }),
+            data: serde_json::json!({ "tool": r.call.name, "input": r.call.input }),
         },
     });
     let waits = DurableApprovals::new(storage);

@@ -152,7 +152,8 @@ pub enum CallRecord {
 }
 
 /// A call as stored: the tool and input it was recorded for, so a different call under the same
-/// id is never taken for it, and its [`CallRecord`].
+/// id is never taken for it, its [`CallRecord`], the code that recorded it, and how many times
+/// it started.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CallEntry {
@@ -162,9 +163,27 @@ pub struct CallEntry {
     pub input: Value,
     /// Where it stands.
     pub record: CallRecord,
+    /// The app's identity for the code that recorded it, as given to
+    /// [`Durable::new`](crate::Durable::new); `None` when it gave none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// How many times it started, across processes.
+    #[serde(default)]
+    pub starts: u32,
 }
 
 impl CallEntry {
+    /// `call` standing at `record`, recorded by `code`, started `starts` times.
+    pub fn new(call: &ToolCall, record: CallRecord, code: Option<String>, starts: u32) -> Self {
+        Self {
+            tool: call.name.clone(),
+            input: call.input.clone(),
+            record,
+            code,
+            starts,
+        }
+    }
+
     /// Whether it was recorded for `call`: the same tool, and the same input as JSON values
     /// (the order of an object's keys doesn't matter).
     pub fn is_for(&self, call: &ToolCall) -> bool {
@@ -207,12 +226,13 @@ pub trait Storage: Send + Sync + 'static {
     async fn load_batch(&self, key: &BatchKey)
     -> Result<BTreeMap<String, CallEntry>, StorageError>;
 
-    /// Records where `call` stands in `key`, dropping the session's other batch if it has one.
+    /// Keeps `entry` as call `call_id` of `key`, dropping the session's other batch if it has
+    /// one.
     async fn record_call(
         &self,
         key: &BatchKey,
-        call: &ToolCall,
-        record: CallRecord,
+        call_id: &str,
+        entry: CallEntry,
     ) -> Result<(), StorageError>;
 
     /// Answers the pending wait `token`, and gives it, with the session to resume.
@@ -271,19 +291,12 @@ impl SessionData {
         }
     }
 
-    /// Records `call` in `key`'s batch, starting it afresh when it is another.
-    fn record(data: Option<Self>, key: &BatchKey, call: &ToolCall, record: CallRecord) -> Self {
+    /// Keeps `entry` in `key`'s batch, starting it afresh when it is another.
+    fn record(data: Option<Self>, key: &BatchKey, call_id: &str, entry: CallEntry) -> Self {
         let mut data = data
             .filter(|d| d.batch.message_entry == key.message_entry)
             .unwrap_or_else(|| Self::new(&key.message_entry));
-        data.batch.calls.insert(
-            call.id.clone(),
-            CallEntry {
-                tool: call.name.clone(),
-                input: call.input.clone(),
-                record,
-            },
-        );
+        data.batch.calls.insert(call_id.to_string(), entry);
         data
     }
 
@@ -353,11 +366,11 @@ impl Storage for MemoryStorage {
     async fn record_call(
         &self,
         key: &BatchKey,
-        call: &ToolCall,
-        record: CallRecord,
+        call_id: &str,
+        entry: CallEntry,
     ) -> Result<(), StorageError> {
         let mut guard = self.sessions.lock().unwrap();
-        let data = SessionData::record(guard.remove(&key.session), key, call, record);
+        let data = SessionData::record(guard.remove(&key.session), key, call_id, entry);
         guard.insert(key.session.clone(), data);
         Ok(())
     }
@@ -539,18 +552,18 @@ impl Storage for FileStorage {
     async fn record_call(
         &self,
         key: &BatchKey,
-        call: &ToolCall,
-        record: CallRecord,
+        call_id: &str,
+        entry: CallEntry,
     ) -> Result<(), StorageError> {
         let _guard = self.lock.lock().await;
         let dir = self.dir.clone();
         let key = key.clone();
-        let call = call.clone();
+        let call_id = call_id.to_string();
         tokio::task::spawn_blocking(move || {
             let path = Self::path_for(&dir, &key.session)?;
             // Data this version can't read is replaced by the new batch's.
             let old = Self::read_file(&path).ok().flatten();
-            let data = SessionData::record(old, &key, &call, record);
+            let data = SessionData::record(old, &key, &call_id, entry);
             Self::write_file_atomic(&dir, &path, &data)
         })
         .await

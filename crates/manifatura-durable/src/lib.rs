@@ -12,16 +12,16 @@
 //! use std::sync::Arc;
 //! use manifatura_actions::Actions;
 //! use manifatura_core::{Agent, Runtime, SessionId};
-//! use manifatura_durable::{CrashRecovery, Durable, DurableApprovals, FileStorage, Storage};
+//! use manifatura_durable::{Resume, Durable, DurableApprovals, FileStorage, Storage};
 //!
 //! let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(".durable").unwrap());
 //! let approvals = DurableApprovals::new(storage.clone());
-//! let durable = Durable::new(storage, |call| match call.name.as_str() {
+//! let durable = Durable::new(storage, None, |r| match r.call.name.as_str() {
 //!     // Safe to run again after a crash; anything else waits for a person.
-//!     "read" | "grep" | "glob" => CrashRecovery::Retry,
-//!     _ => CrashRecovery::Suspend {
+//!     "read" | "grep" | "glob" => Resume::RunAgain,
+//!     _ => Resume::Suspend {
 //!         kind: "interrupted".into(),
-//!         data: serde_json::json!({ "tool": call.name, "input": call.input }),
+//!         data: serde_json::json!({ "tool": r.call.name, "input": r.call.input }),
 //!     },
 //! });
 //!
@@ -49,7 +49,7 @@ mod storage;
 pub mod testing;
 
 pub use approve::DurableApprovals;
-pub use durable::{CrashRecovery, Durable, Gate, GateDecision};
+pub use durable::{Durable, Gate, GateDecision, Resume, Resuming};
 pub use storage::{
     BatchKey, CallEntry, CallRecord, FileStorage, MemoryStorage, PendingWait, Storage,
     StorageError, WaitDecision,

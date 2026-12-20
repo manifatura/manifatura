@@ -11,7 +11,7 @@ use std::sync::Arc;
 use manifatura_core::{SessionId, ToolCall, ToolFailure, ToolResult};
 use serde_json::json;
 
-use crate::storage::{BatchKey, CallRecord, Storage, StorageError, WaitDecision};
+use crate::storage::{BatchKey, CallEntry, CallRecord, Storage, StorageError, WaitDecision};
 
 /// One check result from [`StorageChecks::run`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +113,17 @@ fn err(e: StorageError) -> String {
     e.to_string()
 }
 
+/// Keeps `c` at `record` in `key`, with no code, never started.
+async fn put(
+    j: &dyn Storage,
+    key: &BatchKey,
+    c: &ToolCall,
+    record: CallRecord,
+) -> Result<(), StorageError> {
+    j.record_call(key, &c.id, CallEntry::new(c, record, None, 0))
+        .await
+}
+
 async fn check_round_trip(j: Arc<dyn Storage>) -> Result<(), String> {
     let key = BatchKey::new(SessionId::from("s1"), "msg-1");
     let c1 = call("c1", "read", json!({"path": "a", "n": [1, 2]}));
@@ -120,13 +131,20 @@ async fn check_round_trip(j: Arc<dyn Storage>) -> Result<(), String> {
     if !empty.is_empty() {
         return Err(format!("expected empty batch, got {empty:?}"));
     }
-    j.record_call(&key, &c1, CallRecord::Started)
+    put(j.as_ref(), &key, &c1, CallRecord::Started)
         .await
         .map_err(err)?;
     let loaded = j.load_batch(&key).await.map_err(err)?;
     let entry = loaded.get("c1").ok_or("c1 not recorded")?;
     if entry.record != CallRecord::Started || !entry.is_for(&c1) {
         return Err(format!("expected c1 started, got {entry:?}"));
+    }
+    // What recorded it and how often it started are kept as given.
+    let kept = CallEntry::new(&c1, CallRecord::Started, Some("v2".into()), 3);
+    j.record_call(&key, "c1", kept.clone()).await.map_err(err)?;
+    let loaded = j.load_batch(&key).await.map_err(err)?;
+    if loaded.get("c1") != Some(&kept) {
+        return Err(format!("expected {kept:?}, got {loaded:?}"));
     }
     for record in [
         CallRecord::Completed {
@@ -140,7 +158,7 @@ async fn check_round_trip(j: Arc<dyn Storage>) -> Result<(), String> {
             },
         },
     ] {
-        j.record_call(&key, &c1, record.clone())
+        put(j.as_ref(), &key, &c1, record.clone())
             .await
             .map_err(err)?;
         let loaded = j.load_batch(&key).await.map_err(err)?;
@@ -161,12 +179,22 @@ async fn check_wait_answer(j: Arc<dyn Storage>) -> Result<(), String> {
         kind: "approval".into(),
         data: json!({}),
     };
-    j.record_call(&k1, &call("c1", "exec", json!({})), waiting("tok-1"))
-        .await
-        .map_err(err)?;
-    j.record_call(&k2, &call("c2", "exec", json!({})), waiting("tok-2"))
-        .await
-        .map_err(err)?;
+    put(
+        j.as_ref(),
+        &k1,
+        &call("c1", "exec", json!({})),
+        waiting("tok-1"),
+    )
+    .await
+    .map_err(err)?;
+    put(
+        j.as_ref(),
+        &k2,
+        &call("c2", "exec", json!({})),
+        waiting("tok-2"),
+    )
+    .await
+    .map_err(err)?;
 
     let all = j.list_waiting(None).await.map_err(err)?;
     if all.len() != 2 {
@@ -211,16 +239,16 @@ async fn check_one_batch(j: Arc<dyn Storage>) -> Result<(), String> {
     let second = BatchKey::new(s, "m2");
     let other = BatchKey::new(SessionId::from("s-other"), "m1");
     let c = call("c1", "read", json!({}));
-    j.record_call(&first, &c, CallRecord::Started)
+    put(j.as_ref(), &first, &c, CallRecord::Started)
         .await
         .map_err(err)?;
-    j.record_call(&other, &c, CallRecord::Started)
+    put(j.as_ref(), &other, &c, CallRecord::Started)
         .await
         .map_err(err)?;
     if !j.load_batch(&second).await.map_err(err)?.is_empty() {
         return Err("another batch's calls leaked".into());
     }
-    j.record_call(&second, &c, CallRecord::Started)
+    put(j.as_ref(), &second, &c, CallRecord::Started)
         .await
         .map_err(err)?;
     if !j.load_batch(&first).await.map_err(err)?.is_empty() {
@@ -235,7 +263,8 @@ async fn check_one_batch(j: Arc<dyn Storage>) -> Result<(), String> {
 async fn check_clear(j: Arc<dyn Storage>) -> Result<(), String> {
     let s = SessionId::from("s-clear");
     let k = BatchKey::new(s.clone(), "m1");
-    j.record_call(
+    put(
+        j.as_ref(),
         &k,
         &call("c2", "exec", json!({})),
         CallRecord::Waiting {
