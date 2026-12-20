@@ -73,6 +73,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 - `run_tool` moves out of the hook chain into `CatalogProvider`, which wraps the runtime's provider: it turns the model's `run_tool` calls into calls of the real tool before the loop sees them and sends them back as `run_tool`. Every hook sees the real tool wherever `catalog` is registered, and the tools offered stay the same, so the prompt cache holds. `catalog` no longer has a `ToolCall` hook; without `CatalogProvider` a `run_tool` call stops the turn (`no_catalog_provider`). Removed `unwrap_call`. Breaking.
 - `catalog` lists and searches the deferred tools a step has after every `Step` hook, so a tool another hook leaves out, such as one `Policy::hide_denied` hides, is neither listed nor found in either registration order.
 - `repair` is a transform: it returns the call with its input repaired.
+- A `Summarizer` summary that reaches `max_tokens` fails the compaction instead of standing in cut off, and a failed summary says why: the limit reached before any text (and whether reasoning spent it), the summary cut off, or the model stopping without one.
 
 #### Changes
 
