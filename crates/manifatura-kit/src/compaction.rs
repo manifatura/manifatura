@@ -70,6 +70,8 @@ impl Summarizer {
     }
 
     /// The longest summary, in tokens (default 4,096; also capped by the model's output limit).
+    /// A reasoning model's reasoning counts against it too. A summary that reaches it fails the
+    /// compaction, rather than standing in cut off.
     pub fn max_tokens(mut self, n: u32) -> Self {
         self.max_tokens = n;
         self
@@ -114,13 +116,30 @@ impl Compactor for Summarizer {
         let mut stream = cx.provider().stream(req, cx.abort().clone());
         while let Some(ev) = stream.next().await {
             if let StreamEvent::Done(r) = ev {
+                let summary = r.message.text();
+                let summary = summary.trim();
+                let reasoned = r
+                    .message
+                    .content
+                    .iter()
+                    .any(|c| matches!(c, Content::Thinking { .. }));
+                let failed = |why: String| Err(CompactionError::Compactor(why));
                 return match r.stop {
-                    StopReason::Error(e) => Err(CompactionError::Compactor(e.message)),
-                    StopReason::Aborted => Err(CompactionError::Compactor("aborted".into())),
-                    _ if r.message.text().trim().is_empty() => Err(CompactionError::Compactor(
-                        "the model returned an empty summary".into(),
+                    StopReason::Error(e) => failed(e.message),
+                    StopReason::Aborted => failed("aborted".into()),
+                    // A summary cut off loses its end, where the work stands now.
+                    StopReason::Length if summary.is_empty() => failed(format!(
+                        "the summary reached its limit of {max_tokens} output tokens before any \
+                         text{}",
+                        if reasoned { ", spent on reasoning" } else { "" }
                     )),
-                    _ => Ok(format!("{SUMMARY_PREFIX}{}", r.message.text().trim())),
+                    StopReason::Length => failed(format!(
+                        "the summary was cut off at its limit of {max_tokens} output tokens"
+                    )),
+                    _ if summary.is_empty() => {
+                        failed("the model stopped without writing a summary".into())
+                    }
+                    _ => Ok(format!("{SUMMARY_PREFIX}{summary}")),
                 };
             }
         }

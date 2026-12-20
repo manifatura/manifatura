@@ -230,4 +230,4 @@ Hooks in `kit::compaction` decide when, if you would rather not, or keep the req
 
 Used together, `drop_old_results` goes first and a summary is the fallback: keep its ceiling under `auto`'s threshold, so results are dropped before a summary is asked for, and `auto` measures the requests as sent, after the drops.
 
-`Summarizer::small()` keeps 6k recent tokens, for small context windows. A `BeforeCompact` hook can change the plan, supply its own summary or cancel.
+`Summarizer::small()` keeps 6k recent tokens, for small context windows. A summary may run to `max_tokens` (4,096 by default), and a reasoning model's reasoning counts against it: one that reaches the limit fails the compaction, with the reason, rather than standing in cut off. A `BeforeCompact` hook can change the plan, supply its own summary or cancel.

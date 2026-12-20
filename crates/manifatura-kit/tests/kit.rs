@@ -88,6 +88,46 @@ async fn summarizer_sends_a_transcript_with_the_focus() {
     assert!(s.history().await.unwrap()[0].text().ends_with("focused"));
 }
 
+#[tokio::test]
+async fn a_summary_that_fails_says_why() {
+    let thought = Content::Thinking {
+        text: "hmm".into(),
+        native: None,
+    };
+    let cases = [
+        (
+            reply(vec![thought], StopReason::Length),
+            "reached its limit of 4096 output tokens before any text, spent on reasoning",
+        ),
+        (
+            reply(vec![Content::text("half a")], StopReason::Length),
+            "cut off at its limit of 4096 output tokens",
+        ),
+        (
+            reply(vec![], StopReason::Stop),
+            "stopped without writing a summary",
+        ),
+    ];
+    for (response, why) in cases {
+        let p = ScriptedProvider::new()
+            .text("1")
+            .text("2")
+            .with(move |_| response.clone());
+        let rt = runtime(&p);
+        let s = rt.session(&Agent::new("x"), SessionId::new());
+        s.prompt("a").await.unwrap().wait().await.unwrap();
+        s.prompt("b").await.unwrap().wait().await.unwrap();
+        let c = Arc::new(kit::Summarizer::default().keep_recent(1));
+        let error = s.compact(c, None).await.unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        assert_eq!(
+            s.history().await.unwrap()[0].text(),
+            "a",
+            "nothing compacted"
+        );
+    }
+}
+
 /// A tool returning `size` characters, failing when the input says so.
 fn sized(name: &str, size: usize, keep: bool) -> Tool {
     let t = Tool::new(name, "Returns some text.");
