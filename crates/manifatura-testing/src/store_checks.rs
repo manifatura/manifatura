@@ -247,6 +247,7 @@ async fn every_record_comes_back_unchanged(open: Open) -> Outcome {
                 model: "m".into(),
                 usage: Usage::default(),
                 timing: Timing::default(),
+                stop: manifatura_core::StopReason::Length,
             },
         },
         Record::State {

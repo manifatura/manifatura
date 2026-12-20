@@ -452,8 +452,9 @@ pub struct Timing {
     pub total_ms: u64,
 }
 
-/// One model call: the model the request named, what it used and how long it took.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One model call: the model the request named, what it used, how long it took and why it
+/// stopped.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelCall {
     /// The model called, as the request named it.
     pub model: String,
@@ -461,6 +462,9 @@ pub struct ModelCall {
     pub usage: Usage,
     /// How long it took.
     pub timing: Timing,
+    /// Why the model stopped, as the provider said: a reply cut off at the output limit is
+    /// [`StopReason::Length`].
+    pub stop: StopReason,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
