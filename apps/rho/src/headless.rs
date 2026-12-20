@@ -14,6 +14,7 @@ use manifatura::{Event, TurnOutcome};
 use serde_json::json;
 
 use crate::agent::{self, ChatOptions};
+use crate::mcp::{self, Status};
 use crate::provider::Connections;
 
 /// Exit code returned when a headless turn suspends waiting for a durable approval.
@@ -65,7 +66,7 @@ pub(crate) async fn run(
     store: Arc<JsonlStore>,
     journal: Arc<dyn Storage>,
     mut chat: ChatOptions,
-    mcp: Vec<(String, crate::mcp::Entry)>,
+    mcp: Vec<(String, mcp::Entry)>,
     opts: HeadlessOptions,
 ) -> Result<i32> {
     let prompt = if opts.prompt == "-" {
@@ -89,7 +90,8 @@ pub(crate) async fn run(
     attachments.extend(mentioned);
 
     chat.headless = true;
-    let mut prepared = agent::prepare(cwd, store, journal, chat, mcp, Connections::load()).await?;
+    let mut prepared =
+        agent::prepare(cwd, store, journal, chat, mcp.clone(), Connections::load()).await?;
     prepared.auto.set(opts.auto);
 
     if prepared.connections.is_empty() {
@@ -105,6 +107,23 @@ pub(crate) async fn run(
         };
         prepared.model = first.slug.clone();
         prepared.agent = prepared.agent.model(prepared.model.clone());
+    }
+
+    // Both new and resumed turns need the server tools before the session opens.
+    for server in mcp::start(mcp).await {
+        match &server.status {
+            Status::NeedsSignIn => {
+                eprintln!(
+                    "warning: MCP server {:?} needs sign-in; run `rho mcp login {}`",
+                    server.name, server.name
+                );
+            }
+            Status::Failed(problem) => {
+                eprintln!("warning: MCP server {:?}: {problem}", server.name);
+            }
+            _ => {}
+        }
+        prepared.set_mcp_status(&server.name, server.status);
     }
 
     // Deny any non-tool interactive `hook::Authorize` requests (e.g. cross-host redirects) so

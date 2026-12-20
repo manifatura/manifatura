@@ -284,24 +284,7 @@ impl App {
     /// Sets where `name` stands, and gives the agent its tools, or takes them away.
     pub(in crate::ui) fn set_status(&mut self, name: &str, status: crate::mcp::Status) {
         let Some(ready) = &mut self.ready else { return };
-        let Some(server) = ready.servers.iter_mut().find(|s| s.name == name) else {
-            return;
-        };
-        ready.mcp_connections.update(name, &status);
-        server.status = status;
-        let tools = match &server.status {
-            crate::mcp::Status::Connected(started) => started.tools.clone(),
-            _ => Vec::new(),
-        };
-        ready.agent = crate::agent::with_server_tools(
-            ready.agent.clone(),
-            name,
-            &tools,
-            &ready.base.text,
-            &ready.context,
-            &ready.skills,
-            &ready.cwd,
-        );
+        ready.set_mcp_status(name, status);
         self.subscribe_when_ready();
     }
 

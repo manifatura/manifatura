@@ -49,7 +49,6 @@ pub(crate) use self::prompt::SYSTEM_FILE;
 pub(crate) use self::prompt::{BASE, Base};
 pub(crate) use self::sessions::{ago, recent_sessions, suggest_title};
 pub(crate) use self::subagents::{PROJECT_AGENTS, PromptParts};
-pub(crate) use self::tools::with_server_tools;
 
 /// The name rho signs in as, and keeps its sessions under.
 pub(crate) const AGENT_NAME: &str = "rho";
@@ -180,6 +179,24 @@ impl Prepared {
             // Auto mode is the session's: another one starts asking again.
             self.auto.set(false);
         }
+    }
+
+    /// Keep the live connections and the agent's tool list in sync.
+    pub(crate) fn set_mcp_status(&mut self, name: &str, status: crate::mcp::Status) {
+        let Some(server) = self.servers.iter_mut().find(|server| server.name == name) else {
+            return;
+        };
+        self.mcp_connections.update(name, &status);
+        server.status = status;
+        self.agent = tools::with_server_tools(
+            self.agent.clone(),
+            name,
+            server.tools(),
+            &self.base.text,
+            &self.context,
+            &self.skills,
+            &self.cwd,
+        );
     }
 }
 
@@ -337,7 +354,7 @@ pub(crate) async fn prepare(
         tools.push(subagents.tool());
     }
 
-    // The UI adds MCP tools as servers connect. Install their catalog even if all are disabled.
+    // MCP tools are added as servers connect. Install their catalog even if all are disabled.
     let deferred = tools.iter().any(|tool| tool.is_deferred()) || !servers.is_empty();
 
     tools.extend(skills.tool());
