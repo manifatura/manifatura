@@ -320,3 +320,8 @@ The background tasks are the commands left running and the subagents started. `/
 there are no subagents, or a click on "N in background" with `mouse = true`) lists them: Enter on a command shows its
 output as it runs, Ctrl-D stops it, and Enter on a subagent shows it as ← → would. Past five finished tasks, the rest wait
 behind an "earlier" row.
+
+## Benchmarks
+
+`bench/` runs rho on Terminal-Bench with Harbor, headless in each task's container with `--no-sandbox`: the container
+is the sandbox. See `bench/README.md`.

@@ -1,0 +1,27 @@
+# Cheap Terminal-Bench 4.1 CPU-only run for rho on OpenRouter DeepSeek.
+# Run from the repository root with ./apps/rho/bench/run-tb.sh
+n_samples: 1
+n_concurrent_trials: 1
+jobs_dir: apps/rho/bench/jobs
+
+agents:
+  - import_path: rho_agent:RhoAgent
+    model_name: openrouter/deepseek/deepseek-v4.1-flash-1214
+    max_timeout_sec: 1800
+    extra_allowed_hosts:
+      - openrouter.ai
+    kwargs:
+      reasoning_effort: low
+
+environment:
+  type: docker
+  delete: true
+
+datasets:
+  - name: terminal-bench/terminal-bench-cpu-only
+    version: "2"
+    task_names:
+      - terminal-bench/bun-sourcemap-leak
+      - terminal-bench/html-js-filter
+      - terminal-bench/interleaved-vigenere
+      - terminal-bench/cargo-flight-dispatch
