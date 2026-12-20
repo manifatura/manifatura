@@ -111,6 +111,12 @@ pub(super) const COMMANDS: &[Command] = &[
         Needs::Workspace,
     ),
     Command::new(
+        "/hooks",
+        "",
+        "your hooks: programs run on an event, from [hooks] in config.toml",
+        Needs::Workspace,
+    ),
+    Command::new(
         "/trust",
         "[off]",
         "apply this workspace's allow rules, or stop",
@@ -293,6 +299,7 @@ impl App {
             "/kill" => self.kill(argument),
             "/trust" => self.trust(argument),
             "/rules" => self.show_rules(),
+            "/hooks" => self.show_hooks(),
             "/new" => self.new_session(),
             "/fork" => self.open_fork().await,
             "/rename" => self.open_rename(),
@@ -469,6 +476,40 @@ impl App {
     }
 
     /// `/rules`: the rules, rho's defaults, and where rules are kept.
+    /// `/hooks`: each hook, what it runs on, how it runs, and its digest.
+    fn show_hooks(&mut self) {
+        let Some(ready) = &self.ready else {
+            return;
+        };
+        let mut entries: Vec<listing::Entry> = ready
+            .hooks
+            .iter()
+            .map(|h| {
+                let mut text = h.command.clone();
+                if let Some(matcher) = &h.matcher {
+                    text.push_str(&format!(" · for {matcher}"));
+                }
+                text.push_str(&format!(" · {} · {}", h.runs, &h.digest[..12]));
+                listing::Entry::new("hooks", h.event, text)
+            })
+            .collect();
+        entries.push(listing::Entry::new(
+            "where",
+            "yours",
+            format!(
+                "[hooks] in {}; never from a workspace",
+                ready.config_path.display()
+            ),
+        ));
+        let reach = match ready.hooks.len() {
+            0 => "no hooks".to_owned(),
+            n => view::counted(n, "hook", "hooks"),
+        };
+        self.modal = Some(Modal::Listing(listing::Listing::new(
+            "hooks", reach, entries,
+        )));
+    }
+
     fn show_rules(&mut self) {
         let Some(ready) = &self.ready else {
             return;

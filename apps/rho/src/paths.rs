@@ -129,6 +129,9 @@ pub(crate) struct Config {
     /// How the agent's commands run.
     #[serde(default)]
     pub(crate) commands: Commands,
+    /// Your hooks: programs run on an event.
+    #[serde(default)]
+    pub(crate) hooks: crate::hooks::HooksConfig,
 }
 
 /// How much of each call the scrollback shows: `verbosity` in `config.toml`, `/verbosity`.
@@ -237,6 +240,9 @@ pub(crate) struct ProjectConfig {
     /// Who sees each skill in this project (`/skills` writes it): `name-only`, `user-only` or `off`.
     #[serde(default)]
     pub(crate) skills: BTreeMap<String, Visibility>,
+    /// Refused: hooks come only from your own config.
+    #[serde(default, rename = "hooks")]
+    _hooks: Option<crate::hooks::NotHere>,
 }
 
 /// A workspace's `.rho/config.local.toml`: your rules for it.
@@ -245,6 +251,9 @@ pub(crate) struct ProjectConfig {
 pub(crate) struct LocalConfig {
     #[serde(default)]
     pub(crate) rules: Rules,
+    /// Refused: hooks come only from your own config.
+    #[serde(default, rename = "hooks")]
+    _hooks: Option<crate::hooks::NotHere>,
 }
 
 fn read(path: &Path) -> Result<Option<String>> {

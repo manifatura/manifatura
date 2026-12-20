@@ -5,6 +5,7 @@ mod agent;
 mod cli;
 mod connect;
 mod headless;
+mod hooks;
 mod mcp;
 mod paths;
 mod pricing;
@@ -201,6 +202,7 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
             compat: config.compat,
             skill_dirs: config.skill_dirs,
             command_env: config.commands.env,
+            hooks: config.hooks.clone(),
             notices,
             headless: true,
         };
@@ -259,6 +261,7 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
         compat: config.compat,
         skill_dirs: config.skill_dirs,
         command_env: config.commands.env,
+        hooks: config.hooks.clone(),
         notices,
         headless: false,
     };

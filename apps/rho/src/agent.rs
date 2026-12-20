@@ -82,6 +82,8 @@ pub(crate) struct ChatOptions {
     pub(crate) skill_dirs: Vec<PathBuf>,
     /// Which of your variables commands get, from `[commands.env]`.
     pub(crate) command_env: paths::CommandEnv,
+    /// Your hooks, from `[hooks]`.
+    pub(crate) hooks: crate::hooks::HooksConfig,
     /// What starting up changed, such as old config files folded into `config.toml`, for the screen.
     pub(crate) notices: Vec<String>,
     /// Headless mode (`rho -p`): calls the rules ask about suspend, kept in `Storage` by `Durable`,
@@ -131,6 +133,8 @@ pub(crate) struct Prepared {
     pub(crate) sandbox: String,
     /// The MCP servers in the config, and where each stands.
     pub(crate) servers: Vec<crate::mcp::Server>,
+    /// Your hooks, as `/hooks` lists them.
+    pub(crate) hooks: Vec<crate::hooks::Listed>,
     pub(crate) mcp_connections: crate::mcp::Connections,
     /// What went wrong along the way, to show.
     pub(crate) problems: Vec<String>,
@@ -353,6 +357,10 @@ pub(crate) async fn prepare(
     let mcp_connections = crate::mcp::Connections::default();
     let summarizer = Arc::new(Summarizer::default());
     let overflowed = Overflowed::default();
+    let (hook_bundles, hooks_listed) = options
+        .hooks
+        .build(&cwd)
+        .context("[hooks] in config.toml")?;
     let registry = manifatura::providers::Models::new();
     connections.register(&registry);
     let mut agent = Agent::new(instructions)
@@ -399,6 +407,12 @@ pub(crate) async fn prepare(
             policy.hooks(&approvals)
         })
         .hooks(exec.hooks())
+        // Your hooks from `[hooks]`: what they refuse is refused, what they add the model reads.
+        .hooks(
+            hook_bundles
+                .iter()
+                .fold(manifatura::Hooks::new(), |all, b| all.and(b.hooks())),
+        )
         .hooks(snapshots.hooks())
         .hooks(media.hooks())
         .hooks(nested_files)
@@ -448,6 +462,7 @@ pub(crate) async fn prepare(
         env,
         sandbox,
         servers,
+        hooks: hooks_listed,
         mcp_connections,
         problems,
         approvals,

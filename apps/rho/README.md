@@ -71,6 +71,9 @@ For servers that support OAuth Client ID Metadata Documents (CIMD), set `client_
 - **Approvals**: nothing asks, except a command the model wants to run outside the sandbox (with its reason),
   typing into one that runs there, and MCP tools. Each question offers once, the session, "always" (a rule
   like `exec_command(git commit)`, saved to your rules), or deny.
+- **Hooks**: programs you name under `[hooks]` in your `config.toml` run on `SessionStart`, `UserPromptSubmit`,
+  `PreToolUse`, `PostToolUse` or `Stop`, in rho's sandbox, and can refuse a prompt or a call, add context, or keep a
+  turn going. Each needs a `timeout`, an `output` limit and `on_failure`. A workspace can't add one. `/hooks` lists them.
 - **Guards**: some calls always ask, inside the sandbox too and in auto mode, whatever your rules allow (only a `deny` comes
   first): deleting files recursively, throwing away git changes or history, running as another user, writing
   to a disk, changing permissions recursively, running downloaded code (`curl … | sh`), and MCP tools that
@@ -142,6 +145,14 @@ sandbox = "workspace"     # default; "read-only", or "off" to run it as you
 network = true            # default; false keeps it to localhost
 writable = ["~/.npm", "~/.cache"]  # default: where else it may write
 pass_env = ["GITHUB_TOKEN"]        # your variables it may see, beyond `env`
+
+[[hooks.PreToolUse]]      # a program run on an event; only from this file, never from a workspace
+match = "exec_command(git push)"  # a rule, as under [rules]; every call when left out
+command = ["~/bin/check-push"]    # gets the event as JSON on stdin, answers with JSON (Agent Plugins hooks)
+timeout = "10s"           # required
+output = "64KiB"          # required: what it may print
+on_failure = "block"      # required: "ignore", or "block" to refuse the call
+network = false           # in rho's sandbox, with the keys of [mcp.*]
 
 [commands.env]            # which of your variables the agent's commands get, in or out of the sandbox
 inherit = "all"           # default: your whole environment; "core" (PATH HOME USER LANG LC_ALL TERM) or "none"

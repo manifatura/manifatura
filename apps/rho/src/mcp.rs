@@ -239,7 +239,7 @@ impl Jail {
     }
 
     /// The sandbox it runs in, over this directory.
-    fn env(&self) -> Result<Box<dyn manifatura::Env>> {
+    pub(crate) fn env(&self) -> Result<Box<dyn manifatura::Env>> {
         use manifatura::sandbox::Sandbox;
         let mut local = manifatura::tools::Local::new(std::env::current_dir()?)?;
         for name in &self.pass_env {
