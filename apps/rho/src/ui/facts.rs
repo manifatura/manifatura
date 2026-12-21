@@ -203,6 +203,7 @@ mod tests {
                     first_token_ms: Some(0),
                     total_ms: 1_000,
                 },
+                stop: manifatura::StopReason::Stop,
             },
         };
         let cost = |pico: u64| Record::Custom {

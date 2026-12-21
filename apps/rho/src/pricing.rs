@@ -655,6 +655,7 @@ mod tests {
             model: model.into(),
             usage,
             timing: Timing::default(),
+            stop: manifatura::StopReason::Stop,
         }
     }
 
