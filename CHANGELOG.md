@@ -33,6 +33,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 #### Breaking
 
+- `ModelCall` keeps the call's `stop: StopReason`, so a session and `Event::MessageAppended` say whether a reply finished, was cut off at the output limit, aborted or failed. `ModelCall` is no longer `Eq`. Session files recorded before it have no `stop` on their model calls and don't load.
 - Added `EffortChoice { Default, Set(Effort) }`, a session's choice of effort, in place of `Option<Option<Effort>>`: `Session::set_reasoning` takes it, and `SessionStatus::session_reasoning` and `Record::ModelChange::reasoning` are `Option<EffortChoice>`. Stored as before (`null` and the level's name), so sessions read as they did.
 - Replaced `Content::Image { media_type, data }` with `Content::Media { media_type, source: MediaSource }` (`MediaSource::Base64` | `MediaSource::Url`), with convenience constructors `Content::image`, `Content::image_url`, `Content::media`, and `Content::media_url`.
 - `Turn::wait()` now returns `Result<TurnOutcome, Error>` (`TurnOutcome::Replied(Reply)` | `TurnOutcome::Suspended(Suspended)`) instead of `Result<Reply, Error>`, and `Event::TurnCompleted.result` now carries `Result<TurnStatus, Error>` (`TurnStatus::Completed` | `TurnStatus::Suspended { kind, data }`).

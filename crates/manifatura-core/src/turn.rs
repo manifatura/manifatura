@@ -318,6 +318,7 @@ async fn body(
                         model: model.clone(),
                         usage: resp.usage.clone(),
                         timing,
+                        stop: resp.stop.clone(),
                     };
                     append(shared, live, vec![Record::ModelCall { call }]).await?;
                 }
@@ -362,6 +363,7 @@ async fn body(
                             model: model.clone(),
                             usage: resp.usage,
                             timing,
+                            stop: StopReason::Aborted,
                         },
                     });
                 }
@@ -396,11 +398,13 @@ async fn body(
             )
             .await;
         let message = resp.message;
-        // Kept beside the reply, so the context's size and what the call used survive a reopen.
+        // Kept beside the reply, so the context's size, what the call used and why it stopped
+        // survive a reopen.
         let call = ModelCall {
             model: model.clone(),
             usage: resp.usage.clone(),
             timing,
+            stop: resp.stop.clone(),
         };
         let records = vec![
             Record::Message {

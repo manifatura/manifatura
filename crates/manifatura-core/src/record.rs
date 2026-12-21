@@ -127,7 +127,7 @@ pub enum Record {
         /// The message.
         message: Message,
     },
-    /// A model call: its model, usage and timing, recorded after its reply. The context's size is
+    /// A model call: its model, usage, timing and stop reason, recorded after its reply. The context's size is
     /// measured from the latest one on the branch.
     ModelCall {
         /// The call.

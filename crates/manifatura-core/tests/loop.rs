@@ -1442,6 +1442,40 @@ fn used(text: &str, input: u64, output: u64) -> Response {
 }
 
 #[tokio::test]
+async fn a_reply_cut_off_at_the_output_limit_records_why_it_stopped() {
+    let thought = Content::Thinking {
+        text: "so far".into(),
+        native: None,
+    };
+    let p = ScriptedProvider::new().respond(reply(vec![thought], StopReason::Length));
+    let store = mem();
+    let s = runtime(&p, store.clone()).session(&Agent::new("x"), SessionId::new());
+    let mut events = s.subscribe();
+    s.prompt("a").await.unwrap().wait().await.unwrap();
+    let mut seen = None;
+    while let Ok(e) = events.try_recv() {
+        if let Event::MessageAppended {
+            call: Some(call), ..
+        } = e
+        {
+            seen = Some(call.stop);
+        }
+    }
+    assert_eq!(seen, Some(StopReason::Length));
+    let stops: Vec<StopReason> = store
+        .load(s.id())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.record {
+            Record::ModelCall { call } => Some(call.stop),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stops, [StopReason::Length]);
+}
+
+#[tokio::test]
 async fn each_reply_records_its_model_call_and_status_measures_the_context_from_it() {
     let mut first = used("r1", 1_000, 10);
     first.usage.cost = Some(1_500_000);
