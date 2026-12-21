@@ -406,6 +406,10 @@ pub(crate) async fn prepare(
     agent = agent
         // A runaway turn stops; rate limits and the provider's own failures are tried again.
         .hooks(kit::max_steps(200))
+        // A reply the provider cut off at its output limit isn't the model's last word.
+        .hooks(kit::continue_cut_off(
+            "Your last reply was cut off at the output limit. Continue from where you stopped.",
+        ))
         .hooks(kit::retry())
         .hooks(kit::system_delta())
         .hooks(mcp_connections.hooks())
