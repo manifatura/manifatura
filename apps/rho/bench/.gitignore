@@ -1,6 +1,0 @@
-.venv/
-bin/
-jobs/
-tasks/
-__pycache__/
-*.egg-info/
