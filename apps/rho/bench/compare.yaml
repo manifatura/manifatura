@@ -1,25 +1,26 @@
 # rho beside mini-swe-agent, the leaderboard's plain baseline, on the same model, effort and
-# tasks: 12 CPU-only tasks of up to 3 expert-hours, 3 attempts each.
-# Run from the repository root with ./apps/rho/bench/run-tb.sh --config apps/rho/bench/compare.yaml
-n_samples: 3
+# tasks: 8 CPU-only tasks of up to 2.5 expert-hours, 2 attempts each, 32 trials.
+# Run from the repository root with ./apps/rho/bench/run-tb.sh apps/rho/bench/compare.yaml
+n_samples: 2
 n_concurrent_trials: 2
 jobs_dir: apps/rho/bench/jobs
 
 agents:
   - import_path: rho_agent:RhoAgent
     model_name: openrouter/deepseek/deepseek-v4.1-flash-1214
-    max_timeout_sec: 3600
+    max_timeout_sec: 1800
     extra_allowed_hosts:
       - openrouter.ai
     kwargs:
       reasoning_effort: high
   - name: mini-swe-agent
     model_name: openrouter/deepseek/deepseek-v4.1-flash-1214
-    max_timeout_sec: 3600
+    max_timeout_sec: 1800
     extra_allowed_hosts:
       - openrouter.ai
     kwargs:
       reasoning_effort: high
+      cost_limit: "0.30"
 
 environment:
   type: docker
@@ -33,11 +34,7 @@ datasets:
       - terminal-bench/music-harmony
       - terminal-bench/bun-sourcemap-leak
       - terminal-bench/foodstuff-beta-activity
-      - terminal-bench/freecad-platform-drawing
-      - terminal-bench/interleaved-vigenere
       - terminal-bench/payments-pipeline-fix
       - terminal-bench/pretrain-shard-corruption
       - terminal-bench/vpp-loss-divergence
       - terminal-bench/cargo-flight-dispatch
-      - terminal-bench/intrastat-meldung
-      - terminal-bench/nextjs-performance

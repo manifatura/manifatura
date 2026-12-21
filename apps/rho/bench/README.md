@@ -60,9 +60,10 @@ since Harbor applies `--include-task-name` only to a dataset given on the comman
 ## Compare with a baseline
 
 `compare.yaml` runs rho and mini-swe-agent, the leaderboard's plain baseline, on the
-same model at high effort: 12 CPU-only tasks of up to 3 expert-hours, 3 attempts each,
-72 trials, two at a time (the tasks take 2–4 CPUs and 4–8 GB each), each capped
-at an hour:
+same model at high effort: 8 CPU-only tasks of up to 2.5 expert-hours, 2 attempts each,
+32 trials, two at a time (the tasks take 2–4 CPUs and 4–8 GB each), each capped at
+30 minutes. mini-swe-agent stops a trial at $0.30; rho has no cost limit, so give the
+run an OpenRouter key with a credit limit if the total must stay under a budget:
 
 ```sh
 ./apps/rho/bench/run-tb.sh apps/rho/bench/compare.yaml
