@@ -14,6 +14,7 @@
 //! | [`repair`] | Coerces tool inputs to the schema |
 //! | [`retry`], [`Retry`] | A `ModelError` hook: retries rate limits, server and network failures, with backoff |
 //! | [`tool_failures`] | A `ToolResult` hook: words each failed call for the model |
+//! | [`continue_cut_off`] | Keeps a turn going when a reply was cut off at the output limit |
 //! | [`max_steps`], [`MaxSteps`] | Ends a turn that makes more than `n` model calls since the last prompt or steer |
 //! | [`system_delta`] | Keeps the first system prompt; later changes become notes |
 //! | [`Titler`] | Asks a model for a session's title from its first request, kept as its label |
@@ -42,6 +43,7 @@ mod catalog;
 pub mod command;
 pub mod compaction;
 pub mod context;
+mod cut_off;
 mod failures;
 pub mod generate;
 mod repair;
@@ -54,6 +56,7 @@ pub mod tokens;
 
 pub use catalog::{CALL_TOOL, CatalogProvider, SEARCH_TOOL, catalog, catalog_with};
 pub use compaction::Summarizer;
+pub use cut_off::continue_cut_off;
 pub use failures::tool_failures;
 pub use generate::{GenerateError, Generated, generate_json, generate_object, generate_text};
 pub use repair::{repair, repair_input};

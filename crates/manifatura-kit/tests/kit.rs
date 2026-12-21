@@ -1029,3 +1029,28 @@ async fn failed_calls_are_worded_and_a_tools_own_results_pass() {
         ]
     );
 }
+
+// --- Cut-off replies ------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_reply_cut_off_at_the_output_limit_continues_the_turn() {
+    let thought = Content::Thinking {
+        text: "halfway".into(),
+        native: None,
+    };
+    let p = ScriptedProvider::new()
+        .respond(reply(vec![thought], StopReason::Length))
+        .with(|req| {
+            assert_eq!(req.messages.last().unwrap().text(), "go on");
+            text("done")
+        })
+        .text("second turn");
+    let rt = runtime(&p);
+    let agent = Agent::new("x").hooks(kit::continue_cut_off("go on"));
+    let s = rt.session(&agent, SessionId::new());
+    s.prompt("a").await.unwrap().wait().await.unwrap();
+    assert_eq!(p.requests().len(), 2, "continued once");
+    // A reply that finished ends its turn.
+    s.prompt("b").await.unwrap().wait().await.unwrap();
+    assert_eq!(p.requests().len(), 3);
+}
