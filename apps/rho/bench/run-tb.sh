@@ -18,5 +18,13 @@ if [ "$found" -eq 0 ]; then
   exit 1
 fi
 
+# A job file as the first argument runs in place of job.yaml: Harbor merges, not replaces, a
+# second --config.
+config="$bench_dir/job.yaml"
+if [[ "${1:-}" == *.yaml ]]; then
+  config="$1"
+  shift
+fi
+
 cd "$root"
-exec "$bench_dir/harbor.sh" run --config "$bench_dir/job.yaml" "$@"
+exec "$bench_dir/harbor.sh" run --config "$config" "$@"

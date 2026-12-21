@@ -57,6 +57,19 @@ since Harbor applies `--include-task-name` only to a dataset given on the comman
   --include-task-name terminal-bench/bun-sourcemap-leak
 ```
 
+## Compare with a baseline
+
+`compare.yaml` runs rho and mini-swe-agent, the leaderboard's plain baseline, on the
+same model at high effort: 12 CPU-only tasks of up to 3 expert-hours, 3 attempts each,
+72 trials, two at a time (the tasks take 2–4 CPUs and 4–8 GB each), each capped
+at an hour:
+
+```sh
+./apps/rho/bench/run-tb.sh apps/rho/bench/compare.yaml
+```
+
+A job file given first runs in place of `job.yaml`.
+
 Results go to `apps/rho/bench/jobs/`. Use
 `./apps/rho/bench/harbor.sh view apps/rho/bench/jobs` to inspect them.
 

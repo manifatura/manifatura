@@ -1,0 +1,43 @@
+# rho beside mini-swe-agent, the leaderboard's plain baseline, on the same model, effort and
+# tasks: 12 CPU-only tasks of up to 3 expert-hours, 3 attempts each.
+# Run from the repository root with ./apps/rho/bench/run-tb.sh --config apps/rho/bench/compare.yaml
+n_samples: 3
+n_concurrent_trials: 2
+jobs_dir: apps/rho/bench/jobs
+
+agents:
+  - import_path: rho_agent:RhoAgent
+    model_name: openrouter/deepseek/deepseek-v4.1-flash-1214
+    max_timeout_sec: 3600
+    extra_allowed_hosts:
+      - openrouter.ai
+    kwargs:
+      reasoning_effort: high
+  - name: mini-swe-agent
+    model_name: openrouter/deepseek/deepseek-v4.1-flash-1214
+    max_timeout_sec: 3600
+    extra_allowed_hosts:
+      - openrouter.ai
+    kwargs:
+      reasoning_effort: high
+
+environment:
+  type: docker
+  delete: true
+
+datasets:
+  - name: terminal-bench/terminal-bench-cpu-only
+    version: "2"
+    task_names:
+      - terminal-bench/photonic-waveguide-routing
+      - terminal-bench/music-harmony
+      - terminal-bench/bun-sourcemap-leak
+      - terminal-bench/foodstuff-beta-activity
+      - terminal-bench/freecad-platform-drawing
+      - terminal-bench/interleaved-vigenere
+      - terminal-bench/payments-pipeline-fix
+      - terminal-bench/pretrain-shard-corruption
+      - terminal-bench/vpp-loss-divergence
+      - terminal-bench/cargo-flight-dispatch
+      - terminal-bench/intrastat-meldung
+      - terminal-bench/nextjs-performance
