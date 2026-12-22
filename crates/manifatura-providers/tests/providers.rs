@@ -451,6 +451,12 @@ async fn responses_api_key_routes_a_qualified_model_and_streams_a_tool_call() {
     );
     assert_eq!(body["model"], "test-model");
     assert_eq!(body["tools"][0]["type"], "function");
+    // One cache key for the conversation, in the body and in the headers a ChatGPT sign-in
+    // routes its prompt cache by.
+    let key = body["prompt_cache_key"].as_str().unwrap();
+    let headers = headers.to_ascii_lowercase();
+    assert!(headers.contains(&format!("session_id: {key}")));
+    assert!(headers.contains(&format!("conversation_id: {key}")));
 }
 
 #[tokio::test]

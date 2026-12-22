@@ -1,6 +1,11 @@
 //! OpenAI's Responses API (`POST {base}/responses`), streamed and stateless: every request
 //! carries the whole conversation, with `store: false`.
 //!
+//! Every request of one conversation carries the same cache key, derived from what starts it
+//! (the model, the system prompt and the first message): in `prompt_cache_key`, and in the
+//! `session_id` and `conversation_id` headers, which a ChatGPT sign-in routes its prompt cache
+//! by. Without them, that route gives each call a cache of its own and nothing is reused.
+//!
 //! The bearer token comes from [`Credentials`], so a sign-in that refreshes its tokens (such as
 //! `manifatura-auth`) plugs in without this crate knowing how it signs in.
 //!
@@ -11,6 +16,7 @@
 //! ```
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use futures_util::stream::BoxStream;
@@ -162,6 +168,30 @@ impl Provider for Responses {
     }
 }
 
+/// The cache key of the conversation that starts with `first`, shaped as a UUID: the same for
+/// every call of the conversation, different for another. A new build may derive another key,
+/// which costs one cache miss.
+fn cache_key(model: &str, system: &str, first: &Value) -> String {
+    let half = |seed: u8| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (seed, model, system, first.to_string()).hash(&mut h);
+        h.finish()
+    };
+    let (a, b) = (half(0), half(1));
+    let n = (u128::from(a) << 64) | u128::from(b);
+    // Version 4 and the RFC 4122 variant, so it reads as any other UUID.
+    let n = (n & !(0xf << 76) | (0x4 << 76)) & !(0x3 << 62) | (0x2 << 62);
+    let x = format!("{n:032x}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &x[..8],
+        &x[8..12],
+        &x[12..16],
+        &x[16..20],
+        &x[20..]
+    )
+}
+
 fn tool_json(t: &ToolSpec) -> Value {
     json!({ "type": "function", "name": t.name, "description": t.description,
         "parameters": t.input_schema, "strict": false })
@@ -209,6 +239,7 @@ impl Responses {
         for m in &req.messages {
             replay.push(&mut input, m)?;
         }
+        let first = input.first().cloned();
         let mut b = json!({
             "model": req.model,
             "instructions": req.system,
@@ -217,6 +248,9 @@ impl Responses {
             "stream": true,
             "include": ["reasoning.encrypted_content"],
         });
+        if let Some(first) = &first {
+            b["prompt_cache_key"] = json!(cache_key(&req.model, &req.system, first));
+        }
         if !req.tools.is_empty() {
             let mut functions = Vec::new();
             let mut custom = Vec::new();
@@ -445,8 +479,11 @@ fn kind_of(code: &str) -> ErrorKind {
 
 impl Responses {
     async fn run(self, req: ModelRequest, abort: Abort, tx: mpsc::Sender<StreamEvent>) {
-        let body = match self.body(&req) {
-            Ok(b) => b.to_string(),
+        let (body, key) = match self.body(&req) {
+            Ok(b) => {
+                let key = b["prompt_cache_key"].as_str().map(str::to_owned);
+                (b.to_string(), key)
+            }
             Err(e) => return http::finish(&tx, Response::failed(e)).await,
         };
         let url = format!("{}/responses", self.base);
@@ -467,6 +504,9 @@ impl Responses {
                         .header("content-type", "application/json")
                         .header("accept", "text/event-stream")
                         .body(body.clone());
+                    if let Some(key) = &key {
+                        r = r.header("session_id", key).header("conversation_id", key);
+                    }
                     for (k, v) in &self.headers {
                         r = r.header(k, v);
                     }
@@ -703,6 +743,27 @@ mod tests {
             json!({"type": "object"}),
         )])
         .max_tokens(100)
+    }
+
+    #[test]
+    fn one_conversation_keeps_one_cache_key() {
+        let p = Responses::new("http://x");
+        let first = p.body(&req()).unwrap();
+        let key = first["prompt_cache_key"].as_str().unwrap().to_string();
+        assert_eq!(key.len(), 36);
+        assert_eq!(&key[14..15], "4");
+        // Later calls of the conversation append to it: the same key.
+        let mut longer = req();
+        longer.messages.push(Message::user("and then?"));
+        assert_eq!(p.body(&longer).unwrap()["prompt_cache_key"], key.as_str());
+        // Another conversation, or another system prompt: another key.
+        let mut other = req();
+        other.messages[0] = Message::user("something else");
+        assert_ne!(p.body(&other).unwrap()["prompt_cache_key"], key.as_str());
+        assert_ne!(
+            p.body(&req().system("other")).unwrap()["prompt_cache_key"],
+            key.as_str()
+        );
     }
 
     #[test]
