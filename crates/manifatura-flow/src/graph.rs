@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use futures_util::future::join_all;
 use manifatura_core::{
-    Abort, Agent, Error as CoreError, ModelRequest, OutputFormat, Record, Reply, Role, Session,
-    SessionId, StopReason, TurnOutcome, hook, schema_for,
+    Abort, Agent, Error as CoreError, Message, ModelRequest, OutputFormat, Record, Reply, Role,
+    Session, SessionId, StopReason, TurnOutcome, hook, schema_for,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -117,6 +117,44 @@ impl From<CoreError> for FlowError {
     }
 }
 
+/// What an [`agent_node`](Graph::agent_node) asks its agent: a text, after any earlier messages it
+/// should know of. A string is a prompt without any.
+///
+/// ```
+/// use manifatura_core::Message;
+/// use manifatura_flow::Prompt;
+///
+/// let earlier = vec![Message::user("We ship on Friday."), Message::assistant("Noted.")];
+/// let prompt = Prompt::from("When do we ship?").after(earlier);
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prompt {
+    text: String,
+    history: Vec<Message>,
+}
+
+impl Prompt {
+    /// Puts `history`, such as [`Session::history`](manifatura_core::Session::history) of a
+    /// conversation, before the prompt in every request of the node. The child session doesn't
+    /// record it.
+    pub fn after(mut self, history: Vec<Message>) -> Self {
+        self.history = history;
+        self
+    }
+}
+
+impl<T: Into<String>> From<T> for Prompt {
+    fn from(text: T) -> Self {
+        Self {
+            text: text.into(),
+            history: Vec::new(),
+        }
+    }
+}
+
+/// Told of each child session as it opens.
+pub(crate) type OnChild = Arc<dyn Fn(&NodeId, &Session) + Send + Sync>;
+
 /// Context passed to node and branch handlers while executing inside a [`FlowRunner`](crate::FlowRunner).
 #[derive(Clone)]
 pub struct FlowCx {
@@ -125,6 +163,7 @@ pub struct FlowCx {
     run: usize,
     transition: usize,
     last_branch: Option<String>,
+    on_child: Option<OnChild>,
 }
 
 impl fmt::Debug for FlowCx {
@@ -146,6 +185,7 @@ impl FlowCx {
         run: usize,
         transition: usize,
         last_branch: Option<String>,
+        on_child: Option<OnChild>,
     ) -> Self {
         Self {
             session,
@@ -153,6 +193,7 @@ impl FlowCx {
             run,
             transition,
             last_branch,
+            on_child,
         }
     }
 
@@ -213,10 +254,15 @@ impl FlowCx {
         }
     }
 
-    /// Opens (or reopens on resume) a deterministic child session running `agent`.
+    /// Opens (or reopens on resume) a deterministic child session running `agent`, and tells
+    /// [`FlowRunner::on_child`](crate::FlowRunner::on_child) of it.
     pub async fn child(&self, agent: &Agent, suffix: &str) -> Result<Session, FlowError> {
         let id = self.child_id(suffix);
-        Ok(self.session.child(agent, id).await?)
+        let child = self.session.child(agent, id).await?;
+        if let Some(on_child) = &self.on_child {
+            on_child(&self.node, &child);
+        }
+        Ok(child)
     }
 }
 
@@ -457,9 +503,12 @@ where
         self
     }
 
-    /// Adds an agent node running `agent` inside a deterministic child session.
+    /// Adds an agent node, which runs an agent in a deterministic child session.
     ///
-    /// - On first entry, prompts the child session with `prompt(&S)`.
+    /// - `agent(&S)` makes the agent, so its instructions, model and tools can follow the state.
+    ///   It is made again on resume: make the same one from the same state.
+    /// - On first entry, prompts the child session with `prompt(&S)`: a string, or a [`Prompt`]
+    ///   with earlier messages the agent should know of. A child starts with none of its own.
     /// - On resume after a crash or child suspension (for example, `manifatura-durable`),
     ///   reattaches to the same child session and calls `child.resume()`.
     /// - Dropping the run aborts the child's turn; a reply it cut off is asked for again on
@@ -468,15 +517,17 @@ where
     ///   [`FlowSuspended::Child`](crate::FlowSuspended::Child) until resumed.
     /// - Once the child finishes with a [`Reply`], calls `apply(&mut S, reply)` to update state
     ///   and pick the [`Next`] transition.
-    pub fn agent_node<P, A>(
+    pub fn agent_node<G, P, Q, A>(
         mut self,
         id: impl Into<NodeId>,
-        agent: Agent,
+        agent: G,
         prompt: P,
         apply: A,
     ) -> Self
     where
-        P: Fn(&S) -> String + Send + Sync + 'static,
+        G: Fn(&S) -> Agent + Send + Sync + 'static,
+        P: Fn(&S) -> Q + Send + Sync + 'static,
+        Q: Into<Prompt>,
         A: Fn(&mut S, Reply) -> Result<Next, String> + Send + Sync + 'static,
     {
         let id = id.into();
@@ -494,9 +545,17 @@ where
                     let prompt = prompt.clone();
                     let apply = apply.clone();
                     Box::pin(async move {
+                        let Prompt { text, history } = prompt(state).into();
+                        let mut agent = agent(state);
+                        if !history.is_empty() {
+                            agent = agent.on(move |mut e: hook::Context, _| {
+                                e.messages.splice(0..0, history.iter().cloned());
+                                async move { e }
+                            });
+                        }
                         let child = cx.child(&agent, "agent").await?;
                         let child_id = child.id().clone();
-                        let outcome = drive_child(&child, || prompt(state)).await?;
+                        let outcome = drive_child(&child, || text).await?;
                         match outcome {
                             TurnOutcome::Replied(reply) => {
                                 let next =
@@ -698,6 +757,7 @@ where
                                 cx.run,
                                 cx.transition,
                                 cx.last_branch.clone(),
+                                cx.on_child.clone(),
                             );
                             let run = b.run.clone();
                             let s = snapshot.clone();

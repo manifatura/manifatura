@@ -36,8 +36,8 @@ let writer = Agent::new("Write a short summary.").name("writer");
 let flow = Graph::<Pipeline>::new("write")
     .agent_node(
         "write",
-        writer,
-        |_| "Summarize the release.".into(),
+        move |_| writer.clone(),
+        |_| "Summarize the release.",
         |s, reply| {
             s.draft = reply.text;
             Ok(Next::goto("checks"))
@@ -79,6 +79,21 @@ match runner.run(&coord, Pipeline::default()).await? {
     }
 }
 ```
+
+## What an agent node knows
+
+`agent_node` makes its agent from the state, so instructions, model and tools can follow it. The agent runs in a child session, which starts empty: what it should know goes in its prompt. Give it a conversation as messages with `Prompt::after`:
+
+```rust
+.agent_node(
+    "reply",
+    |s: &Support| Agent::new(format!("Answer in {}.", s.language)),
+    |s| Prompt::from(s.question.clone()).after(s.conversation.clone()),
+    |s, reply| { s.answer = reply.text; Ok(Next::End) },
+)
+```
+
+To show what a node writes as it writes it, follow its session: `FlowRunner::on_child` gives the app each child as it opens, before it is prompted.
 
 ## Stopping a run
 

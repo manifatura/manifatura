@@ -245,8 +245,8 @@ async fn agent_node_composes_with_manifatura_durable_across_restarts() {
         Graph::<DeployState>::new("run_agent")
             .agent_node(
                 "run_agent",
-                agent,
-                |_| "Check config and deploy.".into(),
+                move |_| agent.clone(),
+                |_| "Check config and deploy.",
                 |s, reply| {
                     s.report = reply.text;
                     Ok(Next::goto("finalize"))
@@ -478,7 +478,7 @@ fn ask_flow(agent: Agent) -> manifatura_flow::Flow<CounterState> {
     Graph::<CounterState>::new("ask")
         .agent_node(
             "ask",
-            agent,
+            move |_| agent.clone(),
             |s| format!("question {}", s.count),
             |s, reply| {
                 s.log.push(reply.text);
@@ -733,4 +733,83 @@ async fn hooks_see_a_model_node_and_resuming_a_bad_reply_asks_again() {
         [("small".to_string(), 3), ("small".to_string(), 3)]
     );
     assert_eq!(p.requests()[1].system, "Decide.");
+}
+
+#[tokio::test]
+async fn an_agent_node_follows_the_state_and_knows_what_came_before() {
+    use manifatura_core::Message;
+    use manifatura_flow::Prompt;
+
+    let flow = Graph::<CounterState>::new("ask")
+        .agent_node(
+            "ask",
+            |s| Agent::new(format!("Speak like number {}.", s.count)),
+            |s| {
+                Prompt::from("And then?").after(vec![
+                    Message::user(s.log[0].clone()),
+                    Message::assistant("Once."),
+                ])
+            },
+            |s, reply| {
+                s.log.push(reply.text);
+                let again = s.count < 2;
+                s.count += 1;
+                Ok(if again { Next::goto("ask") } else { Next::End })
+            },
+        )
+        .build()
+        .unwrap();
+    let p = ScriptedProvider::new().text("one").text("two");
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let coord = runtime(&p, store.clone()).session(&Agent::new("flow"), SessionId::from("wf"));
+    let start = CounterState {
+        count: 1,
+        log: vec!["Tell me a story.".into()],
+    };
+    let runner = FlowRunner::new(flow);
+    runner.run(&coord, start).await.unwrap();
+    let requests = p.requests();
+    assert_eq!(requests[0].system, "Speak like number 1.");
+    assert_eq!(requests[1].system, "Speak like number 2.");
+    for r in &requests {
+        let said: Vec<_> = r.messages.iter().map(|m| m.text()).collect();
+        assert_eq!(said, ["Tell me a story.", "Once.", "And then?"]);
+    }
+    // The child records its own turn only.
+    for child in store.list().await.unwrap() {
+        if child.id != *coord.id() {
+            let entries = store.load(&child.id).await.unwrap();
+            assert!(!serde_json::to_string(&entries).unwrap().contains("Once."));
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_app_can_follow_what_a_node_writes() {
+    use manifatura_core::Event;
+
+    let p = ScriptedProvider::new().text("a whole answer");
+    let coord = runtime(&p, Arc::new(MemoryStore::new()))
+        .session(&Agent::new("flow"), SessionId::from("wf-follow"));
+    let (told, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    let runner = FlowRunner::new(ask_flow(Agent::new("x"))).on_child(move |node, child| {
+        assert_eq!(node.as_str(), "ask");
+        let (mut events, told) = (child.subscribe(), told.clone());
+        tokio::spawn(async move {
+            while let Ok(event) = events.recv().await {
+                match event {
+                    Event::TextDelta { text, .. } => told.send(text).unwrap(),
+                    Event::TurnCompleted { .. } => break,
+                    _ => {}
+                }
+            }
+        });
+    });
+    runner.run(&coord, CounterState::default()).await.unwrap();
+    drop(runner);
+    let mut text = String::new();
+    while let Some(t) = heard.recv().await {
+        text += &t;
+    }
+    assert_eq!(text, "a whole answer");
 }

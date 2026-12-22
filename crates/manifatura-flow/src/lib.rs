@@ -50,5 +50,5 @@
 mod graph;
 mod runner;
 
-pub use graph::{Branch, Flow, FlowCx, FlowError, Graph, Next, NodeId};
+pub use graph::{Branch, Flow, FlowCx, FlowError, Graph, Next, NodeId, Prompt};
 pub use runner::{FlowOutcome, FlowRunner, FlowSuspended};

@@ -1,11 +1,12 @@
 use std::fmt;
+use std::sync::Arc;
 
 use manifatura_core::{Record, Session, SessionId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::graph::{Flow, FlowCx, FlowError, Next, NodeId, StepResult};
+use crate::graph::{Flow, FlowCx, FlowError, Next, NodeId, OnChild, StepResult};
 
 const START_RECORD: &str = "flow.start";
 const STEP_RECORD: &str = "flow.step";
@@ -180,6 +181,7 @@ fn json_error(e: serde_json::Error) -> FlowError {
 pub struct FlowRunner<S> {
     flow: Flow<S>,
     max_transitions: Option<usize>,
+    on_child: Option<OnChild>,
 }
 
 impl<S> Clone for FlowRunner<S> {
@@ -187,6 +189,7 @@ impl<S> Clone for FlowRunner<S> {
         Self {
             flow: self.flow.clone(),
             max_transitions: self.max_transitions,
+            on_child: self.on_child.clone(),
         }
     }
 }
@@ -209,7 +212,37 @@ where
         Self {
             flow,
             max_transitions: None,
+            on_child: None,
         }
+    }
+
+    /// Calls `f` with each child session a node opens, before it is prompted, so the app can
+    /// follow it from its first event: the text an [`agent_node`](crate::Graph::agent_node)
+    /// writes, as it writes it. A resumed node opens its child again. `f` should return at once;
+    /// follow the session on a task.
+    ///
+    /// ```no_run
+    /// # fn demo<S: Clone + serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static>(
+    /// #     flow: manifatura_flow::Flow<S>) {
+    /// use manifatura_core::Event;
+    ///
+    /// let runner = manifatura_flow::FlowRunner::new(flow).on_child(|node, child| {
+    ///     if node.as_str() == "answer" {
+    ///         let mut events = child.subscribe();
+    ///         tokio::spawn(async move {
+    ///             while let Ok(event) = events.recv().await {
+    ///                 if let Event::TextDelta { text, .. } = event {
+    ///                     print!("{text}");
+    ///                 }
+    ///             }
+    ///         });
+    ///     }
+    /// });
+    /// # }
+    /// ```
+    pub fn on_child(mut self, f: impl Fn(&NodeId, &Session) + Send + Sync + 'static) -> Self {
+        self.on_child = Some(Arc::new(f));
+        self
     }
 
     /// Limits the number of node executions before returning [`FlowError::MaxTransitions`].
@@ -316,6 +349,7 @@ where
                 progress.run,
                 progress.transitions,
                 snap.last_branch,
+                self.on_child.clone(),
             );
 
             let input_for_node = if node.is_wait {
