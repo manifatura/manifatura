@@ -594,7 +594,10 @@ pub enum OutputFormat {
         name: String,
         /// JSON Schema describing the expected output.
         schema: Value,
-        /// Ask the provider to enforce strict schema adherence when supported.
+        /// Ask the provider to enforce the schema, where it can. The provider puts the schema in
+        /// the form its API asks for. OpenAI takes one it can't enforce as guidance; Anthropic
+        /// enforces every schema, whatever this says, and one it can't fails with
+        /// [`ErrorKind::InvalidRequest`].
         #[serde(default)]
         strict: bool,
     },

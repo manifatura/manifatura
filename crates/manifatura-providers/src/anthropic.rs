@@ -354,10 +354,10 @@ impl Anthropic {
         if let Some(output) = &req.output {
             match output {
                 OutputFormat::JsonSchema { schema, .. } => {
-                    b["output_config"]["format"] = json!({
-                        "type": "json_schema",
-                        "schema": schema,
-                    });
+                    let schema = crate::schema::enforceable(schema)
+                        .map_err(|why| ProviderError::new(ErrorKind::InvalidRequest, why))?;
+                    b["output_config"]["format"] =
+                        json!({ "type": "json_schema", "schema": schema });
                 }
                 OutputFormat::JsonObject => {
                     return Err(ProviderError::new(
@@ -967,7 +967,8 @@ mod tests {
 
     #[test]
     fn structured_output_and_media_serialize_and_reject_unsupported() {
-        let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+        let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]});
+        let closed = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": false});
         let r = ModelRequest::new(
             "claude-sonnet-5-5",
             vec![Message::new(
@@ -981,12 +982,12 @@ mod tests {
             )],
         )
         .reasoning(Effort::High)
-        .output(OutputFormat::json_schema("check", schema.clone()));
+        .output(OutputFormat::json_schema("check", schema));
         let b = Anthropic::new("k").cache(false).body(&r).unwrap();
         assert_eq!(b["output_config"]["effort"], "high");
         assert_eq!(
             b["output_config"]["format"],
-            json!({"type": "json_schema", "schema": schema})
+            json!({"type": "json_schema", "schema": closed})
         );
         let content = b["messages"][0]["content"].as_array().unwrap();
         assert_eq!(content[0]["type"], "image");
@@ -996,6 +997,14 @@ mod tests {
         assert_eq!(content[3]["type"], "document");
         assert_eq!(content[3]["source"]["url"], "https://example.com/doc.pdf");
 
+        let map = json!({"type": "object", "additionalProperties": {"type": "string"}});
+        let err = Anthropic::new("k")
+            .body(
+                &ModelRequest::new("claude-sonnet-5-5", vec![])
+                    .output(OutputFormat::json_schema("map", map)),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidRequest);
         let err = Anthropic::new("k")
             .body(&ModelRequest::new("claude-sonnet-5-5", vec![]).output(OutputFormat::JsonObject))
             .unwrap_err();
