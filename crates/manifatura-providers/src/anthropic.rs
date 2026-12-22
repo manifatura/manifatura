@@ -140,7 +140,7 @@ impl Anthropic {
 impl Provider for Anthropic {
     fn stream(&self, req: ModelRequest, abort: Abort) -> BoxStream<'static, StreamEvent> {
         let this = self.clone();
-        http::spawn_stream(move |tx| async move { this.run(req, abort, tx).await })
+        http::spawn_stream(abort, move |tx, abort| this.run(req, abort, tx))
     }
 
     fn model_info(&self, model: &str) -> Option<ModelInfo> {

@@ -74,11 +74,16 @@ pub(crate) async fn send(
     build: impl Fn() -> reqwest::RequestBuilder,
     abort: &Abort,
 ) -> Result<reqwest::Response, SendError> {
-    let result = tokio::select! {
-        r = build().send() => r,
-        _ = abort.aborted() => return Err(SendError::Aborted),
-    };
-    match result {
+    tokio::select! {
+        // First, so a call stopped before this, as while its token was refreshed, sends nothing.
+        biased;
+        _ = abort.aborted() => Err(SendError::Aborted),
+        r = answer(build()) => r,
+    }
+}
+
+async fn answer(request: reqwest::RequestBuilder) -> Result<reqwest::Response, SendError> {
+    match request.send().await {
         Ok(resp) if resp.status().is_success() => Ok(resp),
         Ok(resp) => {
             let status = resp.status().as_u16();
@@ -144,15 +149,32 @@ pub(crate) fn classify(status: u16, body: &str) -> ProviderError {
     ProviderError::new(kind, format!("HTTP {status}: {body}"))
 }
 
-/// Runs `f` on a task and exposes what it sends as the provider stream. Dropping the stream
-/// stops the task at its next send.
-pub(crate) fn spawn_stream<F, Fut>(f: F) -> BoxStream<'static, StreamEvent>
+/// Runs `f` on a task and exposes what it sends as the provider stream. The signal `f` gets fires
+/// when `abort` does, and when the stream is dropped: nobody reads the reply then, so its request
+/// has to end too.
+///
+/// The task is told to stop rather than cancelled. A sign-in may be refreshing its token, and one
+/// cut off between spending its refresh token and saving the next would be lost.
+pub(crate) fn spawn_stream<F, Fut>(abort: Abort, f: F) -> BoxStream<'static, StreamEvent>
 where
-    F: FnOnce(mpsc::Sender<StreamEvent>) -> Fut,
+    F: FnOnce(mpsc::Sender<StreamEvent>, Abort) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let (tx, rx) = mpsc::channel(64);
-    tokio::spawn(f(tx));
+    // Not `abort` itself, which may be a whole turn's.
+    let stop = Abort::new();
+    let run = f(tx.clone(), stop.clone());
+    tokio::spawn(async move {
+        let mut run = std::pin::pin!(run);
+        tokio::select! {
+            biased;
+            _ = abort.aborted() => {}
+            _ = tx.closed() => {}
+            _ = &mut run => return,
+        }
+        stop.abort();
+        run.await;
+    });
     futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) })
         .boxed()
 }
