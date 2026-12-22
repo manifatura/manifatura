@@ -9,7 +9,7 @@ Most programs depend on [`manifatura`](https://crates.io/crates/manifatura) inst
 
 - **Typed state-machine graphs (`Graph<S>`)** — Rust code controls every transition (`Next::goto`, `Next::End`), including bounded cycles (`max_transitions`).
 - **Four composable node types** — deterministic Rust `node`, isolated `agent_node` (deterministic child sessions that reattach across crashes and bubble up `manifatura-durable` suspensions), human/external `wait_node`, and concurrent `parallel` fan-out/fan-in.
-- **Session-tree persistence** — workflow state and step cursors ride on a coordinator `Session`'s `Record::State` and `Record::Custom` records, so `Session::branch()` gives step-level time-travel rewind for free and `Session::watch()` streams live progress.
+- **Session-tree persistence** — each step is one custom record on a coordinator `Session`, holding the transition and the fields of the state it changed, so `Session::branch()` gives step-level time-travel rewind for free and `Session::watch()` streams live progress.
 
 - [API reference](https://docs.rs/manifatura-flow)
 - Guide: [Deterministic workflows](https://github.com/onatm/manifatura/blob/main/docs/flows.md)

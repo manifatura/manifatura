@@ -94,7 +94,7 @@ async fn parallel_branches_run_concurrently_and_join_in_order() {
                 }),
             ],
             |s, results| {
-                s.log = results;
+                s.log = results.into_iter().collect::<Result<_, _>>()?;
                 Ok(Next::End)
             },
         )
@@ -464,4 +464,273 @@ async fn model_node_routes_deterministically_with_typed_structured_output() {
         reqs[0].output,
         Some(OutputFormat::JsonSchema { ref name, strict: true, .. }) if name == "Decision"
     ));
+}
+
+/// A state with a field too large to store again at every step.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Doc {
+    body: String,
+    note: Option<String>,
+    n: usize,
+}
+
+fn ask_flow(agent: Agent) -> manifatura_flow::Flow<CounterState> {
+    Graph::<CounterState>::new("ask")
+        .agent_node(
+            "ask",
+            agent,
+            |s| format!("question {}", s.count),
+            |s, reply| {
+                s.log.push(reply.text);
+                Ok(Next::End)
+            },
+        )
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn each_run_on_a_session_gets_children_of_its_own() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let p = ScriptedProvider::new().text("one").text("two");
+    let runner = FlowRunner::new(ask_flow(Agent::new("x")));
+    for (count, answer) in [(1, "one"), (2, "two")] {
+        // A runtime each: the second run finds the first in the store.
+        let coord = runtime(&p, store.clone()).session(&Agent::new("flow"), SessionId::from("wf"));
+        let start = CounterState {
+            count,
+            log: Vec::new(),
+        };
+        let done = runner.run(&coord, start).await.unwrap();
+        assert_eq!(done.into_completed().unwrap().log, [answer]);
+    }
+    assert_eq!(p.requests().len(), 2);
+    assert_eq!(p.requests()[1].messages[0].text(), "question 2");
+}
+
+#[tokio::test]
+async fn a_step_stores_only_the_fields_it_changed() {
+    let flow = Graph::<Doc>::new("inc")
+        .node("inc", |_, mut s: Doc| async move {
+            s.n += 1;
+            s.note = s.n.is_multiple_of(2).then(|| "even".into());
+            let next = if s.n < 10 {
+                Next::goto("inc")
+            } else {
+                Next::goto("gate")
+            };
+            Ok((s, next))
+        })
+        .wait_node("gate", |_| ("ok".into(), json!({})), |_, _| Ok(Next::End))
+        .build()
+        .unwrap();
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let id = SessionId::from("wf-doc");
+    let start = Doc {
+        body: "x".repeat(100_000),
+        ..Doc::default()
+    };
+    let expected = Doc {
+        n: 10,
+        note: Some("even".into()),
+        ..start.clone()
+    };
+    let runner = FlowRunner::new(flow);
+    let p = ScriptedProvider::new();
+    let coord = runtime(&p, store.clone()).session(&Agent::new("flow"), id.clone());
+    runner.run(&coord, start).await.unwrap();
+    let entries = store.load(&id).await.unwrap();
+    let bytes: usize = entries
+        .iter()
+        .map(|e| serde_json::to_string(e).unwrap().len())
+        .sum();
+    assert!(bytes < 110_000, "stored {bytes} bytes");
+
+    // Another process folds the same state back.
+    let coord = runtime(&p, store).session(&Agent::new("flow"), id);
+    let done = runner.resume(&coord, Some(json!({}))).await.unwrap();
+    assert_eq!(done.into_completed().unwrap(), expected);
+}
+
+#[tokio::test]
+async fn a_state_that_is_no_object_is_kept_whole() {
+    let flow = Graph::<Option<usize>>::new("inc")
+        .node("inc", |_, s: Option<usize>| async move {
+            let next = if s.is_none() {
+                Next::End
+            } else {
+                Next::goto("inc")
+            };
+            Ok((s.and_then(|n| n.checked_sub(1)), next))
+        })
+        .build()
+        .unwrap();
+    let rt = runtime(&ScriptedProvider::new(), Arc::new(MemoryStore::new()));
+    let coord = rt.session(&Agent::new("flow"), SessionId::from("wf-opt"));
+    let runner = FlowRunner::new(flow);
+    runner.run(&coord, Some(1)).await.unwrap();
+    let again = runner.resume(&coord, None).await.unwrap();
+    assert_eq!(again.into_completed(), Some(None));
+}
+
+#[tokio::test]
+async fn a_failed_branch_leaves_the_others_to_finish() {
+    let flow = Graph::<CounterState>::new("search")
+        .parallel(
+            "search",
+            vec![
+                Branch::new("bad", |_, _| async { Err("timed out".to_string()) }),
+                Branch::new("good", |_, _| async {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    Ok("evidence".to_string())
+                }),
+            ],
+            |s: &mut CounterState, results| {
+                s.log = results
+                    .into_iter()
+                    .map(|r| r.unwrap_or_else(|e| format!("missing: {e}")))
+                    .collect();
+                Ok(Next::End)
+            },
+        )
+        .build()
+        .unwrap();
+    let rt = runtime(&ScriptedProvider::new(), Arc::new(MemoryStore::new()));
+    let coord = rt.session(&Agent::new("flow"), SessionId::from("wf-partial"));
+    let done = FlowRunner::new(flow)
+        .run(&coord, CounterState::default())
+        .await
+        .unwrap();
+    assert_eq!(done.state().log, ["missing: timed out", "evidence"]);
+}
+
+#[tokio::test]
+async fn dropping_a_run_aborts_its_child_and_resuming_asks_again() {
+    use manifatura_core::StopReason;
+    use manifatura_core::{Content, Message, Role};
+    use std::time::Duration;
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let id = SessionId::from("wf-drop");
+    let p = ScriptedProvider::new().hangs().text("whole answer");
+    let rt = runtime(&p, store.clone());
+    let coord = rt.session(&Agent::new("flow"), id.clone());
+    let runner = FlowRunner::new(ask_flow(Agent::new("x")));
+    let run = runner.run(&coord, CounterState::default());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), run)
+            .await
+            .is_err()
+    );
+
+    let child = store
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id != id)
+        .unwrap()
+        .id;
+    // The aborted turn ends by itself: its session closes and gives up the live handle.
+    let child = rt.session(&Agent::new("x"), child);
+    tokio::time::timeout(Duration::from_secs(1), child.inspect())
+        .await
+        .expect("the child's turn was aborted")
+        .unwrap();
+    assert_eq!(p.requests().len(), 1);
+
+    // As when the abort cut a reply short: its text is recorded, with a call that says so.
+    let partial = manifatura_core::Entry::new(
+        child.inspect().await.unwrap().leaf,
+        Record::Message {
+            message: Message::new(Role::Assistant, vec![Content::text("half an ans")]),
+        },
+    );
+    drop((child, coord, rt));
+    let child_id = store
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id != id)
+        .unwrap()
+        .id;
+    let call = Record::ModelCall {
+        call: manifatura_core::ModelCall {
+            stop: StopReason::Aborted,
+            ..serde_json::from_value(json!({
+                "model": "m",
+                "usage": { "input": 1, "output": 1 },
+                "timing": manifatura_core::Timing::default(),
+                "stop": StopReason::Stop,
+            }))
+            .unwrap()
+        },
+    };
+    let call = manifatura_core::Entry::new(Some(partial.id.clone()), call);
+    store.append(&child_id, &[partial, call]).await.unwrap();
+
+    let coord = runtime(&p, store).session(&Agent::new("flow"), id);
+    let done = runner.resume(&coord, None).await.unwrap();
+    assert_eq!(done.into_completed().unwrap().log, ["whole answer"]);
+}
+
+#[tokio::test]
+async fn hooks_see_a_model_node_and_resuming_a_bad_reply_asks_again() {
+    use manifatura_core::{Message, ModelRequest, Role, hook};
+
+    #[derive(Deserialize, schemars::JsonSchema)]
+    struct Decision {
+        ok: bool,
+    }
+    let flow = Graph::<CounterState>::new("decide")
+        .model_node::<Decision, _, _>(
+            "decide",
+            |_| {
+                ModelRequest::new(
+                    "small",
+                    vec![
+                        Message::user("first"),
+                        Message::new(Role::Assistant, vec![manifatura_core::Content::text("mid")]),
+                        Message::user("last"),
+                    ],
+                )
+                .system("Decide.")
+            },
+            |s, d| {
+                s.count = d.ok.into();
+                Ok(Next::End)
+            },
+        )
+        .build()
+        .unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let p = ScriptedProvider::new()
+        .text("not json")
+        .text(r#"{"ok":true}"#);
+    let rt = Runtime::builder()
+        .provider(p.clone())
+        .store(Arc::new(MemoryStore::new()))
+        .on(move |e: hook::Request, _| {
+            log.lock()
+                .unwrap()
+                .push((e.request.model.clone(), e.request.messages.len()));
+            async move { e }
+        })
+        .build();
+    let coord = rt.session(&Agent::new("flow"), SessionId::from("wf-decide"));
+    let runner = FlowRunner::new(flow);
+    let err = runner
+        .run(&coord, CounterState::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FlowError::Node { .. }), "{err}");
+    let done = runner.resume(&coord, None).await.unwrap();
+    assert_eq!(done.state().count, 1);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("small".to_string(), 3), ("small".to_string(), 3)]
+    );
+    assert_eq!(p.requests()[1].system, "Decide.");
 }

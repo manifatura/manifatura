@@ -4,11 +4,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use futures_util::StreamExt;
-use futures_util::future::try_join_all;
+use futures_util::future::join_all;
 use manifatura_core::{
-    Abort, Agent, Error as CoreError, ModelRequest, OutputFormat, Reply, Role, Session, SessionId,
-    StopReason, StreamEvent, TurnOutcome, schema_for,
+    Abort, Agent, Error as CoreError, ModelRequest, OutputFormat, Record, Reply, Role, Session,
+    SessionId, StopReason, TurnOutcome, hook, schema_for,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -123,6 +122,7 @@ impl From<CoreError> for FlowError {
 pub struct FlowCx {
     session: Session,
     node: NodeId,
+    run: usize,
     transition: usize,
     last_branch: Option<String>,
 }
@@ -132,6 +132,7 @@ impl fmt::Debug for FlowCx {
         f.debug_struct("FlowCx")
             .field("session", self.session.id())
             .field("node", &self.node)
+            .field("run", &self.run)
             .field("transition", &self.transition)
             .field("last_branch", &self.last_branch)
             .finish()
@@ -142,12 +143,14 @@ impl FlowCx {
     pub(crate) fn new(
         session: Session,
         node: NodeId,
+        run: usize,
         transition: usize,
         last_branch: Option<String>,
     ) -> Self {
         Self {
             session,
             node,
+            run,
             transition,
             last_branch,
         }
@@ -163,17 +166,23 @@ impl FlowCx {
         &self.node
     }
 
+    /// Which run of the workflow on this session this is, from 0: each
+    /// [`FlowRunner::run`](crate::FlowRunner::run) starts the next.
+    pub fn run(&self) -> usize {
+        self.run
+    }
+
     /// The 0-based transition index of this node execution.
     pub fn transition(&self) -> usize {
         self.transition
     }
 
     /// Derives a path-safe, deterministic child [`SessionId`] scoped to this workflow session,
-    /// node, transition index, current branch watermark, and `suffix`.
+    /// node, run, transition index, current branch watermark, and `suffix`.
     ///
     /// - Crashes or suspensions inside the same node transition derive the exact same child id, so
     ///   resuming reattaches cleanly to the in-progress child session.
-    /// - Later loop iterations (higher `transition`) and rewound branches (different `last_branch`)
+    /// - Later runs (higher `run`), loop iterations (higher `transition`) and rewound branches (different `last_branch`)
     ///   derive distinct child ids automatically.
     pub fn child_id(&self, suffix: &str) -> SessionId {
         let branch_part = match &self.last_branch {
@@ -184,17 +193,19 @@ impl FlowCx {
         let suffix_part = safe_part(suffix);
         if suffix_part.is_empty() {
             SessionId::from(format!(
-                "{}.{}-{}-{}",
+                "{}.{}-{}-{}-{}",
                 self.session.id().as_str(),
                 node_part,
+                self.run,
                 self.transition,
                 branch_part
             ))
         } else {
             SessionId::from(format!(
-                "{}.{}-{}-{}-{}",
+                "{}.{}-{}-{}-{}-{}",
                 self.session.id().as_str(),
                 node_part,
+                self.run,
                 self.transition,
                 branch_part,
                 suffix_part
@@ -219,6 +230,52 @@ pub(crate) fn safe_part(s: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Aborts a child's turn when the future driving it is dropped: a dropped run stops its work
+/// instead of leaving a model call or a tool running with nobody waiting.
+struct AbortOnDrop(Option<Abort>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(abort) = self.0.take() {
+            abort.abort();
+        }
+    }
+}
+
+/// Prompts a new child, or continues one an earlier attempt left, and waits for its turn.
+async fn drive_child(
+    child: &Session,
+    prompt: impl FnOnce() -> String,
+) -> Result<TurnOutcome, CoreError> {
+    let snap = child.inspect().await?;
+    if snap.last_role == Some(Role::Assistant) && snap.unanswered_calls.is_empty() {
+        // A reply cut off by an abort is recorded as far as it got. It is no answer: go back to
+        // before it, so the model is asked again.
+        let path = child.path().await?;
+        let at = path
+            .iter()
+            .rposition(|e| matches!(e.record, Record::Message { .. }));
+        let finished = at.is_some_and(|i| {
+            path[i + 1..].iter().any(|e| {
+                matches!(&e.record, Record::ModelCall { call } if call.stop != StopReason::Aborted)
+            })
+        });
+        if let Some(i) = at.filter(|_| !finished) {
+            child.branch(path[i].parent_id.clone()).await?;
+        }
+    }
+    let turn = if snap.last_role.is_none() {
+        child.prompt(prompt()).await?
+    } else {
+        // A finished child returns its stored reply without calling the model.
+        child.resume().await?
+    };
+    let mut guard = AbortOnDrop(Some(turn.abort_handle()));
+    let outcome = turn.wait().await;
+    guard.0 = None;
+    outcome
 }
 
 fn short_type_name<T>() -> String {
@@ -269,6 +326,28 @@ type StepHandler<S> = Arc<
 pub(crate) struct NodeDef<S> {
     pub(crate) is_wait: bool,
     pub(crate) run: StepHandler<S>,
+}
+
+/// An agent whose one model call sends `req`.
+fn request_agent(req: ModelRequest) -> Agent {
+    let mut agent = Agent::new(req.system.clone()).model(req.model.clone());
+    if let Some(n) = req.max_tokens {
+        agent = agent.max_tokens(n);
+    }
+    if let Some(effort) = req.reasoning {
+        agent = agent.reasoning(effort);
+    }
+    let messages = req.messages;
+    let output = req.output;
+    agent
+        .on(move |mut e: hook::Context, _| {
+            e.messages = messages.clone();
+            async move { e }
+        })
+        .on(move |mut e: hook::Request, _| {
+            e.request.output = output.clone();
+            async move { e }
+        })
 }
 
 type BranchFn<S, B> = Arc<dyn Fn(FlowCx, S) -> BoxFuture<'static, Result<B, String>> + Send + Sync>;
@@ -383,6 +462,8 @@ where
     /// - On first entry, prompts the child session with `prompt(&S)`.
     /// - On resume after a crash or child suspension (for example, `manifatura-durable`),
     ///   reattaches to the same child session and calls `child.resume()`.
+    /// - Dropping the run aborts the child's turn; a reply it cut off is asked for again on
+    ///   resume.
     /// - If the child returns `TurnOutcome::Suspended`, the workflow suspends as
     ///   [`FlowSuspended::Child`](crate::FlowSuspended::Child) until resumed.
     /// - Once the child finishes with a [`Reply`], calls `apply(&mut S, reply)` to update state
@@ -415,22 +496,7 @@ where
                     Box::pin(async move {
                         let child = cx.child(&agent, "agent").await?;
                         let child_id = child.id().clone();
-                        let snap = child.inspect().await?;
-                        let outcome = if snap.entry_count == 0 {
-                            let text = prompt(state);
-                            child.prompt(text).await?.wait().await?
-                        } else if !snap.unanswered_calls.is_empty()
-                            || matches!(
-                                snap.last_role,
-                                Some(Role::User | Role::Tool | Role::System)
-                            )
-                        {
-                            child.resume().await?.wait().await?
-                        } else {
-                            // Already finished on an earlier attempt (e.g. crash before coordinator
-                            // wrote its step record): `resume()` returns the stored reply cleanly.
-                            child.resume().await?.wait().await?
-                        };
+                        let outcome = drive_child(&child, || prompt(state)).await?;
                         match outcome {
                             TurnOutcome::Replied(reply) => {
                                 let next =
@@ -460,9 +526,15 @@ where
         self
     }
 
-    /// Adds a single-shot structured model node (no agent loop) that calls the runtime's
-    /// `Provider` with `T`'s derived [`JsonSchema`], parses `T`, and passes it to
+    /// Adds a single-shot structured model node: one model call with `T`'s derived
+    /// [`JsonSchema`], whose reply is parsed as `T` and passed to
     /// `apply(&mut S, T) -> Result<Next, String>`.
+    ///
+    /// The call runs as the turn of a child session with no tools, so the runtime's hooks see it
+    /// as they see any other: retries, budgets and tracing apply, and its usage is recorded. A
+    /// reply that does not parse, or that `apply` refuses, fails the node; resuming asks the
+    /// model again. A request that offers tools fails the node: use
+    /// [`agent_node`](Self::agent_node).
     pub fn model_node<T, R, A>(mut self, id: impl Into<NodeId>, build_req: R, apply: A) -> Self
     where
         T: DeserializeOwned + JsonSchema + Send + 'static,
@@ -483,50 +555,49 @@ where
                     let apply = apply.clone();
                     Box::pin(async move {
                         let mut req = build_req(state);
+                        let fail = |message: String| FlowError::Node {
+                            node: node_id.clone(),
+                            message,
+                        };
+                        if !req.tools.is_empty() {
+                            return Err(fail("a model node offers no tools".into()));
+                        }
                         if req.output.is_none() {
                             let name = short_type_name::<T>();
                             req.output = Some(OutputFormat::json_schema(name, schema_for::<T>()));
                         }
-                        let provider = cx.session().runtime().provider().clone();
-                        let mut stream = provider.stream(req, Abort::new());
-                        let mut done = None;
-                        while let Some(ev) = stream.next().await {
-                            if let StreamEvent::Done(resp) = ev {
-                                done = Some(resp);
-                            }
-                        }
-                        let resp = done.ok_or_else(|| FlowError::Node {
-                            node: node_id.clone(),
-                            message: "provider stream ended without a final response".into(),
-                        })?;
-                        match &resp.stop {
-                            StopReason::Error(e) => {
-                                return Err(FlowError::Node {
-                                    node: node_id,
-                                    message: e.message.clone(),
+                        let text = req
+                            .messages
+                            .iter()
+                            .rfind(|m| m.role == Role::User)
+                            .map(|m| m.text())
+                            .unwrap_or_default();
+                        let child = cx.child(&request_agent(req), "model").await?;
+                        let reply = match drive_child(&child, || text).await? {
+                            TurnOutcome::Replied(reply) => reply,
+                            TurnOutcome::Suspended(s) => {
+                                return Ok(StepResult::SuspendedChild {
+                                    child_session: child.id().clone(),
+                                    kind: s.kind,
+                                    data: s.data,
                                 });
                             }
-                            StopReason::Aborted => {
-                                return Err(FlowError::Node {
-                                    node: node_id,
-                                    message: "model call aborted".into(),
-                                });
+                            other => return Err(fail(format!("unexpected turn outcome: {other}"))),
+                        };
+                        let applied = serde_json::from_str(reply.text.trim())
+                            .map_err(|e| format!("structured output did not parse: {e}"))
+                            .and_then(|value: T| apply(state, value));
+                        let next = match applied {
+                            Ok(next) => next,
+                            Err(message) => {
+                                // Resuming asks again rather than reading the same reply.
+                                child.branch(None).await?;
+                                return Err(fail(message));
                             }
-                            _ => {}
-                        }
-                        let raw = resp.message.text();
-                        let value: T =
-                            serde_json::from_str(raw.trim()).map_err(|e| FlowError::Node {
-                                node: node_id.clone(),
-                                message: format!("structured output did not parse: {e}"),
-                            })?;
-                        let next = apply(state, value).map_err(|message| FlowError::Node {
-                            node: node_id,
-                            message,
-                        })?;
+                        };
                         Ok(StepResult::Advance {
                             next,
-                            child_session: None,
+                            child_session: Some(child.id().clone()),
                         })
                     })
                 }),
@@ -590,7 +661,12 @@ where
     }
 
     /// Adds a fan-out/fan-in node that runs `branches` concurrently against cloned snapshots of `S`,
-    /// then merges their outputs (in branch order) via `join(&mut S, Vec<B>) -> Result<Next, String>`.
+    /// then merges their results (in branch order) via
+    /// `join(&mut S, Vec<Result<B, String>>) -> Result<Next, String>`.
+    ///
+    /// Every branch runs to its end, and `join` decides what a failed one means: keep what the
+    /// others found, or fail the node with
+    /// `results.into_iter().collect::<Result<Vec<_>, _>>()?`.
     pub fn parallel<B, J>(
         mut self,
         id: impl Into<NodeId>,
@@ -599,7 +675,7 @@ where
     ) -> Self
     where
         B: Send + 'static,
-        J: Fn(&mut S, Vec<B>) -> Result<Next, String> + Send + Sync + 'static,
+        J: Fn(&mut S, Vec<Result<B, String>>) -> Result<Next, String> + Send + Sync + 'static,
     {
         let id = id.into();
         let node_id = id.clone();
@@ -619,19 +695,15 @@ where
                             let b_cx = FlowCx::new(
                                 cx.session.clone(),
                                 NodeId::from(format!("{}.{}", cx.node.as_str(), b.name)),
+                                cx.run,
                                 cx.transition,
                                 cx.last_branch.clone(),
                             );
                             let run = b.run.clone();
                             let s = snapshot.clone();
-                            let n = node_id.clone();
-                            async move {
-                                run(b_cx, s)
-                                    .await
-                                    .map_err(|message| FlowError::Node { node: n, message })
-                            }
+                            async move { run(b_cx, s).await }
                         });
-                        let outputs = try_join_all(futs).await?;
+                        let outputs = join_all(futs).await;
                         let next = join(state, outputs).map_err(|message| FlowError::Node {
                             node: node_id,
                             message,

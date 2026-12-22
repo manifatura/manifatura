@@ -67,7 +67,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura-flow
 
-- New, as `manifatura::flow` behind the `flow` feature (off by default): typed `Graph<S>` state machine, `FlowRunner` (`run`/`resume`, optional `max_transitions`), `node`, `agent_node` (deterministic child session reattachment + `manifatura-durable` suspension bubbling), `model_node` (single-shot structured routing), `wait_node`, `parallel` fan-out/fan-in, and free `Session::branch` step-level rewind.
+- New, as `manifatura::flow` behind the `flow` feature (off by default): typed `Graph<S>` state machine, `FlowRunner` (`run`/`resume`, optional `max_transitions`), `node`, `agent_node` (deterministic child session reattachment + `manifatura-durable` suspension bubbling), `model_node` (single-shot structured routing, as a child turn hooks see), `wait_node`, `parallel` fan-out/fan-in (every branch's result reaches the join), and free `Session::branch` step-level rewind. A session holds several runs, a step stores only the fields it changed, and dropping a run aborts its child turn.
 
 ### manifatura-kit
 

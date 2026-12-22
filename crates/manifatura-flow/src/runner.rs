@@ -1,15 +1,15 @@
 use std::fmt;
 
-use manifatura_core::{Session, SessionId};
+use manifatura_core::{Record, Session, SessionId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
 
 use crate::graph::{Flow, FlowCx, FlowError, Next, NodeId, StepResult};
 
-const STATE_KEY: &str = "flow.state";
-const CURSOR_KEY: &str = "flow.cursor";
+const START_RECORD: &str = "flow.start";
 const STEP_RECORD: &str = "flow.step";
+const SUSPENDED_RECORD: &str = "flow.suspended";
 
 /// Why a workflow run paused cleanly without failing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -96,12 +96,84 @@ impl<S> FlowOutcome<S> {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Cursor {
-    current: Option<NodeId>,
+/// A run started: its number on this session, and its state in full.
+#[derive(Serialize, Deserialize)]
+struct Start {
+    run: usize,
+    state: Value,
+}
+
+/// A node finished. One record holds the move and what changed in the state, so a crash can't
+/// keep one without the other.
+#[derive(Serialize, Deserialize)]
+struct Step {
+    node: NodeId,
+    next: Option<NodeId>,
     transitions: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    suspended: Option<FlowSuspended>,
+    child_session: Option<SessionId>,
+    #[serde(flatten)]
+    change: Change,
+}
+
+/// What a node changed in the state: only the top-level fields that differ, or all of a state
+/// that is no JSON object.
+#[derive(Default, Serialize, Deserialize)]
+struct Change {
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    set: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unset: Vec<String>,
+    /// The whole state. Boxed in an array so a state of `null` is not read as none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replace: Option<[Value; 1]>,
+}
+
+impl Change {
+    fn between(old: &Value, new: &Value) -> Self {
+        let (Value::Object(old), Value::Object(new)) = (old, new) else {
+            return Self {
+                replace: (old != new).then(|| [new.clone()]),
+                ..Self::default()
+            };
+        };
+        Self {
+            set: new
+                .iter()
+                .filter(|(k, v)| old.get(*k) != Some(v))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            unset: old
+                .keys()
+                .filter(|k| !new.contains_key(*k))
+                .cloned()
+                .collect(),
+            replace: None,
+        }
+    }
+
+    fn apply(self, state: &mut Value) {
+        if let Some([whole]) = self.replace {
+            *state = whole;
+        } else if let Value::Object(map) = state {
+            for k in self.unset {
+                map.remove(&k);
+            }
+            map.extend(self.set);
+        }
+    }
+}
+
+/// Where a run stands, as its records on the session's current branch leave it.
+struct Progress {
+    run: usize,
+    current: Option<NodeId>,
+    transitions: usize,
+    state: Value,
+}
+
+fn json_error(e: serde_json::Error) -> FlowError {
+    FlowError::Serialization(e.to_string())
 }
 
 /// Executes and resumes a [`Flow`] on a coordinator [`Session`].
@@ -146,23 +218,30 @@ where
         self
     }
 
-    /// Starts a new workflow run on `session` with `initial_state`.
+    /// Starts a new workflow run on `session` with `initial_state`. A session may hold several
+    /// runs, one after another: each starts at the entry node, with child sessions of its own.
+    ///
+    /// Dropping the returned future aborts the child turn it waits for; continue with
+    /// [`resume`](Self::resume).
     pub async fn run(
         &self,
         session: &Session,
         initial_state: S,
     ) -> Result<FlowOutcome<S>, FlowError> {
-        let cursor = Cursor {
+        let state = serde_json::to_value(&initial_state).map_err(json_error)?;
+        let run = self.progress(session).await?.map_or(0, |p| p.run + 1);
+        let start = Start { run, state };
+        session.append_custom(START_RECORD, &start).await?;
+        let progress = Progress {
+            run,
             current: Some(self.flow.entry.clone()),
             transitions: 0,
-            suspended: None,
+            state: start.state,
         };
-        session.set_state(STATE_KEY, &initial_state).await?;
-        session.set_state(CURSOR_KEY, &cursor).await?;
-        self.drive(session, initial_state, cursor, None).await
+        self.drive(session, initial_state, progress, None).await
     }
 
-    /// Resumes an existing workflow run on `session` from its latest committed state and cursor.
+    /// Resumes an existing workflow run on `session` from its latest committed state and progress.
     ///
     /// - Pass `Some(payload)` when resuming a `wait_node` ([`FlowSuspended::Gate`]).
     /// - Pass `None` when resuming after a crash, a child suspension ([`FlowSuspended::Child`]),
@@ -172,31 +251,60 @@ where
         session: &Session,
         gate_input: Option<Value>,
     ) -> Result<FlowOutcome<S>, FlowError> {
-        let Some(state) = session.state::<S>(STATE_KEY).await? else {
+        let Some(progress) = self.progress(session).await? else {
             return Err(FlowError::NotInitialized);
         };
-        let Some(cursor) = session.state::<Cursor>(CURSOR_KEY).await? else {
-            return Err(FlowError::NotInitialized);
-        };
-        self.drive(session, state, cursor, gate_input).await
+        let state = S::deserialize(&progress.state).map_err(json_error)?;
+        self.drive(session, state, progress, gate_input).await
+    }
+
+    /// The latest run on the session's current branch, folded from its records.
+    async fn progress(&self, session: &Session) -> Result<Option<Progress>, FlowError> {
+        let mut progress = None;
+        for entry in session.path().await? {
+            let Record::Custom { kind, data } = entry.record else {
+                continue;
+            };
+            match kind.as_str() {
+                START_RECORD => {
+                    let start: Start = serde_json::from_value(data).map_err(json_error)?;
+                    progress = Some(Progress {
+                        run: start.run,
+                        current: Some(self.flow.entry.clone()),
+                        transitions: 0,
+                        state: start.state,
+                    });
+                }
+                STEP_RECORD => {
+                    let step: Step = serde_json::from_value(data).map_err(json_error)?;
+                    if let Some(p) = &mut progress {
+                        p.current = step.next;
+                        p.transitions = step.transitions;
+                        step.change.apply(&mut p.state);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(progress)
     }
 
     async fn drive(
         &self,
         session: &Session,
         mut state: S,
-        mut cursor: Cursor,
+        mut progress: Progress,
         mut gate_input: Option<Value>,
     ) -> Result<FlowOutcome<S>, FlowError> {
         loop {
-            let Some(node_id) = cursor.current.clone() else {
+            let Some(node_id) = progress.current.clone() else {
                 return Ok(FlowOutcome::Completed(state));
             };
             let Some(node) = self.flow.nodes.get(&node_id) else {
                 return Err(FlowError::MissingNode(node_id));
             };
             if let Some(limit) = self.max_transitions
-                && cursor.transitions >= limit
+                && progress.transitions >= limit
             {
                 return Err(FlowError::MaxTransitions { limit });
             }
@@ -205,7 +313,8 @@ where
             let cx = FlowCx::new(
                 session.clone(),
                 node_id.clone(),
-                cursor.transitions,
+                progress.run,
+                progress.transitions,
                 snap.last_branch,
             );
 
@@ -229,23 +338,18 @@ where
                         }
                         Next::End => None,
                     };
-                    cursor.transitions += 1;
-                    cursor.current = next_node.clone();
-                    cursor.suspended = None;
-
-                    session.set_state(STATE_KEY, &state).await?;
-                    session.set_state(CURSOR_KEY, &cursor).await?;
-                    session
-                        .append_custom(
-                            STEP_RECORD,
-                            json!({
-                                "node": node_id,
-                                "next": next_node,
-                                "transitions": cursor.transitions,
-                                "child_session": child_session,
-                            }),
-                        )
-                        .await?;
+                    progress.transitions += 1;
+                    progress.current = next_node.clone();
+                    let new = serde_json::to_value(&state).map_err(json_error)?;
+                    let step = Step {
+                        node: node_id,
+                        next: next_node,
+                        transitions: progress.transitions,
+                        child_session,
+                        change: Change::between(&progress.state, &new),
+                    };
+                    session.append_custom(STEP_RECORD, &step).await?;
+                    progress.state = new;
                 }
                 StepResult::SuspendedGate { kind, data } => {
                     let suspended = FlowSuspended::Gate {
@@ -253,8 +357,7 @@ where
                         kind,
                         data,
                     };
-                    cursor.suspended = Some(suspended.clone());
-                    session.set_state(CURSOR_KEY, &cursor).await?;
+                    session.append_custom(SUSPENDED_RECORD, &suspended).await?;
                     return Ok(FlowOutcome::Suspended { state, suspended });
                 }
                 StepResult::SuspendedChild {
@@ -268,8 +371,7 @@ where
                         kind,
                         data,
                     };
-                    cursor.suspended = Some(suspended.clone());
-                    session.set_state(CURSOR_KEY, &cursor).await?;
+                    session.append_custom(SUSPENDED_RECORD, &suspended).await?;
                     return Ok(FlowOutcome::Suspended { state, suspended });
                 }
             }

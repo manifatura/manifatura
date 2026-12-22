@@ -4,9 +4,9 @@
 //!
 //! A workflow run uses a coordinator [`Session`](manifatura_core::Session) in the same
 //! [`Store`](manifatura_core::Store) as regular sessions:
-//! - Typed workflow state `S` and the execution cursor ride on `Record::State`, so
-//!   [`Session::branch`](manifatura_core::Session::branch) rewinds both state and cursor together.
-//! - Completed step records ride on `Record::Custom("flow.step", ...)`.
+//! - Each completed node is one `Record::Custom("flow.step", ...)`: the transition and what
+//!   changed in the state `S`, so [`Session::branch`](manifatura_core::Session::branch) rewinds
+//!   both together.
 //! - `agent_node` spawns deterministic child sessions via `Session::child(&agent, id)`, so crashes
 //!   or `manifatura-durable` suspensions reattach to the exact child session on resume.
 //!

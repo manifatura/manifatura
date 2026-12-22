@@ -6,11 +6,15 @@ Enable it with the `flow` feature on `manifatura`, or depend on `manifatura-flow
 
 ## A workflow run *is* a `Session`
 
-`FlowRunner` persists workflow state `S` and its execution cursor in a coordinator `Session`'s `Record::State` (`flow.state`, `flow.cursor`) and appends a `Record::Custom("flow.step", ...)` record after each completed node.
+`FlowRunner` keeps a run as custom records in a coordinator `Session`: `flow.start` with the initial state, `flow.step` after each completed node, and `flow.suspended` when it pauses. A step is one record holding both the transition and what the node changed in `S`, so a crash can't keep one without the other.
+
+A step stores only the top-level fields of `S` that changed (a state that is no JSON object is stored whole). A field that changes at every step is still stored at every step: keep long text and histories in a child session or your own storage, and their ids in `S`.
+
+A session can hold several runs, one after another. Each `run` starts at the entry node with the state you give it, and its agents start with no memory of earlier runs. For a conversation, prompt one session instead: the loop and its hooks already are the workflow.
 
 Because everything rides on the session tree:
 - **`Session::branch(entry)` rewinds both state and cursor** to any earlier `flow.step` entry—letting you replay from step 3 with updated code or a different model.
-- **`agent_node` spawns deterministic child sessions** scoped to `(flow_session, node, transition, last_branch)`, so crashes and `manifatura-durable` suspensions reattach to the exact child session without duplicating work, while later loop iterations and rewound branches get fresh child sessions.
+- **`agent_node` spawns deterministic child sessions** scoped to `(flow_session, node, run, transition, last_branch)`, so crashes and `manifatura-durable` suspensions reattach to the exact child session without duplicating work, while later runs, loop iterations and rewound branches get fresh child sessions.
 - **`Session::watch()` streams live workflow progress** through the exact same API as regular sessions.
 
 ## Building and running a `Graph<S>`
@@ -50,7 +54,7 @@ let flow = Graph::<Pipeline>::new("write")
             }),
         ],
         |s, results| {
-            s.checks = results;
+            s.checks = results.into_iter().collect::<Result<_, _>>()?;
             Ok(Next::goto("approve"))
         },
     )
@@ -76,9 +80,17 @@ match runner.run(&coord, Pipeline::default()).await? {
 }
 ```
 
+## Stopping a run
+
+Dropping the future `run` or `resume` returned aborts the child turn it waits for, so a client that goes away leaves no model call or tool running. `resume` continues the run; a reply the abort cut short is asked for again.
+
+## When a branch fails
+
+`parallel` runs every branch to its end and gives `join` each result, in branch order. `join` decides what a failure means: keep what the others found, or fail the node with `results.into_iter().collect::<Result<Vec<_>, _>>()?`.
+
 ## Single-shot structured routing (`model_node`)
 
-For classification, extraction, or routing steps that do not need an agent loop, `.model_node::<T>(id, build_req, apply)` calls the runtime's `Provider` with `T`'s derived `JsonSchema` (`OutputFormat::JsonSchema`), parses `T`, and lets Rust choose the `Next` transition directly.
+For classification, extraction, or routing steps that do not need an agent loop, `.model_node::<T>(id, build_req, apply)` makes one model call with `T`'s derived `JsonSchema` (`OutputFormat::JsonSchema`), parses `T`, and lets Rust choose the `Next` transition directly. The call is the turn of a child session without tools, so the runtime's hooks (retries, budgets, tracing) see it like any other and its usage is recorded. Resuming after a reply that did not parse asks the model again.
 
 ## Composing with `manifatura-durable`
 
