@@ -102,6 +102,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 - `Vertex`, behind the `vertex` feature (off by default): streams Gemini models on Google Vertex AI with a Cloud API key (`Vertex::key`) or refreshable project credentials (`Vertex::project`), signed tool-call replay, thinking levels, and context-limit classification.
 - Dropping a provider's stream ends its request at once. Before, the request went on until the server sent something more, so a model could keep writing a reply nobody read. An abort also ends a call whose error response stalls. A token refresh under way is still finished.
 - SSE event buffering is capped at 16 MiB so an unterminated or oversized event fails the stream instead of growing without bound.
+- An Anthropic reply that stops with `schema_enforcement_failed` ends with `StopReason::Error`, kind `Other`. Before, it counted as a finished reply, so output the API says to discard could be used.
 
 ### manifatura-sandbox
 

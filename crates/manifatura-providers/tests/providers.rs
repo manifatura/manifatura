@@ -1365,6 +1365,26 @@ mod anthropic {
     }
 
     #[tokio::test]
+    async fn output_that_never_matched_its_schema_is_an_error() {
+        let chunks = vec![
+            start(json!({"input_tokens":1,"output_tokens":1})),
+            block_start(0, json!({"type":"text","text":""})),
+            // Valid JSON, so parsing it wouldn't tell.
+            delta(0, json!({"type":"text_delta","text":"{}"})),
+            ev(json!({"type":"content_block_stop","index":0})),
+            ev(
+                json!({"type":"message_delta","delta":{"stop_reason":"schema_enforcement_failed","stop_details":null},"usage":{"output_tokens":7}}),
+            ),
+            ev(json!({"type":"message_stop"})),
+        ];
+        let (_mock, url) = Mock::start(vec![sse(chunks)]).await;
+        let p = Anthropic::new("k").base_url(format!("{url}/v1"));
+        let (_, r) = collect(&p, request()).await;
+        assert_eq!(error_kind(&r), ErrorKind::Other);
+        assert_eq!(r.usage.output, 7, "a failed reply is still billed");
+    }
+
+    #[tokio::test]
     async fn a_read_timeout_the_app_set_ends_a_stalled_stream() {
         let chunks = vec![
             start(json!({"input_tokens":1,"output_tokens":1})),
