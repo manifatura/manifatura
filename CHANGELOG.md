@@ -100,6 +100,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 - Mapped `Content::Media` (`MediaSource::Base64` and `MediaSource::Url`) for images, PDFs, and audio across all four adapters, returning `ErrorKind::InvalidRequest` for unsupported MIME types instead of silently dropping them.
 - `Gemini`, behind the `gemini` feature (off by default): streams Gemini models from the Gemini Developer API (AI Studio) with `Gemini::key`, and registers as `google` in `from_env()` when `GEMINI_API_KEY` is set.
 - `Vertex`, behind the `vertex` feature (off by default): streams Gemini models on Google Vertex AI with a Cloud API key (`Vertex::key`) or refreshable project credentials (`Vertex::project`), signed tool-call replay, thinking levels, and context-limit classification.
+- Dropping a provider's stream ends its request at once. Before, the request went on until the server sent something more, so a model could keep writing a reply nobody read. An abort also ends a call whose error response stalls. A token refresh under way is still finished.
 - SSE event buffering is capped at 16 MiB so an unterminated or oversized event fails the stream instead of growing without bound.
 
 ### manifatura-sandbox

@@ -184,7 +184,7 @@ impl Vertex {
 impl Provider for Vertex {
     fn stream(&self, req: ModelRequest, abort: Abort) -> BoxStream<'static, StreamEvent> {
         let this = self.clone();
-        http::spawn_stream(move |tx| async move {
+        http::spawn_stream(abort, move |tx, abort| async move {
             http::finish(&tx, this.run(req, abort, &tx).await).await
         })
     }
