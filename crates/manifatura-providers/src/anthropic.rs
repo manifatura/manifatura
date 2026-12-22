@@ -594,6 +594,10 @@ fn stop_of(reason: &str, details: &Value) -> StopReason {
             }
             StopReason::Error(ProviderError::new(ErrorKind::Other, message))
         }
+        "schema_enforcement_failed" => StopReason::Error(ProviderError::new(
+            ErrorKind::Other,
+            "the model's output never matched the schema",
+        )),
         _ => StopReason::Stop,
     }
 }
