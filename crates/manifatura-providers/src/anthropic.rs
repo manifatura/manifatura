@@ -1,9 +1,9 @@
 //! Anthropic's Messages API (`POST {base}/messages`), streamed over SSE, with prompt caching.
 //!
-//! Every request carries the whole conversation. With caching on (the default), it marks three
+//! Every request carries the whole conversation. With [`Anthropic::cache`] on, it marks three
 //! places with `cache_control`, within the API's limit of four: the last tool, the system
-//! prompt, and the last block of the latest message. Tools and the system prompt rarely change,
-//! and the latest message moves forward each turn, so the next request reads the conversation
+//! prompt, and the last block before any system notes the conversation ends with. Tools and the system prompt rarely change,
+//! and the last mark moves forward each turn, so the next request reads the conversation
 //! so far from the cache. [`Usage::cache_read`] and [`Usage::cache_write`] report what the API
 //! read and wrote.
 //!
@@ -44,7 +44,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::acc::{Acc, Block};
-use crate::cache::CacheTtl;
+use crate::cache::{CacheTtl, trailing_notes};
 use crate::http::{self, SendError};
 use crate::sse::{self, ReadEnd};
 
@@ -374,7 +374,11 @@ impl Anthropic {
             }
         }
         if self.cache {
-            mark_cache(&mut b, CacheTtl::marker(self.cache_ttl));
+            let notes = trailing_notes(&req.messages)
+                .iter()
+                .flat_map(|m| &m.content)
+                .filter(|c| matches!(c, Content::Text { text, .. } if !text.is_empty()));
+            mark_cache(&mut b, notes.count(), CacheTtl::marker(self.cache_ttl));
         }
         Ok(b)
     }
@@ -391,8 +395,9 @@ fn effort(e: Effort) -> &'static str {
     }
 }
 
-/// Marks the last tool, the system prompt and the last cacheable block of the latest message.
-fn mark_cache(b: &mut Value, mark: Value) {
+/// Marks the last tool, the system prompt and the last cacheable block before the `notes` blocks of
+/// system notes the conversation ends with.
+fn mark_cache(b: &mut Value, notes: usize, mark: Value) {
     if let Some(t) = b["tools"].as_array_mut().and_then(|t| t.last_mut()) {
         t["cache_control"] = mark.clone();
     }
@@ -402,15 +407,18 @@ fn mark_cache(b: &mut Value, mark: Value) {
     // Not an effort message, which has no content.
     let last = b["messages"]
         .as_array_mut()
-        .and_then(|m| m.iter_mut().rev().find(|m| m["role"] != "system"))
-        .and_then(|m| m["content"].as_array_mut())
-        .and_then(|c| {
-            c.iter_mut().rev().find(|block| {
-                !matches!(
-                    block["type"].as_str(),
-                    Some("thinking" | "redacted_thinking")
-                )
-            })
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter(|m| m["role"] != "system")
+        .filter_map(|m| m["content"].as_array_mut())
+        .flat_map(|c| c.iter_mut().rev())
+        .skip(notes)
+        .find(|block| {
+            !matches!(
+                block["type"].as_str(),
+                Some("thinking" | "redacted_thinking")
+            )
         });
     if let Some(block) = last {
         block["cache_control"] = mark;
@@ -906,6 +914,45 @@ mod tests {
             .body(&req().tool_choice(ToolChoice::Off))
             .unwrap();
         assert_eq!(b["tool_choice"], json!({"type": "none"}));
+    }
+
+    #[test]
+    fn the_cache_mark_goes_before_the_notes_at_the_end() {
+        let marked = |req: &ModelRequest| -> Vec<String> {
+            let b = Anthropic::new("k").cache(true).body(req).unwrap();
+            let messages = b["messages"].as_array().unwrap().iter();
+            messages
+                .flat_map(|m| m["content"].as_array().unwrap())
+                .filter(|block| block.get("cache_control").is_some())
+                .map(|block| block["type"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        // The note and the result before it are blocks of one message.
+        let mut req = req();
+        assert_eq!(marked(&req), ["tool_result"]);
+        req.messages.push(Message::system_note("another"));
+        assert_eq!(marked(&req), ["tool_result"]);
+        // After a reply they are a message of their own.
+        req.messages = vec![
+            Message::user("hi"),
+            Message::assistant("hello"),
+            Message::system_note("note"),
+        ];
+        assert_eq!(marked(&req), ["text"]);
+        let b = Anthropic::new("k").cache(true).body(&req).unwrap();
+        assert!(
+            b["messages"][1]["content"][0]
+                .get("cache_control")
+                .is_some()
+        );
+        // A note the conversation goes on after is a part of it.
+        req.messages.push(Message::user("again"));
+        let b = Anthropic::new("k").cache(true).body(&req).unwrap();
+        assert!(
+            b["messages"][2]["content"][1]
+                .get("cache_control")
+                .is_some()
+        );
     }
 
     /// A conversation at `high` whose effort went to `low` after the first reply.

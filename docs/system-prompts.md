@@ -89,4 +89,4 @@ Providers cache the start of a prompt: a request whose system prompt and earlier
 
 `kit::system_delta()` keeps the first system prompt of a session fixed. When a later step's instructions or tools differ, the model is told what changed in a note, and the cached prefix stays valid. What it declared is kept in session state, so a resumed session continues from there. Add it after every hook that changes the instructions or tools.
 
-The same reasoning applies to anything put in the prompt: a date with the time, or a counter, changes it on every request.
+The same reasoning applies to anything put in the prompt: a date with the time, or a counter, changes it on every request. Such a thing can go in a note at the end of the request, added by a `Context` hook. For OpenAI's Responses API, turn on [`Responses::cache_breakpoints`](models.md) with it.
