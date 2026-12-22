@@ -95,6 +95,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura-providers
 
+- `responses::Responses` sends one cache key per conversation, derived from the model, the system prompt and the first message: as `prompt_cache_key`, and as the `session_id` and `conversation_id` headers a ChatGPT sign-in routes its prompt cache by. Before, that route gave every call a cache of its own, and almost nothing was reused.
 - Added native `OutputFormat` serialization across OpenAI Chat (`response_format` + `Compat::structured_outputs`), OpenAI Responses (`text.format`), Anthropic (`output_config.format`), and Gemini/Vertex (`generationConfig.responseMimeType` + `responseJsonSchema`), returning `ErrorKind::InvalidRequest` when unsupported; added `ModelOverride::structured_output`.
 - Mapped `Content::Media` (`MediaSource::Base64` and `MediaSource::Url`) for images, PDFs, and audio across all four adapters, returning `ErrorKind::InvalidRequest` for unsupported MIME types instead of silently dropping them.
 - `Gemini`, behind the `gemini` feature (off by default): streams Gemini models from the Gemini Developer API (AI Studio) with `Gemini::key`, and registers as `google` in `from_env()` when `GEMINI_API_KEY` is set.
