@@ -18,7 +18,10 @@ serde_json.workspace = true
 
 [dev-dependencies]
 manifatura-actions.workspace = true
+manifatura-flow.workspace = true
 manifatura-testing.workspace = true
+schemars.workspace = true
+serde.workspace = true
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["testing"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 

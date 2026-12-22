@@ -27,13 +27,26 @@ let rt = Runtime::builder()
     .build();
 ```
 
+## Joining a request's trace
+
+A session runs its turns on a task of its own, where the caller's current OpenTelemetry context is not set. Name the parent, and the turn and the sessions it starts join that trace:
+
+```rust
+let _parent = otel.parent(session.id(), opentelemetry::Context::current());
+session.prompt(text).await?.wait().await?;
+```
+
+The parent is unset when the guard is dropped. Without one, each turn starts a trace.
+
 ## Span hierarchy
 
 | Span | Kind | Parent | Key attributes |
 | --- | --- | --- | --- |
-| `invoke_agent` | `Internal` | Current OTel context, or parent `execute_tool` / `invoke_agent` via `Lineage` | `gen_ai.operation.name`, `gen_ai.conversation.id`, `manifatura.turn.id`, `manifatura.turn.status`, `gen_ai.usage.{input,output}_tokens`, `manifatura.lineage.{root,parent,depth}` |
+| `invoke_agent` | `Internal` | The context given to `OtelHooks::parent`, or parent `execute_tool` / `invoke_agent` via `Lineage` | `gen_ai.operation.name`, `gen_ai.conversation.id`, `manifatura.turn.id`, `manifatura.turn.status`, `gen_ai.usage.{input,output}_tokens`, `manifatura.lineage.{root,parent,depth}` |
 | `chat <model>` | `Client` | Turn's `invoke_agent` | `gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.usage.{input,output}_tokens`, `gen_ai.response.finish_reasons`, `manifatura.step`, `error.type` |
 | `execute_tool <name>` | `Internal` | Turn's `invoke_agent` | `gen_ai.operation.name`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `manifatura.tool.is_error`, `error.type` |
+
+`gen_ai.usage.input_tokens` counts all input, cached or not, as the conventions ask; `gen_ai.usage.cache_read.input_tokens` and `gen_ai.usage.cache_write.input_tokens` say how much of it a prompt cache held. A turn someone aborted has the status `aborted` and is not an error.
 
 ## Privacy
 

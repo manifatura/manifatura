@@ -1339,9 +1339,12 @@ version = "0.12.0"
 dependencies = [
  "manifatura-actions",
  "manifatura-core",
+ "manifatura-flow",
  "manifatura-testing",
  "opentelemetry",
  "opentelemetry_sdk",
+ "schemars 1.2.3",
+ "serde",
  "serde_json",
  "tokio",
 ]

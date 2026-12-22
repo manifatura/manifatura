@@ -22,7 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use manifatura_core::{
-    Event, HookCx, Hooks, Origin, SessionId, StopReason, ToolFailure, TurnStatus, hook,
+    Error, Event, HookCx, Hooks, Origin, SessionId, StopReason, ToolFailure, TurnStatus, Usage,
+    hook,
 };
 use opentelemetry::metrics::{Counter, Histogram, Meter};
 use opentelemetry::trace::{Span, SpanContext, SpanKind, Status, TraceContextExt, Tracer};
@@ -88,6 +89,10 @@ struct ActiveTool<S> {
 }
 
 struct State<S> {
+    /// What the app set as each session's parent ([`OtelHooks::parent`]), with the guard that
+    /// set it.
+    parents: HashMap<SessionId, (u64, Context)>,
+    next_parent: u64,
     /// Keyed by `(session_id, turn_id)`.
     turns: HashMap<(SessionId, String), ActiveTurn<S>>,
     /// Most recent active turn context per session (used to link `Origin::App` child sessions).
@@ -101,10 +106,30 @@ struct State<S> {
 impl<S> Default for State<S> {
     fn default() -> Self {
         Self {
+            parents: HashMap::new(),
+            next_parent: 0,
             turns: HashMap::new(),
             latest_turn: HashMap::new(),
             steps: HashMap::new(),
             tools: HashMap::new(),
+        }
+    }
+}
+
+/// Keeps a session's parent span set ([`OtelHooks::parent`]) until it is dropped.
+#[must_use = "the parent is unset when the guard is dropped"]
+pub struct ParentGuard(Option<Box<dyn FnOnce() + Send + Sync>>);
+
+impl fmt::Debug for ParentGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ParentGuard")
+    }
+}
+
+impl Drop for ParentGuard {
+    fn drop(&mut self) {
+        if let Some(unset) = self.0.take() {
+            unset();
         }
     }
 }
@@ -194,6 +219,37 @@ where
         self
     }
 
+    /// Puts the turns `session` starts while the guard lives under `cx`, such as the span of the
+    /// HTTP request they answer. Sessions it starts follow it.
+    ///
+    /// A session runs its turns on a task of its own, where the caller's current context is not
+    /// set, so without this a turn starts a trace of its own. Only the start of a turn reads the
+    /// parent: keep the guard until the turn is done, or at least started. Setting a session's
+    /// parent again replaces the earlier one.
+    ///
+    /// ```no_run
+    /// # async fn demo<T>(otel: manifatura_otel::OtelHooks<T>, session: manifatura_core::Session)
+    /// # -> Result<(), manifatura_core::Error>
+    /// # where T: opentelemetry::trace::Tracer + Send + Sync + 'static, T::Span: Send + Sync {
+    /// let _parent = otel.parent(session.id(), opentelemetry::Context::current());
+    /// session.prompt("Where is my order?").await?.wait().await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn parent(&self, session: &SessionId, cx: Context) -> ParentGuard {
+        let mut state = self.state.lock().unwrap();
+        let id = state.next_parent;
+        state.next_parent += 1;
+        state.parents.insert(session.clone(), (id, cx));
+        drop(state);
+        let (state, session) = (self.state.clone(), session.clone());
+        ParentGuard(Some(Box::new(move || {
+            let mut state = state.lock().unwrap();
+            if state.parents.get(&session).is_some_and(|(i, _)| *i == id) {
+                state.parents.remove(&session);
+            }
+        })))
+    }
+
     /// Builds the [`Hooks`] bundle to attach to a [`Runtime`](manifatura_core::Runtime) or
     /// [`Agent`](manifatura_core::Agent).
     ///
@@ -260,6 +316,9 @@ where
     }
 
     fn parent_context(&self, state: &State<T::Span>, cx: &HookCx) -> Context {
+        if let Some((_, parent)) = state.parents.get(cx.session_id()) {
+            return parent.clone();
+        }
         if let Some(lineage) = cx.lineage() {
             if let Origin::Tool { call } = &lineage.origin
                 && let Some(tool) = state.tools.get(&(lineage.parent.clone(), call.clone()))
@@ -275,6 +334,12 @@ where
             }
             if let Some(parent_cx) = state.latest_turn.get(&lineage.parent) {
                 return parent_cx.clone();
+            }
+            // A parent that runs no turns, such as a workflow's coordinator.
+            for id in [&lineage.parent, &lineage.root] {
+                if let Some((_, parent)) = state.parents.get(id) {
+                    return parent.clone();
+                }
             }
         }
         Context::current()
@@ -337,8 +402,8 @@ where
     fn on_turn_completed(
         &self,
         turn: &str,
-        result: &Result<TurnStatus, manifatura_core::Error>,
-        usage: &manifatura_core::Usage,
+        result: &Result<TurnStatus, Error>,
+        usage: &Usage,
         cx: &HookCx,
     ) {
         let mut state = self.state.lock().unwrap();
@@ -353,8 +418,14 @@ where
             .collect();
         for key in leftover_steps {
             if let Some(mut step) = state.steps.remove(&key) {
-                if let Err(err) = result {
-                    step.span.set_status(Status::error(err.to_string()));
+                match result {
+                    // Someone stopped it: no failure of the model's.
+                    Err(Error::Aborted) => step.span.set_attribute(KeyValue::new(
+                        "gen_ai.response.finish_reasons",
+                        stop_reason_str(&StopReason::Aborted),
+                    )),
+                    Err(err) => step.span.set_status(Status::error(err.to_string())),
+                    Ok(_) => {}
                 }
                 step.span.end();
             }
@@ -375,6 +446,9 @@ where
                         tool.span
                             .set_attribute(KeyValue::new("manifatura.suspend.kind", kind.clone()));
                     }
+                    Err(Error::Aborted) => tool
+                        .span
+                        .set_attribute(KeyValue::new("manifatura.tool.decision", "aborted")),
                     Err(err) => {
                         tool.span.set_status(Status::error(err.to_string()));
                     }
@@ -385,26 +459,7 @@ where
         }
 
         if let Some(mut active) = state.turns.remove(&(sid.clone(), turn.to_string())) {
-            active.span.set_attribute(KeyValue::new(
-                "gen_ai.usage.input_tokens",
-                usage.input as i64,
-            ));
-            active.span.set_attribute(KeyValue::new(
-                "gen_ai.usage.output_tokens",
-                usage.output as i64,
-            ));
-            if usage.cache_read > 0 {
-                active.span.set_attribute(KeyValue::new(
-                    "manifatura.usage.cache_read_tokens",
-                    usage.cache_read as i64,
-                ));
-            }
-            if usage.cache_write > 0 {
-                active.span.set_attribute(KeyValue::new(
-                    "manifatura.usage.cache_write_tokens",
-                    usage.cache_write as i64,
-                ));
-            }
+            set_usage(&mut active.span, usage);
             match result {
                 Ok(TurnStatus::Completed) => {
                     active
@@ -423,6 +478,11 @@ where
                     active
                         .span
                         .set_attribute(KeyValue::new("manifatura.turn.status", "completed"));
+                }
+                Err(Error::Aborted) => {
+                    active
+                        .span
+                        .set_attribute(KeyValue::new("manifatura.turn.status", "aborted"));
                 }
                 Err(err) => {
                     active
@@ -496,30 +556,11 @@ where
         let Some(mut active) = active else { return };
 
         let elapsed = active.started.elapsed().as_secs_f64();
-        active.span.set_attribute(KeyValue::new(
-            "gen_ai.usage.input_tokens",
-            e.usage.input as i64,
-        ));
-        active.span.set_attribute(KeyValue::new(
-            "gen_ai.usage.output_tokens",
-            e.usage.output as i64,
-        ));
+        set_usage(&mut active.span, &e.usage);
         active.span.set_attribute(KeyValue::new(
             "gen_ai.response.finish_reasons",
             stop_reason_str(&e.stop).to_string(),
         ));
-        if e.usage.cache_read > 0 {
-            active.span.set_attribute(KeyValue::new(
-                "manifatura.usage.cache_read_tokens",
-                e.usage.cache_read as i64,
-            ));
-        }
-        if e.usage.cache_write > 0 {
-            active.span.set_attribute(KeyValue::new(
-                "manifatura.usage.cache_write_tokens",
-                e.usage.cache_write as i64,
-            ));
-        }
         if self.record_content
             && let Ok(json) = serde_json::to_string(&e.message)
         {
@@ -539,7 +580,7 @@ where
                 ],
             );
             m.token_usage.record(
-                e.usage.input,
+                input_tokens(&e.usage),
                 &[
                     KeyValue::new("gen_ai.operation.name", "chat"),
                     KeyValue::new("gen_ai.request.model", active.model.clone()),
@@ -693,6 +734,24 @@ where
                 ],
             );
         }
+    }
+}
+
+/// All the input of a call, cached or not, as the GenAI conventions count it. [`Usage::input`]
+/// leaves out what a prompt cache held.
+fn input_tokens(usage: &Usage) -> u64 {
+    usage.input + usage.cache_read + usage.cache_write
+}
+
+fn set_usage<S: Span>(span: &mut S, usage: &Usage) {
+    let mut set = |key: &'static str, n: u64| span.set_attribute(KeyValue::new(key, n as i64));
+    set("gen_ai.usage.input_tokens", input_tokens(usage));
+    set("gen_ai.usage.output_tokens", usage.output);
+    if usage.cache_read > 0 {
+        set("gen_ai.usage.cache_read.input_tokens", usage.cache_read);
+    }
+    if usage.cache_write > 0 {
+        set("gen_ai.usage.cache_write.input_tokens", usage.cache_write);
     }
 }
 

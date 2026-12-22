@@ -367,3 +367,183 @@ async fn records_errors_retries_suspensions_and_metrics_without_leaking_spans() 
     assert!(metric_names.iter().any(|n| n == "manifatura.tool.duration"));
     assert!(metric_names.iter().any(|n| n == "manifatura.errors"));
 }
+
+fn exporter() -> (InMemorySpanExporter, SdkTracerProvider) {
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    (exporter, provider)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_joins_the_trace_of_the_request_it_answers() {
+    use opentelemetry::Context;
+    use opentelemetry::trace::{TraceContextExt, Tracer};
+
+    let (exporter, provider) = exporter();
+    let tracer = provider.tracer("test");
+    let otel = OtelHooks::new(tracer.clone());
+    let rt = Runtime::builder()
+        .provider(
+            ScriptedProvider::new()
+                .text("one")
+                .text("two")
+                .text("three"),
+        )
+        .hooks(otel.hooks())
+        .model("m")
+        .build();
+    let s = rt.session(&Agent::new("x"), SessionId::from("conv"));
+    let request = || Context::new().with_span(tracer.start("POST /chat"));
+    let (first, second) = (request(), request());
+    for cx in [&first, &second] {
+        let _parent = otel.parent(s.id(), cx.clone());
+        s.prompt("q").await.unwrap().wait().await.unwrap();
+    }
+    // The guards are gone: this turn has a trace of its own.
+    s.prompt("q").await.unwrap().wait().await.unwrap();
+
+    let turns: Vec<_> = exporter
+        .get_finished_spans()
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.name == "invoke_agent")
+        .collect();
+    for (turn, cx) in turns.iter().zip([&first, &second]) {
+        let parent = cx.span().span_context().clone();
+        assert_eq!(turn.span_context.trace_id(), parent.trace_id());
+        assert_eq!(turn.parent_span_id, parent.span_id());
+    }
+    assert_eq!(
+        turns[2].parent_span_id,
+        opentelemetry::trace::SpanId::INVALID
+    );
+}
+
+#[tokio::test]
+async fn an_older_guard_leaves_a_newer_parent_set() {
+    use opentelemetry::Context;
+    use opentelemetry::trace::{TraceContextExt, Tracer};
+
+    let (exporter, provider) = exporter();
+    let tracer = provider.tracer("test");
+    let otel = OtelHooks::new(tracer.clone());
+    let rt = Runtime::builder()
+        .provider(ScriptedProvider::new().text("one"))
+        .hooks(otel.hooks())
+        .model("m")
+        .build();
+    let s = rt.session(&Agent::new("x"), SessionId::from("conv"));
+    let newer = Context::new().with_span(tracer.start("newer"));
+    let old = otel.parent(s.id(), Context::new().with_span(tracer.start("older")));
+    let _new = otel.parent(s.id(), newer.clone());
+    drop(old);
+    s.prompt("q").await.unwrap().wait().await.unwrap();
+    let spans = exporter.get_finished_spans().unwrap();
+    let turn = spans.iter().find(|s| s.name == "invoke_agent").unwrap();
+    assert_eq!(turn.parent_span_id, newer.span().span_context().span_id());
+}
+
+#[tokio::test]
+async fn input_tokens_count_cached_ones() {
+    use manifatura_core::{Content, StopReason, Usage};
+
+    let (exporter, provider) = exporter();
+    let mut response = manifatura_testing::reply(vec![Content::text("hi")], StopReason::Stop);
+    response.usage = Usage {
+        input: 10,
+        cache_read: 80,
+        cache_write: 5,
+        output: 3,
+        ..Usage::default()
+    };
+    let rt = Runtime::builder()
+        .provider(ScriptedProvider::new().respond(response))
+        .hooks(OtelHooks::new(provider.tracer("test")).hooks())
+        .model("m")
+        .build();
+    let s = rt.session(&Agent::new("x"), SessionId::from("conv"));
+    s.prompt("q").await.unwrap().wait().await.unwrap();
+    let spans = exporter.get_finished_spans().unwrap();
+    assert_eq!(spans.len(), 2);
+    for span in &spans {
+        let get = |key| attr(span, key);
+        assert_eq!(get("gen_ai.usage.input_tokens").as_deref(), Some("95"));
+        assert_eq!(
+            get("gen_ai.usage.cache_read.input_tokens").as_deref(),
+            Some("80")
+        );
+        assert_eq!(
+            get("gen_ai.usage.cache_write.input_tokens").as_deref(),
+            Some("5")
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_aborted_turn_is_no_error() {
+    let (exporter, provider) = exporter();
+    let rt = Runtime::builder()
+        .provider(ScriptedProvider::new().hangs())
+        .hooks(OtelHooks::new(provider.tracer("test")).hooks())
+        .model("m")
+        .build();
+    let s = rt.session(&Agent::new("x"), SessionId::from("conv"));
+    let turn = s.prompt("q").await.unwrap();
+    let abort = turn.abort_handle();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        abort.abort();
+    });
+    turn.wait().await.unwrap_err();
+    let spans = exporter.get_finished_spans().unwrap();
+    assert_eq!(spans.len(), 2);
+    assert!(spans.iter().all(|s| s.status == Status::Unset), "{spans:?}");
+    let turn = spans.iter().find(|s| s.name == "invoke_agent").unwrap();
+    assert_eq!(
+        attr(turn, "manifatura.turn.status").as_deref(),
+        Some("aborted")
+    );
+}
+
+#[tokio::test]
+async fn a_workflows_model_calls_are_traced_under_its_parent() {
+    use manifatura_core::{Message, ModelRequest};
+    use manifatura_flow::{FlowRunner, Graph, Next};
+    use opentelemetry::Context;
+    use opentelemetry::trace::{TraceContextExt, Tracer};
+
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct Route {
+        ok: bool,
+    }
+    let (exporter, provider) = exporter();
+    let tracer = provider.tracer("test");
+    let otel = OtelHooks::new(tracer.clone());
+    let flow = Graph::<bool>::new("route")
+        .model_node::<Route, _, _>(
+            "route",
+            |_| ModelRequest::new("small", vec![Message::user("route")]),
+            |s, r| {
+                *s = r.ok;
+                Ok(Next::End)
+            },
+        )
+        .build()
+        .unwrap();
+    let rt = Runtime::builder()
+        .provider(ScriptedProvider::new().text(r#"{"ok":true}"#))
+        .hooks(otel.hooks())
+        .build();
+    let coord = rt.session(&Agent::new("flow"), SessionId::from("wf"));
+    let cx = Context::new().with_span(tracer.start("job"));
+    let _parent = otel.parent(coord.id(), cx.clone());
+    FlowRunner::new(flow).run(&coord, false).await.unwrap();
+    let spans = exporter.get_finished_spans().unwrap();
+    let call = spans.iter().find(|s| s.name == "chat small").unwrap();
+    assert_eq!(
+        call.span_context.trace_id(),
+        cx.span().span_context().trace_id()
+    );
+}

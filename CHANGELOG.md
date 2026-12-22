@@ -93,7 +93,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 
 ### manifatura-otel
 
-- New, as `manifatura::otel` behind the `otel` feature (off by default): OpenTelemetry GenAI `OtelHooks` bundle emitting `invoke_agent`, `chat`, and `execute_tool` spans with automatic parent-child lineage linking, privacy-safe content opt-in (`record_content`), and optional GenAI metrics (`with_meter`).
+- New, as `manifatura::otel` behind the `otel` feature (off by default): OpenTelemetry GenAI `OtelHooks` bundle emitting `invoke_agent`, `chat`, and `execute_tool` spans with automatic parent-child lineage linking, privacy-safe content opt-in (`record_content`), and optional GenAI metrics (`with_meter`). `OtelHooks::parent` puts a session's turns under a span of the app's, such as an HTTP request's.
 
 ### manifatura-policy
 
