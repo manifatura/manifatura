@@ -354,10 +354,10 @@ impl Anthropic {
         if let Some(output) = &req.output {
             match output {
                 OutputFormat::JsonSchema { schema, .. } => {
-                    b["output_config"]["format"] = json!({
-                        "type": "json_schema",
-                        "schema": crate::schema::closed(schema),
-                    });
+                    let schema = crate::schema::enforceable(schema)
+                        .map_err(|why| ProviderError::new(ErrorKind::InvalidRequest, why))?;
+                    b["output_config"]["format"] =
+                        json!({ "type": "json_schema", "schema": schema });
                 }
                 OutputFormat::JsonObject => {
                     return Err(ProviderError::new(
@@ -997,6 +997,14 @@ mod tests {
         assert_eq!(content[3]["type"], "document");
         assert_eq!(content[3]["source"]["url"], "https://example.com/doc.pdf");
 
+        let map = json!({"type": "object", "additionalProperties": {"type": "string"}});
+        let err = Anthropic::new("k")
+            .body(
+                &ModelRequest::new("claude-sonnet-5-5", vec![])
+                    .output(OutputFormat::json_schema("map", map)),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidRequest);
         let err = Anthropic::new("k")
             .body(&ModelRequest::new("claude-sonnet-5-5", vec![]).output(OutputFormat::JsonObject))
             .unwrap_err();
