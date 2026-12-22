@@ -28,6 +28,8 @@ mod http;
 pub mod openai;
 #[cfg(feature = "responses")]
 pub mod responses;
+#[cfg(any(feature = "openai", feature = "responses", feature = "anthropic"))]
+mod schema;
 mod sse;
 #[cfg(feature = "vertex")]
 pub mod vertex;

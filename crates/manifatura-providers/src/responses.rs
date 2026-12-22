@@ -292,12 +292,15 @@ impl Responses {
                     name,
                     schema,
                     strict,
-                } => json!({
-                    "type": "json_schema",
-                    "name": name,
-                    "schema": schema,
-                    "strict": strict,
-                }),
+                } => {
+                    let enforced = strict.then(|| crate::schema::strict(schema)).flatten();
+                    json!({
+                        "type": "json_schema",
+                        "name": name,
+                        "strict": enforced.is_some(),
+                        "schema": enforced.as_ref().unwrap_or(schema),
+                    })
+                }
                 _ => {
                     return Err(ProviderError::new(
                         ErrorKind::InvalidRequest,
@@ -906,7 +909,8 @@ mod tests {
 
     #[test]
     fn structured_output_and_media_serialize_in_responses_format() {
-        let schema = json!({"type": "object"});
+        let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]});
+        let closed = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": false});
         let r = ModelRequest::new(
             "gpt-5",
             vec![Message::new(
@@ -919,11 +923,11 @@ mod tests {
                 ],
             )],
         )
-        .output(OutputFormat::json_schema("plan", schema.clone()));
+        .output(OutputFormat::json_schema("plan", schema));
         let b = Responses::new("http://x").body(&r).unwrap();
         assert_eq!(
             b["text"]["format"],
-            json!({"type": "json_schema", "name": "plan", "schema": schema, "strict": true})
+            json!({"type": "json_schema", "name": "plan", "schema": closed, "strict": true})
         );
         let content = b["input"][0]["content"].as_array().unwrap();
         assert_eq!(content[0]["type"], "input_image");

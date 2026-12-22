@@ -316,14 +316,17 @@ pub(crate) fn body(req: &ModelRequest, compat: &Compat) -> Result<Value, Provide
                 name,
                 schema,
                 strict,
-            } => json!({
-                "type": "json_schema",
-                "json_schema": {
-                    "name": name,
-                    "schema": schema,
-                    "strict": strict,
-                }
-            }),
+            } => {
+                let enforced = strict.then(|| crate::schema::strict(schema)).flatten();
+                json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": name,
+                        "strict": enforced.is_some(),
+                        "schema": enforced.as_ref().unwrap_or(schema),
+                    }
+                })
+            }
             _ => {
                 return Err(ProviderError::new(
                     ErrorKind::InvalidRequest,
@@ -821,7 +824,8 @@ mod tests {
 
     #[test]
     fn structured_output_and_media_serialize_and_respect_compat() {
-        let schema = json!({"type": "object"});
+        let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]});
+        let closed = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": false});
         let req = ModelRequest::new(
             "m",
             vec![Message::new(
@@ -833,14 +837,14 @@ mod tests {
                 ],
             )],
         )
-        .output(OutputFormat::json_schema("answer", schema.clone()));
+        .output(OutputFormat::json_schema("answer", schema));
 
         let b = body(&req, &Compat::openai()).unwrap();
         assert_eq!(
             b["response_format"],
             json!({
                 "type": "json_schema",
-                "json_schema": { "name": "answer", "schema": schema, "strict": true }
+                "json_schema": { "name": "answer", "schema": closed, "strict": true }
             })
         );
         let parts = b["messages"][0]["content"].as_array().unwrap();

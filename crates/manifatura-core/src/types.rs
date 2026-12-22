@@ -594,7 +594,8 @@ pub enum OutputFormat {
         name: String,
         /// JSON Schema describing the expected output.
         schema: Value,
-        /// Ask the provider to enforce strict schema adherence when supported.
+        /// Ask the provider to enforce the schema, where it can. The provider puts the schema in
+        /// the form its API asks for; one its API can't enforce is sent as it is, as guidance.
         #[serde(default)]
         strict: bool,
     },
