@@ -147,7 +147,7 @@ A child has no step limit of its own, as for any session: it runs until the mode
 - From halfway on, each request ends with a note saying which step it is (`Step 11 of 20. Keep the last step for your reply.`).
 - On step `n` the request asks for no tool calls (`ToolChoice::Off`), with the tools still declared, and ends with a note telling the child to write its reply from what it has found and say what it did not get to.
 
-So a child that runs out of steps still reports, instead of stopping mid-search. The notes are added to those requests only; the child's session keeps none of them. A provider that cannot keep the model from calling tools may still get a call on the last step; the turn then ends without a reply, and the task returns an error with the child's last text.
+So a child that runs out of steps still reports, instead of stopping mid-search. The child's session keeps the notes, so each request only adds to the one before; the parent never sees them. A provider that cannot keep the model from calling tools may still get a call on the last step; the turn then ends without a reply, and the task returns an error with the child's last text.
 
 ### Approvals and state
 

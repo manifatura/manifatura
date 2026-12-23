@@ -468,6 +468,11 @@ async fn a_child_counts_its_steps_and_writes_its_report_on_the_last() {
     assert_eq!(child[3].tool_choice, ToolChoice::Off);
     assert_eq!(child[3].tools, child[0].tools);
     assert!(child[..3].iter().all(|r| r.tool_choice == ToolChoice::Auto));
+    // Each request only adds to the one before: a note taken out again would change what the
+    // model's reasoning was about, and Claude refuses that.
+    for pair in child.windows(2) {
+        assert!(pair[1].messages.starts_with(&pair[0].messages));
+    }
     // The parent never sees the notes.
     assert!(
         provider.requests()[5]
