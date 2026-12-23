@@ -1273,11 +1273,15 @@ mod anthropic {
         assert_eq!(body["system"][0]["cache_control"], eph);
         let msgs = body["messages"].as_array().unwrap();
         let last = msgs.last().unwrap()["content"].as_array().unwrap();
-        assert_eq!(last.last().unwrap()["cache_control"], eph);
+        let [.., result, note] = last.as_slice() else {
+            panic!("the request ends with a result and a note")
+        };
+        assert_eq!(result["cache_control"], eph);
+        assert!(note.get("cache_control").is_none());
         assert_eq!(
             body.to_string().matches("cache_control").count(),
             3,
-            "the last tool, the system prompt and the latest message"
+            "the last tool, the system prompt and what comes before the note"
         );
 
         // Not asked for: no markers.

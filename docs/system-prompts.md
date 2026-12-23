@@ -89,4 +89,17 @@ Providers cache the start of a prompt: a request whose system prompt and earlier
 
 `kit::system_delta()` keeps the first system prompt of a session fixed. When a later step's instructions or tools differ, the model is told what changed in a note, and the cached prefix stays valid. What it declared is kept in session state, so a resumed session continues from there. Add it after every hook that changes the instructions or tools.
 
-The same reasoning applies to anything put in the prompt: a date with the time, or a counter, changes it on every request.
+The same reasoning applies to anything put in the prompt: a date with the time, or a counter, changes it on every request. Tell the model in a note instead, recorded with `HookCx::note` when the value changes:
+
+```rust
+let clock = Hooks::new().on(|e: hook::Step, cx| async move {
+    let today = today(); // the app's own clock
+    if cx.state::<String>("app.today").as_ref() != Some(&today) {
+        cx.note(format!("Today is {today}."));
+        cx.set_state("app.today", &today);
+    }
+    e
+});
+```
+
+A recorded note stays where it is in every later request, so the conversation only grows at its end. A note that a `Context` hook adds is in one request and gone from the next, which changes what came before the model's later replies. The providers can still cache the conversation before such a note (OpenAI's Responses API with [`Responses::cache_breakpoints`](models.md)), but the newest models tie their reasoning to the exact messages before it: by their APIs' docs, Claude Opus 5.6, Sonnet 5.6 and Fable 5.2 refuse a request whose earlier messages changed, and GPT-6.2 and later drop the reasoning after the change. Keep such notes for models without that check.

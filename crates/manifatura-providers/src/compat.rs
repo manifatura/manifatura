@@ -6,7 +6,7 @@
 
 use serde::Deserialize;
 
-pub use crate::cache::CacheTtl;
+pub use crate::cache::{CacheMarkers, CacheTtl};
 
 /// How a server differs from OpenAI's Chat Completions.
 ///
@@ -30,7 +30,7 @@ pub struct Compat {
     pub effort: EffortParam,
     /// What reasoning goes back on later requests.
     pub replay: ReasoningReplay,
-    /// Where prompt-cache markers go.
+    /// Which requests mark the system prompt and the end of the conversation (`cache_control`).
     pub cache: CacheMarkers,
     /// How long marked prompts stay cached; the server's own default when `None`.
     pub cache_ttl: Option<CacheTtl>,
@@ -148,30 +148,4 @@ pub enum ReasoningReplay {
     /// message that came with them, as OpenRouter needs to keep a model's reasoning across tool
     /// calls.
     Details,
-}
-
-/// Where prompt-cache markers (`cache_control`) go. Servers that cache by themselves need none.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum CacheMarkers {
-    /// No markers.
-    #[default]
-    None,
-    /// On every request: the system prompt and the latest message.
-    All,
-    /// On requests for models whose ids start with one of these, as a gateway's
-    /// `anthropic/` models.
-    ForModels(Vec<String>),
-}
-
-impl CacheMarkers {
-    /// Whether a request for `model` carries markers.
-    pub fn applies(&self, model: &str) -> bool {
-        match self {
-            CacheMarkers::None => false,
-            CacheMarkers::All => true,
-            CacheMarkers::ForModels(prefixes) => prefixes.iter().any(|p| model.starts_with(p)),
-        }
-    }
 }

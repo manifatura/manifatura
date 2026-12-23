@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::acc::{Acc, Block};
-use crate::cache::CacheTtl;
+use crate::cache::{CacheTtl, trailing_notes};
 use crate::compat::{Compat, EffortParam, MaxTokensField, ReasoningReplay};
 use crate::http::{self, SendError};
 use crate::sse::{self, ReadEnd};
@@ -264,11 +264,17 @@ pub(crate) fn body(req: &ModelRequest, compat: &Compat) -> Result<Value, Provide
     if !req.system.is_empty() {
         msgs.push(json!({ "role": "system", "content": req.system }));
     }
-    for m in &req.messages {
+    let (lasting, notes) = req
+        .messages
+        .split_at(req.messages.len() - trailing_notes(&req.messages).len());
+    for m in lasting {
         push_message(&mut msgs, m, compat.replay)?;
     }
     if compat.cache.applies(&req.model) {
         mark_cache(&mut msgs, CacheTtl::marker(compat.cache_ttl));
+    }
+    for m in notes {
+        push_message(&mut msgs, m, compat.replay)?;
     }
     let mut b = json!({
         "model": req.model,
@@ -809,6 +815,12 @@ mod tests {
             ttl["messages"][0]["content"][0]["cache_control"],
             json!({ "type": "ephemeral", "ttl": "1h" })
         );
+        // Notes at the end come after the mark.
+        let mut noted = req.clone();
+        noted.messages.push(Message::system_note("the time"));
+        let b = body(&noted, &Compat::openrouter()).unwrap();
+        assert_eq!(b["messages"][3], msgs[3]);
+        assert!(b["messages"][4]["content"].is_string());
         // Other models cache by themselves.
         let mut other = req.clone();
         other.model = "openai/gpt-x".into();
