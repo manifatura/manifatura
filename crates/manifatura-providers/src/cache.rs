@@ -1,4 +1,4 @@
-//! How long a marked prompt stays cached.
+//! Where prompt-cache marks go, and how long a marked prompt stays cached.
 
 #[cfg(any(feature = "openai", feature = "responses", feature = "anthropic"))]
 use manifatura_core::{Message, Role};
@@ -10,6 +10,32 @@ use serde::Deserialize;
 pub(crate) fn trailing_notes(messages: &[Message]) -> &[Message] {
     let notes = messages.iter().rev().take_while(|m| m.role == Role::System);
     &messages[messages.len() - notes.count()..]
+}
+
+/// Which requests carry prompt-cache marks. Servers that cache by themselves need none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CacheMarkers {
+    /// None.
+    #[default]
+    None,
+    /// Every request.
+    All,
+    /// Requests for models whose ids start with one of these, as a gateway's `anthropic/`
+    /// models.
+    ForModels(Vec<String>),
+}
+
+impl CacheMarkers {
+    /// Whether a request for `model` carries marks.
+    pub fn applies(&self, model: &str) -> bool {
+        match self {
+            CacheMarkers::None => false,
+            CacheMarkers::All => true,
+            CacheMarkers::ForModels(prefixes) => prefixes.iter().any(|p| model.starts_with(p)),
+        }
+    }
 }
 
 /// How long a marked prompt stays cached (`cache_control.ttl`). A longer one costs more to

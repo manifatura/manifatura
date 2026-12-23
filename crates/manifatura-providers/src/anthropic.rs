@@ -2,10 +2,10 @@
 //!
 //! Every request carries the whole conversation. With [`Anthropic::cache`] on, it marks three
 //! places with `cache_control`, within the API's limit of four: the last tool, the system
-//! prompt, and the last block before any system notes the conversation ends with. Tools and the system prompt rarely change,
-//! and the last mark moves forward each turn, so the next request reads the conversation
-//! so far from the cache. [`Usage::cache_read`] and [`Usage::cache_write`] report what the API
-//! read and wrote.
+//! prompt, and the last block before any system notes the conversation ends with. Tools and the
+//! system prompt rarely change, and the last mark moves forward each turn, so the next request
+//! reads the conversation so far from the cache. [`Usage::cache_read`] and
+//! [`Usage::cache_write`] report what the API read and wrote.
 //!
 //! [`ModelRequest::reasoning`] turns on adaptive thinking at that effort, with summarised
 //! reasoning streamed as [`StreamEvent::ReasoningDelta`]; `None` sends neither, and the model
@@ -374,11 +374,11 @@ impl Anthropic {
             }
         }
         if self.cache {
-            let notes = trailing_notes(&req.messages)
-                .iter()
-                .flat_map(|m| &m.content)
-                .filter(|c| matches!(c, Content::Text { text, .. } if !text.is_empty()));
-            mark_cache(&mut b, notes.count(), CacheTtl::marker(self.cache_ttl));
+            let mut notes = 0;
+            for m in trailing_notes(&req.messages) {
+                notes += user_blocks(m)?.len();
+            }
+            mark_cache(&mut b, notes, CacheTtl::marker(self.cache_ttl));
         }
         Ok(b)
     }

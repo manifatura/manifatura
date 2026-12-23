@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::acc::{Acc, Block};
-use crate::cache::trailing_notes;
+use crate::cache::{CacheMarkers, trailing_notes};
 use crate::http::{self, SendError};
 use crate::sse::{self, ReadEnd};
 
@@ -52,7 +52,7 @@ pub struct Responses {
     credentials: Option<Arc<dyn Credentials>>,
     namespace: Option<(String, String)>,
     max_output_tokens: bool,
-    cache_breakpoints: bool,
+    cache_breakpoints: CacheMarkers,
     reasoning_summary: Option<ReasoningSummary>,
     headers: Vec<(String, String)>,
     http: http::Http,
@@ -100,7 +100,7 @@ impl Responses {
             credentials: None,
             namespace: None,
             max_output_tokens: true,
-            cache_breakpoints: false,
+            cache_breakpoints: CacheMarkers::None,
             reasoning_summary: None,
             headers: Vec::new(),
             http: http::Http::default(),
@@ -131,15 +131,22 @@ impl Responses {
         self
     }
 
-    /// Marks where the lasting part of the conversation ends (`prompt_cache_breakpoint`) in a
-    /// request that ends with system notes. Off by default: GPT-5.6 and later take it, and
-    /// earlier models refuse the request.
+    /// Which models' requests mark where the lasting part of the conversation ends
+    /// (`prompt_cache_breakpoint`), when they end with system notes. None by default: GPT-5.6
+    /// and later take the mark, and earlier models refuse the request.
     ///
     /// Those models cache a request up to its last user message or tool result, and a note goes
-    /// as a user message. Without the mark, a note that a hook adds to the end of every request
-    /// keeps the next one from reading anything after the instructions from the cache.
-    pub fn cache_breakpoints(mut self, on: bool) -> Self {
-        self.cache_breakpoints = on;
+    /// as a user message. Without the mark, a note that is in one request and not in the next
+    /// keeps the next one from reading the conversation from the cache.
+    ///
+    /// ```
+    /// use manifatura_providers::{CacheMarkers, Responses};
+    ///
+    /// let provider = Responses::new("https://api.openai.com/v1")
+    ///     .cache_breakpoints(CacheMarkers::ForModels(vec!["gpt-5.6".into(), "gpt-6".into()]));
+    /// ```
+    pub fn cache_breakpoints(mut self, models: CacheMarkers) -> Self {
+        self.cache_breakpoints = models;
         self
     }
 
@@ -256,7 +263,7 @@ impl Responses {
         for m in lasting {
             replay.push(&mut input, m)?;
         }
-        if self.cache_breakpoints && !notes.is_empty() {
+        if self.cache_breakpoints.applies(&req.model) && !notes.is_empty() {
             mark_cache(&mut input);
         }
         for m in notes {
@@ -336,7 +343,7 @@ impl Responses {
     }
 }
 
-/// Marks the last user text or tool result as the end of a prompt to cache.
+/// Marks the last user content or tool result as the end of a prompt to cache.
 fn mark_cache(input: &mut [Value]) {
     let part = input.iter_mut().rev().find_map(|item| {
         let output = item["type"]
@@ -349,7 +356,9 @@ fn mark_cache(input: &mut [Value]) {
         }
         let content = item.get_mut(if output { "output" } else { "content" })?;
         let last = content.as_array_mut()?.last_mut()?;
-        (last["type"] == "input_text").then_some(last)
+        let takes_it = ["input_text", "input_image", "input_file"];
+        let kind = last["type"].as_str()?;
+        takes_it.contains(&kind).then_some(last)
     });
     if let Some(part) = part {
         part["prompt_cache_breakpoint"] = json!({ "mode": "explicit" });
@@ -815,7 +824,7 @@ mod tests {
     #[test]
     fn a_breakpoint_goes_before_the_notes_at_the_end() {
         let mark = json!({ "mode": "explicit" });
-        let on = Responses::new("http://x").cache_breakpoints(true);
+        let on = Responses::new("http://x").cache_breakpoints(CacheMarkers::All);
         // Without notes at the end, the API's own breakpoint is in the right place.
         let plain = on.body(&req()).unwrap();
         assert_eq!(plain, Responses::new("http://x").body(&req()).unwrap());
@@ -843,6 +852,23 @@ mod tests {
         noted.messages.drain(1..3);
         let b = on.body(&noted).unwrap();
         assert_eq!(b["input"][0]["content"][0]["prompt_cache_breakpoint"], mark);
+        // An image takes the mark as text does.
+        let mut image = noted.clone();
+        image.messages[0]
+            .content
+            .push(Content::image("image/png", "AAAA"));
+        let b = on.body(&image).unwrap();
+        assert_eq!(b["input"][0]["content"][1]["prompt_cache_breakpoint"], mark);
+        // Only the models named get it.
+        let some = |prefix: &str| {
+            Responses::new("http://x")
+                .cache_breakpoints(CacheMarkers::ForModels(vec![prefix.into()]))
+                .body(&noted)
+                .unwrap()
+                .to_string()
+                .contains("prompt_cache_breakpoint")
+        };
+        assert!(some(&noted.model) && !some("another"));
         // Notes alone have nothing before them to mark.
         noted.messages.remove(0);
         let b = on.body(&noted).unwrap();

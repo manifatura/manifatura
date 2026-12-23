@@ -52,7 +52,7 @@ use serde::Deserialize;
 
 #[cfg(feature = "anthropic")]
 pub use anthropic::Anthropic;
-pub use cache::CacheTtl;
+pub use cache::{CacheMarkers, CacheTtl};
 #[cfg(feature = "openai")]
 pub use compat::Compat;
 #[cfg(feature = "openai")]
