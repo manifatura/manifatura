@@ -81,6 +81,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 - Added `continue_cut_off(message)`: keeps a turn going, with `message` as a continuation, when the model's reply was cut off at the output limit with no tool calls.
 - Added `generate` (`generate_text`, `generate_json`, `generate_object<T>`, `Generated<T>`, `GenerateError`) for single-shot, non-loop structured generation on any `Provider`.
 - Added `command`: programs as hooks, in the Agent Plugins portable hooks contract (§7.3). `CommandHook::new(event, argv, limits, on_failure)` on `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` or `Stop`; `CommandHooks::new(commands, env, profile)` and `hooks()`. Limits and failure handling are required; programs run through an env; `CommandHook::digest` for keeping trust.
+- `task::budget` records its step notes in the child's session instead of adding each to one request. A note gone from the next request changed the history before the model's reasoning, which Claude Opus 5.6, Sonnet 5.6 and Fable 5.2 refuse by Anthropic's docs, so on them the request for a child's report would fail.
 
 ### manifatura-mcp
 

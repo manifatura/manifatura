@@ -51,9 +51,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use manifatura_core::{
-    Abort, Agent, Effort, Error, Event, Hooks, Message, Role, Session, SessionId, SessionStatus,
-    Tool, ToolChoice, ToolCx, ToolHandler, ToolOutcome, ToolResult, ToolSpec, TurnOutcome, hook,
-    new_id,
+    Abort, Agent, Effort, Error, Event, Hooks, Role, Session, SessionId, SessionStatus, Tool,
+    ToolChoice, ToolCx, ToolHandler, ToolOutcome, ToolResult, ToolSpec, TurnOutcome, hook, new_id,
 };
 use serde_json::{Value, json};
 
@@ -568,8 +567,9 @@ const LAST_STEP: &str = "This is your last step, and tools are off for it. Write
 
 /// A step limit for a child that ends with a report: at most `n` model calls per turn
 /// ([`MaxSteps`](crate::MaxSteps)). From halfway, each request tells the model which step it is
-/// on, and the last one is a reply with tools off. Only that request carries the note; the
-/// session keeps none.
+/// on, and the last one is a reply with tools off. The child's session keeps these notes, so its
+/// history only grows at the end, as prompt caches and models that tie their reasoning to the
+/// messages before it need.
 ///
 /// ```
 /// use manifatura_kit::task::{Subagent, budget};
@@ -581,16 +581,18 @@ pub fn budget(n: usize) -> Hooks {
     let n = steps.limit();
     let counting = steps.hooks();
     let at_request = steps.clone();
+    // Recorded, not added to one request: a message that is gone from the next request changes
+    // what came before the model's reasoning, and newer models refuse or drop it then.
     let warn = Hooks::new()
-        .on(move |mut e: hook::Context, cx| {
+        .on(move |e: hook::Step, cx| {
             let step = steps.count(cx.session_id());
             async move {
-                if step >= n {
-                    e.messages.push(Message::system_note(LAST_STEP));
-                } else if step * 2 > n {
-                    e.messages.push(Message::system_note(format!(
+                if step == n {
+                    cx.note(LAST_STEP);
+                } else if step < n && step * 2 > n {
+                    cx.note(format!(
                         "Step {step} of {n}. Keep the last step for your reply."
-                    )));
+                    ));
                 }
                 e
             }
