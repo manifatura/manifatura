@@ -6,6 +6,9 @@
 //! `session_id` and `conversation_id` headers, which a ChatGPT sign-in routes its prompt cache
 //! by. Without them, that route gives each call a cache of its own and nothing is reused.
 //!
+//! The system prompt goes as a `developer` message at the start of the input, where every model
+//! caches it.
+//!
 //! The bearer token comes from [`Credentials`], so a sign-in that refreshes its tokens (such as
 //! `manifatura-auth`) plugs in without this crate knowing how it signs in.
 //!
@@ -270,9 +273,17 @@ impl Responses {
             replay.push(&mut input, m)?;
         }
         let first = input.first().cloned();
+        if !req.system.is_empty() {
+            // Not `instructions`: from GPT-6.2 on, the API puts those after the conversation and
+            // never caches them.
+            let system = json!([{ "type": "input_text", "text": req.system }]);
+            input.insert(
+                0,
+                json!({ "type": "message", "role": "developer", "content": system }),
+            );
+        }
         let mut b = json!({
             "model": req.model,
-            "instructions": req.system,
             "input": input,
             "store": false,
             "stream": true,
@@ -834,31 +845,31 @@ mod tests {
         noted.messages.push(Message::system_note("the place"));
         let b = on.body(&noted).unwrap();
         assert_eq!(
-            b["input"][4]["output"],
+            b["input"][5]["output"],
             json!([{ "type": "input_text", "text": "x", "prompt_cache_breakpoint": mark }])
         );
         assert_eq!(b.to_string().matches("prompt_cache_breakpoint").count(), 1);
         let off = Responses::new("http://x").body(&noted).unwrap();
-        assert_eq!(off["input"][4]["output"], "x");
+        assert_eq!(off["input"][5]["output"], "x");
 
         // A reply without a result yet can't be marked: the text before it is.
         noted.messages.remove(3);
         let b = on.body(&noted).unwrap();
-        assert_eq!(b["input"][1]["content"][0]["prompt_cache_breakpoint"], mark);
-        assert_eq!(b["input"][2], off["input"][2]);
+        assert_eq!(b["input"][2]["content"][0]["prompt_cache_breakpoint"], mark);
         assert_eq!(b["input"][3], off["input"][3]);
+        assert_eq!(b["input"][4], off["input"][4]);
 
         // After the first prompt, the prompt's text is marked.
         noted.messages.drain(1..3);
         let b = on.body(&noted).unwrap();
-        assert_eq!(b["input"][0]["content"][0]["prompt_cache_breakpoint"], mark);
+        assert_eq!(b["input"][1]["content"][0]["prompt_cache_breakpoint"], mark);
         // An image takes the mark as text does.
         let mut image = noted.clone();
         image.messages[0]
             .content
             .push(Content::image("image/png", "AAAA"));
         let b = on.body(&image).unwrap();
-        assert_eq!(b["input"][0]["content"][1]["prompt_cache_breakpoint"], mark);
+        assert_eq!(b["input"][1]["content"][1]["prompt_cache_breakpoint"], mark);
         // Only the models named get it.
         let some = |prefix: &str| {
             Responses::new("http://x")
@@ -880,10 +891,19 @@ mod tests {
         let b = Responses::new("http://x").body(&req()).unwrap();
         assert_eq!(b["store"], false);
         assert_eq!(b["stream"], true);
-        assert_eq!(b["instructions"], "sys");
         assert_eq!(b["max_output_tokens"], 100);
         assert_eq!(b["tools"][0]["type"], "function");
-        let input = b["input"].as_array().unwrap();
+        let [system, input @ ..] = b["input"].as_array().unwrap().as_slice() else {
+            panic!("no input")
+        };
+        let text = json!([{ "type": "input_text", "text": "sys" }]);
+        assert_eq!(
+            system,
+            &json!({ "type": "message", "role": "developer", "content": text })
+        );
+        assert!(b.get("instructions").is_none());
+        let none = Responses::new("http://x").body(&req().system("")).unwrap();
+        assert_eq!(none["input"].as_array().unwrap(), input);
         assert_eq!(input[0]["role"], "user");
         assert_eq!(input[1]["role"], "user", "system notes go as user text");
         assert_eq!(input[2]["type"], "reasoning");
@@ -937,7 +957,7 @@ mod tests {
         assert_eq!(b["tools"][0]["type"], "namespace");
         assert_eq!(b["tools"][0]["name"], "ws");
         assert_eq!(b["tools"][0]["tools"][0]["name"], "read");
-        assert_eq!(b["input"][3]["namespace"], "ws");
+        assert_eq!(b["input"][4]["namespace"], "ws");
     }
 
     #[test]
