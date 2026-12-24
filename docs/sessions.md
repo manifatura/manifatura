@@ -201,6 +201,8 @@ snapshots.restore(env, &tree).await?;
 snapshots.restore(env, &now).await?;
 ```
 
+`Snapshots::read(env, &tree, path)` gives a file as a snapshot has it, to show what changed inside it.
+
 Two apps with sessions in one checkout can share a snapshot repository. A snapshot that finds the other's git using the repository's index waits for it, for up to a few seconds, then fails saying so; a restore uses an index of its own. Neither keeps another app from writing the files while a restore puts them back.
 
  Snapshots run `git` through the env; for a repository in a directory a sandbox keeps commands from writing to, use `Snapshots::unsandboxed(true)` on an env that allows it.
