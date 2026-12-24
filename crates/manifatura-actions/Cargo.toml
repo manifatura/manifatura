@@ -19,7 +19,8 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 
 [dev-dependencies]
-manifatura-testing = { workspace = true, features = ["actions"] }
+# Path-only, so packaging drops it: manifatura-testing depends on actions.
+manifatura-testing = { path = "../manifatura-testing", features = ["actions"] }
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 
 [package.metadata.docs.rs]
