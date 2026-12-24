@@ -32,26 +32,19 @@ use super::text::{markdown, markdown_text, plain, plain_text};
 pub(crate) use super::theme::{accent, dim};
 use super::theme::{bright, text, theme};
 
-/// Leave commentary in the flow of work. Only the first answer after tools gets
-/// a rule, with no selectable text. The answer already has a leading blank row.
-pub(super) fn separate_answer(rows: &mut Vec<Row>, previous: &[Item], width: usize) {
-    for item in previous.iter().rev() {
-        match item {
-            Item::User(_) | Item::Answer { .. } | Item::Facts(_) => break,
-            Item::Tool(_) | Item::Explored(_) => {
-                let rule = Row {
-                    line: Line::styled(
-                        format!("  {}", "─".repeat(width.saturating_sub(3))),
-                        Style::new().fg(theme().rule),
-                    ),
-                    ..Row::default()
-                };
-                rows.splice(0..0, [Row::default(), rule]);
-                break;
-            }
-            _ => {}
-        }
-    }
+/// The user band has its own padding. Give a new reply after work another
+/// clear row, both while streaming and when replaying the conversation.
+pub(super) fn reply_gap(previous: &[Item]) -> bool {
+    matches!(
+        previous.last(),
+        Some(
+            Item::Tool(_)
+                | Item::Explored(_)
+                | Item::Update { .. }
+                | Item::Reasoning { .. }
+                | Item::Notice(..)
+        )
+    )
 }
 
 /// A finished piece of the transcript.
@@ -958,10 +951,34 @@ impl Item {
         self.rows(width).into_iter().map(|row| row.line).collect()
     }
 
+    /// Completed summaries can sit together without joining their selection targets.
+    pub(super) fn summary(&self) -> bool {
+        match self {
+            Self::Explored(calls) => calls
+                .first()
+                .is_some_and(|c| c.verbosity == Verbosity::Normal),
+            Self::Tool(tool) => {
+                tool.verbosity == Verbosity::Normal
+                    && !tool.is_error
+                    && !tool.subagent
+                    && tool.name != "update_plan"
+                    && tool.command_started.is_none()
+                    && (!ToolKind::of(&tool.name).command() || tool.quiet_command())
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn rows_after(&self, previous: &[Item], width: usize) -> Vec<Row> {
         let mut rows = self.rows(width);
-        if matches!(self, Self::Answer { opens: true, .. }) {
-            separate_answer(&mut rows, previous, width);
+        if self.summary() && previous.last().is_some_and(Item::summary) {
+            rows.remove(0);
+        } else if matches!(
+            self,
+            Self::Answer { opens: true, .. } | Self::Update { opens: true, .. }
+        ) && reply_gap(previous)
+        {
+            rows.insert(0, Row::default());
         }
         rows
     }
@@ -2229,8 +2246,8 @@ impl View {
         }
     }
 
-    pub(super) fn starts_answer(&self) -> bool {
-        !self.update && !self.opened && !self.streaming[self.streamed..].trim().is_empty()
+    pub(super) fn starts_reply(&self) -> bool {
+        !self.opened && !self.streaming[self.streamed..].trim().is_empty()
     }
 
     /// A continuing reply already includes its paragraph separator in the live rows.

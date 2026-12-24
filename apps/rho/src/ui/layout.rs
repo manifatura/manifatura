@@ -650,8 +650,8 @@ impl App {
         }
         if !lines.is_empty() && !view.continues_reply() {
             lines.insert(0, Row::default());
-            if view.starts_answer() {
-                super::view::separate_answer(&mut lines, previous, width);
+            if view.starts_reply() && super::view::reply_gap(previous) {
+                lines.insert(0, Row::default());
             }
         }
         lines

@@ -110,6 +110,11 @@ impl Block {
         if let Some(gap) = self.head.get_mut(1) {
             gap.content = " ".into();
         }
+        if self.status == Status::Done {
+            for span in &mut self.head {
+                span.style = span.style.patch(dim());
+            }
+        }
         let used: usize = self.head.iter().map(Span::width).sum();
         if !self.facts.is_empty()
             && (self.status != Status::Running || used + 2 + self.facts.width() <= room)

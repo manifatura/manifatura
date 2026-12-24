@@ -97,6 +97,8 @@ impl Transcript {
                 self.items[at] = item;
                 if at < self.starts.len() {
                     self.redraw(at);
+                    // A completed command may join the next group of summaries.
+                    self.redraw(at + 1);
                 }
                 continue;
             }
@@ -173,9 +175,13 @@ impl Transcript {
         let item = &self.items[i];
         let mut rows = match self.opened.contains(&i) {
             true => item.open_rows(width),
+            false if item.summary() && i > 0 && self.opened.contains(&(i - 1)) => item.rows(width),
             false => item.rows_after(&self.items[..i], width),
         };
-        if self.selected.is_some() && self.selected == self.block_owners[i] && !item.is_patch() {
+        if self.selected.is_some()
+            && self.selected == self.block_owners[i]
+            && (!item.is_patch() || rows.iter().any(|row| row.fold))
+        {
             let theme = super::theme::theme();
             for row in &mut rows {
                 super::block::highlight(&mut row.line, theme);
@@ -306,6 +312,9 @@ impl Transcript {
             self.opened.insert(i);
         }
         self.redraw(i);
+        if self.items[i].summary() {
+            self.redraw(i + 1);
+        }
     }
 
     pub(super) fn hide_mouse_target(&mut self) {
@@ -387,7 +396,10 @@ impl Transcript {
             return;
         };
         // Only what a click opens or closes lights up under the pointer.
-        if self.selected == Some(i) || self.items[i].is_patch() || !self.folds(i) {
+        if self.selected == Some(i)
+            || (self.items[i].is_patch() && self.opened.contains(&i))
+            || !self.folds(i)
+        {
             return;
         }
         for (offset, row) in self.visible.iter().enumerate() {
@@ -652,7 +664,6 @@ mod tests {
         });
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         term.draw(|f| app.draw_screen(f)).unwrap();
-        let baseline = term.backend().buffer().clone();
         let patch = app
             .transcript
             .items
@@ -660,6 +671,12 @@ mod tests {
             .position(Item::is_patch)
             .unwrap();
         let y = app.transcript.starts[patch] as u16 + 1;
+        assert!(app.transcript.folds(patch));
+        app.transcript.press(2, y);
+        app.transcript.release(2, y);
+        term.draw(|f| app.draw_screen(f)).unwrap();
+        assert!(term.backend().to_string().contains("+ new"));
+        let baseline = term.backend().buffer().clone();
         app.input(Input::Mouse(MouseEvent {
             kind: MouseEventKind::Moved,
             column: 2,
@@ -1373,7 +1390,7 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_activity_items_keep_one_blank_row_between_them() {
+    fn consecutive_summaries_group_around_visible_failures() {
         let mut view = View::new();
         let mut transcript = Transcript::default();
         for (id, code) in [("one", 0), ("two", 0), ("three", 1), ("four", 0)] {
@@ -1429,17 +1446,14 @@ mod tests {
             [
                 "",
                 "◦ Ran one",
-                "",
                 "◦ Ran two",
                 "",
                 "✗ Ran three exit 1",
                 "log",
                 "",
                 "◦ Ran four",
-                "",
                 "◦ Explored 1 search",
                 "",
-                &"─".repeat(77),
                 "",
                 "ρ Done."
             ]
@@ -1452,20 +1466,25 @@ mod tests {
                 .iter()
                 .any(|line| line.to_string().contains("log"))
         );
-        let preview = &transcript.rows[6];
+        let preview = &transcript.rows[5];
         assert_eq!(row::copy([(preview, preview.text.clone())]), "log");
-        assert_eq!(transcript.rows[5].line.spans[0].style.fg, Some(theme.error));
-        assert_eq!(transcript.rows[6].line.spans[2].style.fg, Some(theme.text));
+        assert_eq!(transcript.rows[4].line.spans[0].style.fg, Some(theme.error));
+        assert_eq!(transcript.rows[5].line.spans[2].style.fg, Some(theme.text));
+        let compact = transcript.rows.clone();
+        transcript.toggle_block(0);
+        assert_eq!(transcript.rows[transcript.starts[1]], Row::default());
+        transcript.toggle_block(0);
+        assert_eq!(transcript.rows, compact);
         transcript.selected = Some(1);
         transcript.redraw(1);
         assert_eq!(
-            transcript.rows[3].line.spans[0].style.bg,
+            transcript.rows[2].line.spans[0].style.bg,
             Some(theme.select)
         );
     }
 
     #[test]
-    fn answer_rule_survives_streaming_and_stays_out_of_copy() {
+    fn reply_spacing_survives_streaming_and_selection() {
         let mut view = View::new();
         let plan =
             view_plan(&serde_json::json!({"plan":[{"step":"Explain","status":"completed"}]}));
@@ -1484,7 +1503,7 @@ mod tests {
         let answer = Item::answer("Done.");
         assert_eq!(live, answer.rows_after(&history, 32));
         assert!(live[1].text.is_empty());
-        assert_eq!(live[1].to_string().trim(), "─".repeat(29));
+        assert_eq!(live[..2], [Row::default(), Row::default()]);
         assert_eq!(
             answer.rows_after(&[Item::User("Hi".into())], 32),
             answer.rows(32)
