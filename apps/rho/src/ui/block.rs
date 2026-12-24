@@ -104,7 +104,7 @@ impl Block {
     }
 
     /// Normal tools sit one level below the conversation. Leave room for the target
-    /// before adding secondary facts. A failed exit is always worth showing.
+    /// for a running timer only if it fits without reflowing the header.
     fn activity_rows(mut self, width: usize) -> Vec<Row> {
         let room = inner(width).saturating_sub(INSET);
         if let Some(gap) = self.head.get_mut(1) {
@@ -112,7 +112,7 @@ impl Block {
         }
         let used: usize = self.head.iter().map(Span::width).sum();
         if !self.facts.is_empty()
-            && (self.status == Status::Failed || used + 2 + self.facts.width() <= room)
+            && (self.status != Status::Running || used + 2 + self.facts.width() <= room)
         {
             self.head
                 .push(Span::styled(format!("  {}", self.facts), dim()));
@@ -131,11 +131,7 @@ impl Block {
             rows.push(Row::marked(marker, self.fill, text, width));
         }
         for text in self.body {
-            rows.push(if self.edge.is_some() {
-                Row::edged(self.edge, self.fill, text, width)
-            } else {
-                Row::marked(Span::raw("   "), self.fill, text, width)
-            });
+            rows.push(Row::marked(Span::raw("   "), self.fill, text, width));
         }
         rows
     }

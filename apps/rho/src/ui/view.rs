@@ -241,13 +241,7 @@ impl ToolOutput {
             if !out.is_empty() {
                 out.push(Row::default());
             }
-            let mut block = file.block(width, theme(), self.is_error);
-            if !self.is_error && self.verbosity == Verbosity::Normal {
-                block = block.activity("Edited");
-            } else if files.len() == 1 && !self.is_error {
-                block.status = Status::Done;
-            }
-            out.extend(block.rows(width));
+            out.extend(file.block(width, theme(), self.is_error).rows(width));
         }
         out
     }
@@ -2585,13 +2579,13 @@ mod tests {
             [
                 "",
                 "◦ Edited src/a.rs +1 −1",
-                "▎",
-                "▎ - old();",
-                "▎ + new();",
+                "",
+                "- old();",
+                "+ new();",
                 "",
                 "◦ Edited b.md +1 −0",
-                "▎",
-                "▎ + # B",
+                "",
+                "+ # B",
             ]
         );
     }
@@ -2802,7 +2796,7 @@ mod tests {
             duration_ms: 0,
         });
         let live = squash(&view.take_committed()[0].lines(80));
-        assert_eq!(live.iter().any(|row| row == "▎ 42 preserved"), !is_error);
+        assert_eq!(live.iter().any(|row| row == "42 preserved"), !is_error);
         let expected_changes = if is_error {
             BTreeMap::new()
         } else {
@@ -2864,19 +2858,19 @@ mod tests {
             squash(&rows),
             [
                 "◦ Edited a +5 −2",
-                "▎",
-                "▎ - 古 + new",
-                "▎ + extra",
-                "▎ context context",
-                "▎ - old",
-                "▎",
-                "▎ + one",
-                "▎ + two",
-                "▎ + three",
+                "",
+                "- 古 + new",
+                "+ extra",
+                "context context",
+                "- old",
+                "",
+                "+ one",
+                "+ two",
+                "+ three",
                 "",
                 "◦ Edited b +1 −0",
-                "▎",
-                "▎ + last",
+                "",
+                "+ last",
             ]
         );
         assert_eq!(rows[2].width(), 159);
@@ -2895,7 +2889,7 @@ mod tests {
             }
         }
         let narrow = squash(&narrow);
-        assert!(narrow.iter().any(|s| s == "▎ + three"));
+        assert!(narrow.iter().any(|s| s == "+ three"));
         assert!(
             !narrow
                 .iter()

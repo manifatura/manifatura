@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 use syntect::{easy::HighlightLines, parsing::SyntaxSet};
 use unicode_width::UnicodeWidthStr;
 
-use super::{Block, block, clip};
+use super::{Block, Status, block, clip};
 use crate::ui::theme::{SYNTAX_THEMES, Theme};
 
 const SPLIT_WIDTH: usize = 156;
@@ -216,7 +216,7 @@ impl FileEdit {
                 },
             );
             let mut row = |old: Option<&String>, new: Option<&String>| {
-                let mut spans = vec![Span::raw(" ".repeat(inset))];
+                let mut spans = Vec::new();
                 if split {
                     spans.extend(left.line(old.map(String::as_str)));
                     spans.push(Span::raw("  "));
@@ -257,12 +257,15 @@ impl FileEdit {
                 }
             }
         }
+        let verb = if failed { "Attempted" } else { "Edited" };
         Block::new(
-            if failed { "Attempted" } else { "Patched" },
+            verb,
             theme.dim.unwrap_or(theme.text),
             vec![Span::raw(label)],
         )
-        .fill(theme.block)
+        .activity(verb)
+        .status(if failed { Status::Failed } else { Status::Done })
+        .fill(theme.answer)
         .facts(format!("+{added} −{removed}"))
         .body(body)
     }
@@ -338,9 +341,9 @@ mod tests {
                         .join(" ")
                 };
                 if width == 160 {
-                    assert_eq!(text(6), "▎ 24 + paint(tint);");
-                    assert_eq!(text(7), "▎ 24 } 25 }");
-                    assert_eq!(buffer[(8, 6)].bg, theme.block);
+                    assert_eq!(text(6), "24 + paint(tint);");
+                    assert_eq!(text(7), "24 } 25 }");
+                    assert_eq!(buffer[(8, 6)].bg, theme.answer);
                     assert_eq!(buffer[(150, 6)].bg, theme.added);
                     if name == "terminal" {
                         use ratatui::style::Color;
@@ -378,8 +381,8 @@ mod tests {
                         );
                     }
                 } else {
-                    assert_eq!(text(5), "▎ 23 - let tint = theme.error;");
-                    assert_eq!(text(8), "▎ 25 }");
+                    assert_eq!(text(5), "23 - let tint = theme.error;");
+                    assert_eq!(text(8), "25 }");
                 }
             }
         }
