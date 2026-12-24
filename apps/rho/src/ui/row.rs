@@ -98,16 +98,23 @@ impl From<Line<'static>> for Row {
 impl Row {
     /// `text` with an edge (`None` leaves its column blank) and the fill behind it to `width` columns.
     pub(crate) fn edged(edge: Option<Color>, fill: Color, text: Text, width: usize) -> Self {
+        let marker = match edge {
+            Some(edge) => Span::styled("▎", Style::new().fg(edge)),
+            None => Span::raw(" "),
+        };
+        Self::marked(marker, fill, text, width)
+    }
+
+    /// The gutter and its gap stay outside the selectable text, including on nested rows.
+    pub(super) fn marked(marker: Span<'static>, fill: Color, text: Text, width: usize) -> Self {
         let base = Style::new().bg(fill).patch(text.line.style);
+        let inset = marker.width() + 1;
         let mut spans = vec![
-            match edge {
-                Some(edge) => Span::styled("▎", Style::new().fg(edge).bg(fill)),
-                None => Span::styled(" ", Style::new().bg(fill)),
-            },
+            marker.patch_style(Style::new().bg(fill)),
             Span::styled(" ", Style::new().bg(fill)),
         ];
         let content = text.line.width();
-        let used = INSET + content;
+        let used = inset + content;
         spans.extend(
             text.line
                 .spans
@@ -119,7 +126,7 @@ impl Row {
         }
         Self {
             line: Line::from(spans),
-            text: INSET + text.lead.min(content)..used,
+            text: inset + text.lead.min(content)..used,
             ends: text.ends,
             fold: false,
         }
@@ -184,6 +191,14 @@ pub(crate) fn graphemes<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_markers_are_outside_the_copied_range() {
+        let row = Row::marked(Span::raw("  ◦"), Color::Reset, Line::raw("Read").into(), 20);
+        assert_eq!(row.text, 4..8);
+        assert_eq!(row.line.width(), 20);
+        assert_eq!(copy([(&row, row.text.clone())]), "Read");
+    }
 
     #[test]
     fn an_edged_row_keeps_its_text_apart_from_its_chrome() {

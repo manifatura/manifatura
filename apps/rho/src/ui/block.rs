@@ -172,15 +172,17 @@ impl Block {
                 head.push(Span::raw(" ".repeat(inner - used - right_width)));
                 head.extend(right);
             }
-            let mut row = Row::edged(edge, self.fill, Line::from(head).into(), width);
-            if self.activity {
-                row.line.spans[0] = if self.status == Status::Running {
-                    Span::styled(pulse(0), super::theme::accent().bg(self.fill))
+            let head = Line::from(head).into();
+            out.push(if self.activity {
+                let marker = if self.status == Status::Running {
+                    Span::styled(pulse(0), accent())
                 } else {
-                    Span::styled("•", dim().bg(self.fill))
+                    Span::styled("•", dim())
                 };
-            }
-            out.push(row);
+                Row::marked(marker, self.fill, head, width)
+            } else {
+                Row::edged(edge, self.fill, head, width)
+            });
         }
         for text in self.body {
             out.push(Row::edged(edge, self.fill, text, width));
@@ -201,9 +203,7 @@ pub(crate) fn row(edge: Color, fill: Color, content: Line<'static>, width: usize
 
 /// Select the block's ordinary surface, preserving component fills such as diff markers.
 pub(super) fn highlight(row: &mut Line<'_>, theme: Theme) {
-    let Some(edge) = row.spans.first_mut().filter(|span| {
-        matches!(span.content.as_ref(), "▎" | "•" | "◦" | " ") && span.style.bg.is_some()
-    }) else {
+    let Some(edge) = row.spans.first_mut().filter(|span| span.style.bg.is_some()) else {
         return;
     };
     let fill = edge.style.bg;
