@@ -94,10 +94,7 @@ impl Transcript {
             if let Some(id) = item.command_id()
                 && let Some(at) = self.items.iter().rposition(|i| i.command_id() == Some(id))
             {
-                self.items[at] = item;
-                if at < self.starts.len() {
-                    self.redraw(at);
-                }
+                self.replace(at, item);
                 continue;
             }
             // A turn keeps one plan block: a later plan replaces it where it is.
@@ -111,10 +108,7 @@ impl Transcript {
                     .rev()
                     .find(|&i| self.items[i].is_plan())
                 {
-                    self.items[at] = item;
-                    if at < self.starts.len() && self.width > 0 {
-                        self.redraw(at);
-                    }
+                    self.replace(at, item);
                     continue;
                 }
             }
@@ -168,13 +162,24 @@ impl Transcript {
         }
     }
 
+    /// An in-place command or plan update can change verbosity mid-turn.
+    /// Rebuild the next tool too if its separator changed.
+    fn replace(&mut self, at: usize, item: Item) {
+        let previous = std::mem::replace(&mut self.items[at], item);
+        self.redraw(at);
+        if let Some(next) = self.items.get(at + 1)
+            && next.joins_previous_tool(Some(&previous))
+                != next.joins_previous_tool(Some(&self.items[at]))
+        {
+            self.redraw(at + 1);
+        }
+    }
+
     /// Item `i`'s rows: opened or not, and lit when it is the one selected.
     fn render(&self, i: usize, width: usize) -> Vec<Row> {
         let item = &self.items[i];
-        let mut rows = match self.opened.contains(&i) {
-            true => item.open_rows(width),
-            false => item.rows(width),
-        };
+        let mut rows =
+            item.transcript_rows(self.items[..i].last(), width, self.opened.contains(&i));
         if self.selected.is_some() && self.selected == self.block_owners[i] && !item.is_patch() {
             let theme = super::theme::theme();
             for row in &mut rows {
@@ -507,9 +512,17 @@ impl Transcript {
             .take(height)
             .cloned()
             .collect::<Vec<_>>();
-        let first = self.starts.partition_point(|start| start + 1 < top);
-        for (i, start) in self.starts.iter().enumerate().skip(first) {
-            let Some(row) = visible.get_mut(start + 1 - top) else {
+        // Only the first tool in a run has a separator before its heading.
+        let first = self
+            .starts
+            .partition_point(|&start| start < top.saturating_sub(1));
+        for (i, &start) in self.starts.iter().enumerate().skip(first) {
+            let head =
+                start + usize::from(!self.items[i].joins_previous_tool(self.items[..i].last()));
+            if head < top {
+                continue;
+            }
+            let Some(row) = visible.get_mut(head - top) else {
                 break;
             };
             if !self.opened.contains(&i)
@@ -1200,6 +1213,63 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_running_commands_refresh_their_own_rows() {
+        let mut view = View::new();
+        let mut transcript = Transcript::default();
+        for id in ["one", "two", "three"] {
+            view.apply(&Event::ActionStarted {
+                turn: "t".into(),
+                call_id: id.into(),
+                name: "exec_command".into(),
+                input: serde_json::json!({"cmd":id}),
+            });
+            transcript.update(&mut view, 60);
+        }
+        let mut term = Terminal::new(TestBackend::new(64, 2)).unwrap();
+        term.draw(|f| transcript.draw(f, f.area(), 4, vec![]))
+            .unwrap();
+        assert_eq!(transcript.starts, [0, 2, 3]);
+        assert_eq!(transcript.visible.len(), 2);
+        for (row, cmd) in transcript.visible.iter().zip(["two", "three"]) {
+            assert!(row.to_string().starts_with(&format!("• Running  {cmd}")));
+        }
+    }
+
+    #[test]
+    fn switching_verbosity_restores_the_gap_before_the_next_running_command() {
+        let mut view = View::new();
+        let mut transcript = Transcript::default();
+        for id in ["one", "two"] {
+            view.apply(&Event::ActionStarted {
+                turn: "t".into(),
+                call_id: id.into(),
+                name: "exec_command".into(),
+                input: serde_json::json!({"cmd":id}),
+            });
+        }
+        transcript.update(&mut view, 60);
+        assert_eq!(transcript.starts, [0, 2]);
+        view.verbosity = crate::paths::Verbosity::Verbose;
+        let report = "Process exited with code 0\nOutput:\nok";
+        view.apply(&Event::ActionResult {
+            turn: "t".into(),
+            call_id: "one".into(),
+            name: "exec_command".into(),
+            outcome: Ok(crate::ui::tool_result(report, false)),
+            sent: crate::ui::tool_result(report, false),
+            duration_ms: 0,
+        });
+        transcript.update(&mut view, 60);
+        let next = transcript.starts[1];
+        assert_eq!(transcript.rows[next], Row::default());
+        assert!(
+            transcript.rows[next + 1]
+                .to_string()
+                .contains("Running  two")
+        );
+    }
+
+    #[test]
     fn foreground_command_finishes_in_its_start_row() {
         let mut view = View::new();
         let mut transcript = Transcript::default();
@@ -1296,7 +1366,7 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_activity_items_keep_one_blank_row_between_them() {
+    fn consecutive_tools_share_a_run_with_space_before_the_reply() {
         let mut view = View::new();
         let mut transcript = Transcript::default();
         for (id, code) in [("one", 0), ("two", 0), ("three", 1), ("four", 0)] {
@@ -1353,16 +1423,12 @@ mod tests {
                 "",
                 "• Ran one",
                 "└ log",
-                "",
                 "• Ran two",
                 "└ log",
-                "",
                 "▎ run three exit 1 ✗",
                 "▎ log",
-                "",
                 "• Ran four",
                 "└ log",
-                "",
                 "• Explored 1 search",
                 "└ Search needle 1 match",
                 "",
@@ -1372,12 +1438,12 @@ mod tests {
         let theme = crate::ui::theme::theme();
         let preview = &transcript.rows[2];
         assert_eq!(row::copy([(preview, preview.text.clone())]), "log");
-        assert_eq!(transcript.rows[7].line.spans[0].style.fg, Some(theme.error));
-        assert_eq!(transcript.rows[8].line.spans[2].style.fg, Some(theme.text));
+        assert_eq!(transcript.rows[5].line.spans[0].style.fg, Some(theme.error));
+        assert_eq!(transcript.rows[6].line.spans[2].style.fg, Some(theme.text));
         transcript.selected = Some(1);
         transcript.redraw(1);
         assert_eq!(
-            transcript.rows[4].line.spans[0].style.bg,
+            transcript.rows[3].line.spans[0].style.bg,
             Some(theme.select)
         );
     }

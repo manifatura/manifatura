@@ -837,6 +837,39 @@ impl Item {
         matches!(self, Item::Tool(tool) if tool.name == "apply_patch")
     }
 
+    /// Normal tool activity shares a run, even while a command is running or opened.
+    fn normal_tool(&self) -> bool {
+        match self {
+            Item::Tool(tool) => tool.verbosity == Verbosity::Normal,
+            Item::Explored(calls) => calls
+                .first()
+                .is_some_and(|c| c.verbosity == Verbosity::Normal),
+            _ => false,
+        }
+    }
+
+    pub(super) fn joins_previous_tool(&self, previous: Option<&Item>) -> bool {
+        self.normal_tool() && previous.is_some_and(Item::normal_tool)
+    }
+
+    pub(super) fn transcript_rows(
+        &self,
+        previous: Option<&Item>,
+        width: usize,
+        opened: bool,
+    ) -> Vec<Row> {
+        let mut rows = if opened {
+            self.open_rows(width)
+        } else {
+            self.rows(width)
+        };
+        if self.joins_previous_tool(previous) {
+            // Keep the separator before a group, but none between its tools.
+            rows.remove(0);
+        }
+        rows
+    }
+
     /// Whether Alt-↑↓ stops on it: a block, not an update, a notice or the rest of the answer.
     pub(crate) fn selectable(&self) -> bool {
         match self {
