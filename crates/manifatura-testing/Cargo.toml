@@ -1,7 +1,7 @@
 [package]
 name = "manifatura-testing"
 description = "Test helpers for manifatura: a scripted provider, a failing store, an in-memory env, and conformance checks for envs and stores."
-version.workspace = true
+version = "0.13.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

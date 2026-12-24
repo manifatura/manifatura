@@ -1,7 +1,7 @@
 [package]
 name = "manifatura-providers"
 description = "Model providers for manifatura: llama.cpp and other OpenAI-compatible servers, OpenAI's Responses API, and Anthropic's Messages API."
-version.workspace = true
+version = "0.13.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

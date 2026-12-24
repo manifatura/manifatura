@@ -1264,7 +1264,7 @@ dependencies = [
 
 [[package]]
 name = "manifatura-examples"
-version = "0.13.0"
+version = "0.0.0"
 dependencies = [
  "manifatura",
  "schemars 1.2.3",

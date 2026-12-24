@@ -1,8 +1,6 @@
 # Changelog
 
-All notable changes are recorded here. The project follows [Semantic Versioning](https://semver.org); before 1.0, a minor version may change the API.
-
-Each release lists its changes by crate, with breaking changes first under **Breaking**. New entries start from [`.github/release-notes.md`](.github/release-notes.md).
+Up to 0.13.0 every crate was released together, at one version, and this file holds those releases, by crate. From then on each crate has its own version, and its changes are in its own changelog: `crates/<name>/CHANGELOG.md`.
 
 
 ## 0.13.0
