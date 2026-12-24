@@ -686,8 +686,15 @@ impl App {
         let time = view.since.map_or_else(String::new, |since| {
             format!(" · {}s", since.elapsed().as_secs())
         });
+        let marker = if view.activity == Activity::Running
+            && view.verbosity == super::view::Verbosity::Normal
+        {
+            super::block::pulse(self.tick)
+        } else {
+            SPINNER[self.tick % SPINNER.len()]
+        };
         Line::from(vec![
-            Span::styled(format!("{} ", SPINNER[self.tick % SPINNER.len()]), accent()),
+            Span::styled(format!("{marker} "), accent()),
             Span::raw(clip(
                 &label,
                 width.saturating_sub(2 + Line::raw(&time).width()),

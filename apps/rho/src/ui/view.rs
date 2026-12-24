@@ -292,6 +292,10 @@ impl ToolOutput {
                 }
             }
             "exec_command" | "write_stdin" if verbose => body = self.full(inner),
+            "exec_command" if status == Status::Running => {
+                // The live heading refreshes on every tick. Wrap output only when opened.
+                more = usize::from(!self.output.is_empty());
+            }
             "exec_command" | "write_stdin" => {
                 if failed || self.is_error {
                     let mut tail = if self.exit_tail.is_empty() {
@@ -330,7 +334,9 @@ impl ToolOutput {
             .facts(facts)
             .status(status)
             .body(body);
-        let block = if self.quiet_command() {
+        let block = if !verbose && self.name == "exec_command" && status == Status::Running {
+            block.quiet().activity("Running")
+        } else if self.quiet_command() {
             let block = block.quiet();
             if verbose {
                 block
@@ -516,9 +522,9 @@ fn path_list(paths: &[&str], crossed: bool, room: usize) -> Vec<Span<'static>> {
 }
 
 /// A search's pattern, its runs of spaces made one, then where it looked.
-fn pattern_spans(pattern: &str, scope: &str) -> Vec<Span<'static>> {
+fn pattern_spans(pattern: &str, scope: &str, style: Style) -> Vec<Span<'static>> {
     let pattern = pattern.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out = vec![Span::styled(pattern, text())];
+    let mut out = vec![Span::styled(pattern, style)];
     if !scope.is_empty() {
         out.push(Span::styled(format!("  in {scope}"), dim()));
     }
@@ -571,6 +577,11 @@ fn explored(
         .is_some_and(|c| c.verbosity == Verbosity::Verbose);
     let compact = !verbose && !live;
     let inner = if compact { inner - 2 } else { inner };
+    let pattern_style = if compact {
+        text()
+    } else {
+        Style::new().fg(theme.code)
+    };
     let label = |name: &str| {
         if compact {
             Span::styled(ToolKind::of(name).title().unwrap_or("Lookup"), info())
@@ -637,7 +648,7 @@ fn explored(
         } else {
             look_row(
                 label(&first.name),
-                |_| pattern_spans(&first.summary, &first.scope),
+                |_| pattern_spans(&first.summary, &first.scope, pattern_style),
                 &count(&first.name, lines_of(first)),
                 inner,
             )
@@ -663,7 +674,7 @@ fn explored(
     for call in running {
         let target = match call.card.name.as_str() {
             "read" => path_spans(&call.card.summary, false),
-            _ => pattern_spans(&call.card.summary, &call.card.scope),
+            _ => pattern_spans(&call.card.summary, &call.card.scope, pattern_style),
         };
         body.push(look_row(label(&call.card.name), |_| target, "…", inner));
     }
@@ -815,11 +826,15 @@ impl Item {
         }
     }
 
-    /// Only the heading of an ongoing background command changes between events.
-    pub(super) fn timed_command_head(&self, width: usize) -> Option<Line<'static>> {
+    /// Only the heading of a running command changes between events.
+    pub(super) fn timed_command_head(&self, width: usize, tick: usize) -> Option<Line<'static>> {
         let Item::Tool(tool) = self else { return None };
         tool.command_started?;
-        tool.block(width).0.lines(width).into_iter().next()
+        let mut head = tool.block(width).0.lines(width).into_iter().next()?;
+        if tool.verbosity == Verbosity::Normal {
+            head.spans[0].content = block::pulse(tick).into();
+        }
+        Some(head)
     }
     /// Whether it is a plan's block, which a later one in the same turn replaces.
     pub(crate) fn is_plan(&self) -> bool {
@@ -2456,7 +2471,7 @@ mod tests {
         let lines = finished("exec_command", input, report);
         assert_eq!(
             lines[1..],
-            ["▎ run npm run dev (outside the sandbox) task 3 · background · 0s ⠋"]
+            ["◦ Running npm run dev (outside the sandbox) task 3 · background · 0s"]
         );
         let lines = finished(
             "write_stdin",

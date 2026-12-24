@@ -30,6 +30,11 @@ impl Status {
     }
 }
 
+/// Alternate filled and hollow dots without moving the action label.
+pub(super) fn pulse(tick: usize) -> &'static str {
+    if tick % 8 < 4 { "◦" } else { "•" }
+}
+
 /// One block, before it is laid out at a width.
 pub(crate) struct Block {
     edge: Option<Color>,
@@ -172,7 +177,11 @@ impl Block {
             }
             let mut row = Row::edged(edge, self.fill, Line::from(head).into(), width);
             if self.activity {
-                row.line.spans[0] = Span::styled("•", dim().bg(self.fill));
+                row.line.spans[0] = if self.status == Status::Running {
+                    Span::styled(pulse(0), super::theme::accent().bg(self.fill))
+                } else {
+                    Span::styled("•", dim().bg(self.fill))
+                };
             }
             out.push(row);
         }
@@ -195,11 +204,9 @@ pub(crate) fn row(edge: Color, fill: Color, content: Line<'static>, width: usize
 
 /// Select the block's ordinary surface, preserving component fills such as diff markers.
 pub(super) fn highlight(row: &mut Line<'_>, theme: Theme) {
-    let Some(edge) = row
-        .spans
-        .first_mut()
-        .filter(|span| matches!(span.content.as_ref(), "▎" | "•" | " ") && span.style.bg.is_some())
-    else {
+    let Some(edge) = row.spans.first_mut().filter(|span| {
+        matches!(span.content.as_ref(), "▎" | "•" | "◦" | " ") && span.style.bg.is_some()
+    }) else {
         return;
     };
     let fill = edge.style.bg;

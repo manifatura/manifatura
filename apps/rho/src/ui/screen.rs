@@ -486,7 +486,7 @@ impl Transcript {
         self.top = (next < self.bottom).then_some(next);
     }
 
-    fn draw(&mut self, f: &mut Frame, area: Rect, live: Vec<Line<'static>>) {
+    fn draw(&mut self, f: &mut Frame, area: Rect, tick: usize, live: Vec<Line<'static>>) {
         if area != self.area {
             self.drag = None;
         }
@@ -511,7 +511,7 @@ impl Transcript {
                 break;
             };
             if !self.opened.contains(&i)
-                && let Some(mut head) = self.items[i].timed_command_head(self.width)
+                && let Some(mut head) = self.items[i].timed_command_head(self.width, tick)
             {
                 if self.selected == Some(i) {
                     super::block::highlight(&mut head, super::theme::theme());
@@ -569,7 +569,7 @@ impl App {
             if let Some(focused) = self.focused.as_mut() {
                 focused.transcript.update(&mut focused.session, width);
                 let live = Self::transcript_preview(&focused.session, width, activity);
-                focused.transcript.draw(f, left, live);
+                focused.transcript.draw(f, left, self.tick, live);
             }
             super::layout::vrule(f, left.right(), area);
             Rect {
@@ -587,7 +587,7 @@ impl App {
         self.transcript.update(&mut self.view, width);
         let activity = self.activity_line(&self.view, width, true);
         let live = Self::transcript_preview(&self.view, width, activity);
-        self.transcript.draw(f, area, live);
+        self.transcript.draw(f, area, self.tick, live);
         self.draw_controls(
             f,
             Rect {
@@ -805,12 +805,12 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(60, 15)).unwrap();
         transcript.update(&mut view, body.width.into());
         let live = vec![Line::raw("界abc"), Line::raw("next")];
-        term.draw(|f| transcript.draw(f, area, live.clone()))
+        term.draw(|f| transcript.draw(f, area, 0, live.clone()))
             .unwrap();
         let y = area.y + transcript.rows.len() as u16;
         transcript.press(body.x + 1, y + 1);
         transcript.motion(body.x + 1, y);
-        term.draw(|f| transcript.draw(f, area, vec![Line::raw("new output")]))
+        term.draw(|f| transcript.draw(f, area, 0, vec![Line::raw("new output")]))
             .unwrap();
         assert!(
             term.backend().buffer()[(body.x + 2, y)]
@@ -832,7 +832,7 @@ mod tests {
             .position(|line| line.to_string().contains("question"))
             .unwrap();
         for opened in [true, false] {
-            term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+            term.draw(|f| transcript.draw(f, area, 0, vec![])).unwrap();
             transcript.press(body.x + 2, area.y + row as u16);
             assert_eq!(transcript.release(body.x + 2, area.y + row as u16), None);
             assert_eq!(transcript.opened.contains(&0), opened);
@@ -853,7 +853,8 @@ mod tests {
         let area = Rect::new(0, 0, width, height);
         let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
         transcript.update(&mut view, conversation_area(area).width.into());
-        term.draw(|f| transcript.draw(f, area, Vec::new())).unwrap();
+        term.draw(|f| transcript.draw(f, area, 0, Vec::new()))
+            .unwrap();
         (transcript, term, conversation_area(area))
     }
 
@@ -877,7 +878,7 @@ mod tests {
         // From the edge of its first row to past the end of its last.
         transcript.press(body.x, first);
         transcript.motion(body.right() - 1, last);
-        term.draw(|f| transcript.draw(f, transcript.area, Vec::new()))
+        term.draw(|f| transcript.draw(f, transcript.area, 0, Vec::new()))
             .unwrap();
         let buffer = term.backend().buffer();
         assert!(
@@ -913,7 +914,7 @@ mod tests {
         transcript.press(body.right() - 1, start);
         // The wheel goes back up, then the pointer goes to an earlier message.
         transcript.wheel(body.x + 1, body.y + 1, true);
-        term.draw(|f| transcript.draw(f, transcript.area, Vec::new()))
+        term.draw(|f| transcript.draw(f, transcript.area, 0, Vec::new()))
             .unwrap();
         let earlier = body.y + row_of(&transcript, "message 28");
         transcript.motion(body.x + 7, earlier);
@@ -1002,6 +1003,73 @@ mod tests {
     }
 
     #[test]
+    fn exploration_merges_across_frames_but_stops_at_commentary() {
+        use manifatura::{Content, Phase, Role};
+        let mut view = View::new();
+        let mut live = Transcript::default();
+        let mut history = Vec::new();
+        for id in ["a", "b", "c"] {
+            if id == "c" {
+                let message = Message::new(
+                    Role::Assistant,
+                    vec![Content::Text {
+                        text: "Checking the caller.".into(),
+                        phase: Some(Phase::Commentary),
+                    }],
+                );
+                view.apply(&Event::MessageAppended {
+                    turn: "t".into(),
+                    entry: "note".into(),
+                    message: message.clone(),
+                    call: None,
+                });
+                history.push(message);
+            }
+            let input = serde_json::json!({"path":format!("{id}.rs")});
+            view.apply(&Event::ActionStarted {
+                turn: "t".into(),
+                call_id: id.into(),
+                name: "read".into(),
+                input: input.clone(),
+            });
+            view.apply(&Event::ActionResult {
+                turn: "t".into(),
+                call_id: id.into(),
+                name: "read".into(),
+                outcome: Ok(crate::ui::tool_result("line", false)),
+                sent: crate::ui::tool_result("line", false),
+                duration_ms: 0,
+            });
+            live.update(&mut view, 60);
+            history.push(Message::new(
+                Role::Assistant,
+                vec![Content::ToolCall {
+                    id: id.into(),
+                    name: "read".into(),
+                    input,
+                }],
+            ));
+            history.push(Message::new(
+                Role::Tool,
+                vec![Content::ToolResult {
+                    call_id: id.into(),
+                    output: "line".into(),
+                    is_error: false,
+                }],
+            ));
+        }
+        assert!(
+            matches!(live.items.as_slice(), [Item::Explored(first), Item::Update { .. }, Item::Explored(last)] if first.len() == 2 && last.len() == 1)
+        );
+        let mut replay = Transcript::default();
+        let mut stored = View::new();
+        stored.replay(&history);
+        replay.update(&mut stored, 60);
+        assert_eq!(live.rows, replay.rows);
+        assert_eq!(live.starts, replay.starts);
+    }
+
+    #[test]
     fn five_parallel_reads_leave_the_previous_answer_stationary_until_the_summary() {
         let mut app = super::super::tests::loading_app();
         let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
@@ -1077,7 +1145,7 @@ mod tests {
                 let width = conversation_area(f.area()).width.into();
                 transcript.update(view, width);
                 let status = app.activity_line(view, width, false);
-                transcript.draw(f, f.area(), App::transcript_preview(view, width, status));
+                transcript.draw(f, f.area(), 0, App::transcript_preview(view, width, status));
             })
             .unwrap();
             term.backend()
@@ -1120,7 +1188,13 @@ mod tests {
         });
         transcript.update(&mut view, 60);
         assert!(view.running_label().is_none());
-        assert!(transcript.rows[1].to_string().contains("⠋"));
+        let mut term = Terminal::new(TestBackend::new(64, 8)).unwrap();
+        for (tick, dot) in [(0, "◦"), (4, "•")] {
+            term.draw(|f| transcript.draw(f, f.area(), tick, vec![]))
+                .unwrap();
+            let line = transcript.visible[1].to_string();
+            assert!(line.starts_with(&format!("{dot} Running  check")), "{line}");
+        }
         view.apply(&Event::ActionResult {
             turn: "t".into(),
             call_id: "c".into(),
@@ -1384,7 +1458,7 @@ mod tests {
             let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
             transcript.update(&mut view, conversation_area(area).width.into());
             transcript.top = (!following).then_some(1);
-            term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+            term.draw(|f| transcript.draw(f, area, 0, vec![])).unwrap();
             let before = transcript.top.unwrap_or(transcript.bottom);
             if following {
                 transcript.select(-1);
@@ -1394,7 +1468,7 @@ mod tests {
                 transcript.press(3, y);
                 transcript.release(3, y);
             }
-            term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+            term.draw(|f| transcript.draw(f, area, 0, vec![])).unwrap();
             assert!(transcript.opened.contains(&1));
             assert_eq!(transcript.top, Some(before));
         }
@@ -1447,7 +1521,7 @@ mod tests {
         let area = Rect::new(0, 0, 80, 10);
         let mut term = Terminal::new(TestBackend::new(80, 10)).unwrap();
         transcript.update(&mut view, conversation_area(area).width.into());
-        term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+        term.draw(|f| transcript.draw(f, area, 0, vec![])).unwrap();
         let reasoning = transcript
             .items
             .iter()
@@ -1455,11 +1529,11 @@ mod tests {
             .unwrap();
         let top = transcript.starts[reasoning + 1] + 4;
         transcript.top = Some(top);
-        term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+        term.draw(|f| transcript.draw(f, area, 0, vec![])).unwrap();
         let before = transcript.visible[0].to_string();
         for _ in 0..2 {
             transcript.toggle_block(reasoning);
-            term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+            term.draw(|f| transcript.draw(f, area, 0, vec![])).unwrap();
             assert_eq!(transcript.visible[0].to_string(), before);
         }
     }
@@ -1474,11 +1548,11 @@ mod tests {
         let area = Rect::new(0, 0, 80, 10);
         let mut term = Terminal::new(TestBackend::new(80, 10)).unwrap();
         transcript.update(&mut view, conversation_area(area).width.into());
-        term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+        term.draw(|f| transcript.draw(f, area, 0, vec![])).unwrap();
         transcript.hide_mouse_target();
         transcript.wheel(5, 5, true);
         assert_eq!(transcript.top, None, "hidden: not scrolled");
-        term.draw(|f| transcript.draw(f, area, vec![])).unwrap();
+        term.draw(|f| transcript.draw(f, area, 0, vec![])).unwrap();
         transcript.wheel(5, 5, true);
         assert!(transcript.top.is_some(), "drawn: scrolled");
     }

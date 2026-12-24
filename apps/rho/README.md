@@ -268,9 +268,10 @@ without guessing line numbers. Use `/theme charcoal` for syntax-colored code on 
 green change bands, or `/theme terminal` to keep your terminal's sixteen colors.
 
 In `verbose`, running calls show their details under the transcript. In `normal`, a command stays in place
-from start to exit. A muted dot marks completed exploration, successful commands and edits. Successful commands
-preview the last nonblank output line. Edits keep their diffs. Failures have a red edge with diagnostics in the
-body text colour. Counts and time appear on the right.
+from start to exit. A pulsing dot marks running tools. A muted dot marks completed exploration, successful
+commands and edits. Successful commands preview the last nonblank output line received so far. Edits keep
+their diffs. Failures have a red edge with diagnostics in the body text colour. Counts and time appear on the
+right.
 
 Consecutive reads, searches, finds and supported MCP lookups share one exploration block. In normal mode it
 shows the five latest actions, combining adjacent reads on one row. Open the block to see earlier actions and
