@@ -334,6 +334,44 @@ async fn on_overflow_compacts_once_per_turn() {
     assert_eq!(p.requests().len(), 8);
 }
 
+#[tokio::test]
+async fn auto_waits_for_the_next_request_even_after_reopening() {
+    let p = ScriptedProvider::new()
+        .text("started")
+        .with(|_| {
+            let mut answer = text("finished");
+            answer.usage.input = 228_477;
+            answer.usage.output = 6_751;
+            answer
+        })
+        .with(|req| {
+            assert!(is_summary_request(req));
+            text("prior work")
+        })
+        .with(|req| {
+            assert!(req.messages[0].text().ends_with("prior work"));
+            assert_eq!(req.messages.last().unwrap().text(), "continue");
+            text("done")
+        });
+    let rt = runtime(&p);
+    let agent = Agent::new("x")
+        .context_window(272_000)
+        .estimator(kit::tokens::Chars)
+        .hooks(compaction::auto(
+            0.85,
+            Arc::new(kit::Summarizer::default().keep_recent(1)),
+        ));
+    let id = SessionId::new();
+    let s = rt.session(&agent, id.clone());
+    s.prompt("start").await.unwrap().wait().await.unwrap();
+    s.prompt("finish").await.unwrap().wait().await.unwrap();
+    assert_eq!(p.requests().len(), 2);
+    drop(s);
+    let s = rt.session(&agent, id);
+    s.prompt("continue").await.unwrap().wait().await.unwrap();
+    assert_eq!(p.requests().len(), 4);
+}
+
 /// Opt-in automatic compaction (the M3 exit test): 200 tool-using turns against a 16k window
 /// with the small summariser stay within it.
 #[tokio::test]

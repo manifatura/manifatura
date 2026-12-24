@@ -224,7 +224,7 @@ Hooks in `kit::compaction` decide when, if you would rather not, or keep the req
 | Hook | What it does |
 | --- | --- |
 | `on_overflow(compactor)` | When the provider reports a context overflow, compacts once and retries the call. |
-| `auto(threshold, compactor)` | Compacts before the next call once the context passes `threshold` of the window (e.g. `0.8`). |
+| `auto(threshold, compactor)` | Compacts before the next call when the context passes `threshold` of the window (e.g. `0.8`). A finished answer waits until another request, even across a resume. |
 | `drop_old_results()` | Leaves the results of turns before the previous one out of what is sent, as a one-line stub, without touching the session. Short results, errors and tools that keep their results go whole. A turn past 70% of the window drops its own oldest results down to 50%, in one batch, so the start of each request stays the same and the prompt cache keeps working. `DropResults` sets the turns kept, the size kept and the shares. |
 | `trim_results(keep_recent, max_chars)` | Shortens old, long tool results in what is sent, without touching the session. |
 

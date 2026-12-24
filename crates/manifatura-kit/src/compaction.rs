@@ -177,13 +177,15 @@ const OVERFLOW_TURN: &str = "compaction.overflow_turn";
 /// apps that want compaction to happen by itself. Context use is what the provider reported,
 /// plus the agent's [estimate](manifatura_core::Agent::estimator) of what it hasn't seen.
 pub fn auto(threshold: f32, compactor: Arc<dyn Compactor>) -> Hooks {
-    Hooks::new().on(move |e: hook::StepEnd, cx| {
+    Hooks::new().on(move |e: hook::Step, cx| {
         let compactor = compactor.clone();
         async move {
-            let window = e.context_window.unwrap_or(DEFAULT_WINDOW);
-            if e.context_tokens as f64 > f64::from(window) * f64::from(threshold) {
+            let status = cx.status();
+            let window = status.context_window.unwrap_or(DEFAULT_WINDOW);
+            if status.context_tokens as f64 > f64::from(window) * f64::from(threshold) {
                 cx.compact(compactor, None);
             }
+            e
         }
     })
 }
