@@ -1,10 +1,10 @@
-description = "Claude Code's colours"
+description = "Claude Code's colours, with rho's pink"
 
 [theme]
 text = "reset"
 bright = "reset"
 dim = "#b1bac4"
-accent = "#d77757"
+accent = "#f778ba"
 ok = "#3fb950"
 warn = "#e3b341"
 error = "#ff7b72"

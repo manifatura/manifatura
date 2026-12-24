@@ -459,11 +459,12 @@ impl App {
             }
         }
         f.render_widget(ratatui::widgets::Clear, area);
-        // Its own fill and rho's colour on its edge.
+        // rho's colour on its edge, and the screen's fill: a fill of its own would show outside the line, which runs
+        // through the middle of its cells.
         let frame = Block::bordered()
             .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(Style::new().fg(theme.accent))
-            .style(theme.base().bg(theme.band))
+            .style(theme.base())
             .padding(Padding::horizontal(1));
         let body = frame.inner(area);
         f.render_widget(frame, area);

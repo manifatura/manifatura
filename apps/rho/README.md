@@ -312,7 +312,7 @@ The sidebar shows the session’s model, effort and context, every background co
 MCP server and skill. Set `sidebar = true` to start with it open.
 
 `/theme` offers the themes; the one chosen recolours everything on screen and is saved. `default` has Claude Code's
-colours, for a dark terminal: the background and plain text are the terminal's own. `dracula` paints
+colours with a pink of rho's own, for a dark terminal: the background and plain text are the terminal's own. `dracula` paints
 [Dracula](https://draculatheme.com)'s background too. To compare them on one sample conversation, run
 `cargo test -p rho preview_bundled_themes -- --ignored --nocapture`. It prints the path to a local HTML preview.
 
