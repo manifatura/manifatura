@@ -1040,7 +1040,7 @@ mod tests {
             if i < 4 {
                 assert_eq!(position, original);
             } else {
-                assert_eq!(position + 2, original); // the summary and its separator
+                assert_eq!(position + 3, original); // separator, summary and filenames
             }
         }
         assert_eq!(term.backend().to_string().matches("explored").count(), 1);
@@ -1264,6 +1264,7 @@ mod tests {
                 "run four ✓",
                 "",
                 "explored 1 search ✓",
+                "search needle 1 match",
                 "",
                 "▎ Done."
             ]

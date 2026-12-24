@@ -516,7 +516,12 @@ fn look_row(
     inner: usize,
 ) -> Line<'static> {
     const LABEL: usize = 7;
-    let room = inner.saturating_sub(LABEL + facts.width() + 2);
+    // Preserve the target when the result count would crowd it out.
+    let (facts, room) = if inner >= LABEL + facts.width() + 10 {
+        (facts, inner - LABEL - facts.width() - 2)
+    } else {
+        ("", inner.saturating_sub(LABEL))
+    };
     let mut spans = vec![Span::styled(
         format!("{:<LABEL$}", label.content),
         label.style,
@@ -551,8 +556,9 @@ fn explored(
     let lines_of = |c: &ToolOutput| c.output.lines().filter(|l| !l.trim().is_empty()).count();
 
     let mut body = Vec::new();
-    // The rows opening it would add.
-    let mut more = 0;
+    // Count action rows after coalescing adjacent reads, not individual files.
+    const RECENT: usize = 5;
+    let details = verbose || expanded;
     let mut read = BTreeSet::new();
     let mut missing = BTreeSet::new();
     let (mut finds, mut searches) = (0, 0);
@@ -565,15 +571,14 @@ fn explored(
         if let Some((server, _)) = mcp_name(&first.name) {
             servers.insert(server);
             lookups += 1;
+            let label = format!("{server} · {}", mcp_label(&first.name));
+            let mut row = vec![Span::styled(label, info())];
+            if !first.summary.is_empty() {
+                row.push(Span::raw(format!("  {}", first.summary)));
+            }
+            body.push(Line::from(block::clip_spans(row, inner)));
             if expanded {
-                let label = format!("{server} · {}", mcp_label(&first.name));
-                let mut row = vec![Span::styled(label, info())];
-                if !first.summary.is_empty() {
-                    row.push(Span::raw(format!("  {}", first.summary)));
-                }
-                body.push(Line::from(block::clip_spans(row, inner)));
-            } else {
-                more += 1;
+                body.extend(first.full(inner));
             }
             continue;
         }
@@ -582,10 +587,6 @@ fn explored(
             "read" => read.extend(run.iter().map(|c| &c.summary)),
             "glob" => finds += 1,
             _ => searches += 1,
-        }
-        if !verbose && !expanded {
-            more += 1;
-            continue;
         }
         let mut paths: Vec<&str> = Vec::new();
         for call in run {
@@ -617,7 +618,7 @@ fn explored(
             )
         };
         body.push(row);
-        if verbose && !first.missed() {
+        if details && !first.missed() {
             for call in run {
                 if run.len() > 1 {
                     body.push(Line::styled(clip(&call.summary, inner), bright()));
@@ -625,6 +626,14 @@ fn explored(
                 body.extend(call.full(inner));
             }
         }
+    }
+    if !details && body.len() > RECENT {
+        let hidden = body.len() - RECENT;
+        body.drain(..hidden);
+        body.insert(
+            0,
+            Line::styled(clip(&format!("⋯ {hidden} earlier"), inner), dim()),
+        );
     }
     for call in running {
         let target = match call.card.name.as_str() {
@@ -675,7 +684,7 @@ fn explored(
     };
     Fold {
         shown: block.rows(width),
-        more,
+        more: if details { 0 } else { calls.len() },
     }
     .rows()
 }
@@ -2948,10 +2957,19 @@ mod tests {
             Item::Notice(Level::Error, "error: model call failed: boom".into())
         );
         assert!(!view.is_busy());
-        assert_eq!(squash(&items[1].lines(60)), ["", "explored 1 search ✓"]);
+        assert_eq!(
+            squash(&items[1].lines(60)),
+            ["", "explored 1 search ✓", "search fn main 2 matches"]
+        );
         assert_eq!(
             squash(&items[1].open_lines(60)),
-            ["", "explored 1 search ✓", "search fn main 2 matches"]
+            [
+                "",
+                "explored 1 search ✓",
+                "search fn main 2 matches",
+                "src/main.rs:1: fn main() {",
+                "src/bin.rs:3: fn main() {"
+            ]
         );
     }
 
@@ -3264,6 +3282,8 @@ mod tests {
         let collapsed = squash(&items[0].lines(100)).join("\n");
         assert!(collapsed.contains("looked up") && collapsed.contains("2 calls"));
         assert!(collapsed.contains("slack") && collapsed.contains("KnowledgeBase"));
+        assert!(collapsed.contains("slack · Search Push, release"));
+        assert!(collapsed.contains("KnowledgeBase · Search knowledge December release"));
         let expanded = squash(&items[0].open_lines(100)).join("\n");
         assert!(expanded.contains("slack · Search Push, release"));
         assert!(expanded.contains("KnowledgeBase · Search knowledge December release"));
@@ -3332,6 +3352,36 @@ mod tests {
         let items = view.take_committed();
         assert!(matches!(&items[..], [Item::Explored(calls), Item::Tool(_)] if calls.len() == 2));
         assert_eq!(view.changes().get("src/main.rs"), Some(&(2, 1)));
+    }
+
+    #[test]
+    fn exploration_keeps_recent_actions_and_opens_in_order() {
+        let call = |name: &str, summary: &str| {
+            Arc::new(ToolOutput {
+                name: name.into(),
+                summary: summary.into(),
+                output: "result".into(),
+                ..Default::default()
+            })
+        };
+        let group = Item::Explored(vec![
+            call("glob", "*.rs"),
+            call("grep", "first"),
+            call("read", "a.rs"),
+            call("read", "b.rs"),
+            call("read", "a.rs"),
+            call("grep", "second"),
+            call("read", "c.rs"),
+            call("grep", "last"),
+        ]);
+        let rows = squash(&group.lines(80));
+        assert_eq!(rows[2], "⋯ 1 earlier");
+        assert_eq!(rows[4], "read a.rs · b.rs 3 lines");
+        assert!(rows.last().unwrap().contains("last"));
+        let opened = squash(&group.open_lines(80));
+        assert!(opened[2].contains("*.rs"));
+        assert_eq!(opened.iter().filter(|r| *r == "result").count(), 8);
+        assert!(group.lines(18).iter().all(|line| line.width() <= 18));
     }
 
     #[test]

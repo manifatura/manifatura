@@ -271,8 +271,9 @@ In `verbose`, running calls show their details under the transcript. In `normal`
 place from start to exit. Successful commands and completed exploration
 use plain rows with a blank line between entries. Failures have a red edge, with diagnostics
 in the body text colour. Counts, time and `✓` `✗` `⠋` appear on the right. The kinds
-are `you`, `read`, `search`, `find`, `edit`, `run`, `input`, `plan`, a subagent's name and an MCP server's name; reads and
-searches made back to back merge into one block of each kind. Updates while rho works are a line led by `rho`, and the answer
+are `you`, `read`, `search`, `find`, `edit`, `run`, `input`, `plan`, a subagent's name and an MCP server's name; consecutive reads,
+searches, finds and supported MCP lookups share one exploration block. In normal mode it shows the five latest
+actions, combining adjacent reads on one row. Open the block to see earlier actions and their output. Updates while rho works are a line led by `rho`, and the answer
 is a block of its own. Answers wrap to the available transcript width. The composer band spans the editor pane,
 with its text aligned to the answer. A turn keeps one plan block, brought up to date as the plan moves on; when
 the turn finishes, a step still in progress is ticked. Secondary text is grey, never the terminal's faint mode. There is no header: the sandbox and the session are in
