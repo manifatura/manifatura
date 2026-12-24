@@ -252,32 +252,29 @@ it and draws the conversation again:
 
 | Level | Shows |
 | --- | --- |
-| `normal` (default) | grouped exploration counts, all diff hunks per file, one row per command with up to three diagnostic lines on failure, and up to three lines per subagent report |
+| `normal` (default) | grouped exploration, all diff hunks per file, a heading for each command with up to three diagnostic lines on failure, and up to three lines per subagent report |
 | `verbose` | each call with its output, up to 200 lines, a subagent's whole report and every call it made |
 
-In `normal`, temporary activity appears on one status line above the composer. Reads and searches show their target
-there; completed exploration adds one `explored` row to the transcript. Select it and
-press Enter to see the paths and queries. Successful lookups from Slack, KnowledgeBase, and Atlassian also group into expandable rows. Failed calls, writes, and unrecognized calls stay visible individually. Waiting for background output updates the
-original command row; typing into a command or interrupting it gets a separate entry. Thinking shows only while
-the model is working.
+Your messages start with `›` on a shaded row. Rho’s updates and answers start with `ρ`. Wrapped lines and later
+paragraphs align with the first word. Copying the text leaves the markers behind. A blank row separates messages
+and tool blocks. After tool use, a thin line separates the answer from the work that led to it.
 
-Each edited file has its own card. With at least 156 columns inside the card, updates show old and new code side by side,
-with aligned line numbers and up to three lines of context. Narrow cards use a unified diff. New and deleted files use
-the full width. Both verbosity levels show every hunk. Older sessions show the context saved in the patch
-without guessing line numbers. Use `/theme charcoal` for syntax-colored code on charcoal surfaces with muted red and
-green change bands, or `/theme terminal` to keep your terminal's sixteen colors.
+In `normal`, tool activity sits one level deeper than the conversation. A pulsing dot marks a running command,
+a hollow dot marks a completed action and a red `✗` marks a failure. Commands stay in place from start to exit.
+Successful commands preview the last nonblank output line. Waiting for background output updates the original
+command. Typing into it or interrupting it gets a separate entry. Thinking shows only while the model is working.
+In `verbose`, running calls show their details under the transcript.
 
-In `verbose`, running calls show their details under the transcript. In `normal`, one blank row separates
-messages and tool blocks. Each tool's output sits directly under its heading. A command stays in place
-from start to exit. A pulsing dot marks running tools. A muted dot marks completed exploration, successful
-commands and edits. Successful commands preview the last nonblank output line received so far. Edits keep
-their diffs. Failures have a red edge with diagnostics in the body text colour. Counts and time appear on the
-right.
+Consecutive reads, searches, finds and supported MCP lookups share an exploration block. In `normal`, it shows
+the five latest actions, combining adjacent reads on one row. When filenames would be ambiguous, rho keeps the
+paths. Select the block and press Enter to see earlier actions, paths, counts and output.
 
-Consecutive reads, searches, finds and supported MCP lookups share one exploration block. In normal mode it
-shows the five latest actions, combining adjacent reads on one row. Open the block to see earlier actions and
-their output. Updates and answers each start with a bold `rho` label. Wrapped lines and later paragraphs
-align with the first word. Copying the message omits the label. The composer band spans the editor pane.
+Each edited file has a heading with its path and change counts. With at least 156 columns inside the block,
+updates show old and new code side by side, with aligned line numbers and up to three lines of context. Narrower
+blocks use a unified diff. New and deleted files use the full width. Both verbosity levels show every hunk.
+Older sessions show the context saved in the patch without guessing line numbers. Use `/theme charcoal` for
+syntax-colored code with muted red and green change bands, or `/theme terminal` to keep your terminal's sixteen colors.
+
 A turn keeps one plan block, brought up to date as the plan moves on; when
 the turn finishes, a step still in progress is ticked. Secondary text is grey, never the terminal's faint mode. There is no header: the sandbox and the session are in
 `/status`, and rho only says at the start when it runs without a sandbox. The footer shows the model in bright, then
