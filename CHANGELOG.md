@@ -56,6 +56,7 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 - Added `OutputFormat` (`JsonObject`, `JsonSchema { name, schema, strict }`), `ModelRequest::output`, and `ModelInfo::structured_output`.
 - Added `Session::resume()`, `hook::UnfinishedCalls` (`UnfinishedDecision::Interrupt` default, `UnfinishedDecision::Continue(tools)`), `ToolDecision::Suspend`, and `HookCx::suspend` for re-entrant, process-surviving turns without adding durability opinions to core.
 - Added zero-I/O boundary getters on `HookCx` (`leaf`, `last_message_entry`, `last_branch`, `entry_count`) and read-only `Session::inspect()` (`SessionSnapshot`).
+- Added `CompactCx::custom`: a compactor records data outside the conversation, kept and emitted as `Custom` events even when it returns an error.
 - `Session::set_state` and `Session::append_custom` return `Err(Error::Store(_))` instead of silently writing `null` when serialization fails; `HookCx` and `ToolCx` `set_state` and `custom` panic on unserializable values (caught by the hook/tool panic boundary) instead of erasing existing state.
 
 ### manifatura-durable
@@ -81,6 +82,11 @@ Each release lists its changes by crate, with breaking changes first under **Bre
 - Added `continue_cut_off(message)`: keeps a turn going, with `message` as a continuation, when the model's reply was cut off at the output limit with no tool calls.
 - Added `generate` (`generate_text`, `generate_json`, `generate_object<T>`, `Generated<T>`, `GenerateError`) for single-shot, non-loop structured generation on any `Provider`.
 - Added `command`: programs as hooks, in the Agent Plugins portable hooks contract (§7.3). `CommandHook::new(event, argv, limits, on_failure)` on `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` or `Stop`; `CommandHooks::new(commands, env, profile)` and `hooks()`. Limits and failure handling are required; programs run through an env; `CommandHook::digest` for keeping trust.
+- `compaction::auto` compacts before the next model call, not after a finished answer: it checks the context in a `Step` hook, so a session left over its threshold compacts when the next request comes, even after it is reopened.
+- `compaction::drop_old_results` and `DropResults` also leave large successful tool results out of what is summarised. Calls, short results, errors, and results of tools that keep theirs or that the agent's tool list doesn't have stay.
+- `compaction::Summarizer`: added `retry_max_tokens`, one more try with a larger budget for a summary cut off at its limit, and `record_attempts(kind)`, a custom record of each attempt's size, duration, usage and outcome, without the transcript or the reply. Both are off by default. It reads the limits of the model that writes the summary, not the session's.
+- `compaction::SUMMARY_PROMPT` asks for a handoff to continue from: the current goal, decisions, finished work, open problems and next actions.
+- `compaction::transcript` keeps the start and the end of a transcript that is still too long, instead of only the start.
 - `task::budget` records its step notes in the child's session instead of adding each to one request. A note gone from the next request changed the history before the model's reasoning, which Claude Opus 5.6, Sonnet 5.6 and Fable 5.2 refuse by Anthropic's docs, so on them the request for a child's report would fail.
 
 ### manifatura-mcp
