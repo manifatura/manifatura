@@ -123,7 +123,7 @@ pub(crate) fn with_server_tools(
     base: &str,
     files: &[ContextFile],
     skills: &SkillSet,
-    cwd: &Path,
+    env: &dyn manifatura::Env,
 ) -> Agent {
     let old: Vec<String> = agent
         .tool_list()
@@ -137,7 +137,7 @@ pub(crate) fn with_server_tools(
     let agent = tools
         .iter()
         .fold(agent, |agent, tool| agent.with_tool(tool));
-    let text = instructions(base, agent.tool_list(), files, skills, cwd);
+    let text = instructions(base, agent.tool_list(), files, skills, env);
     agent.with_instructions(text)
 }
 

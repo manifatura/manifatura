@@ -197,7 +197,7 @@ impl Prepared {
             &self.base.text,
             &self.context,
             &self.skills,
-            &self.cwd,
+            self.env.as_ref(),
         );
     }
 }
@@ -344,6 +344,7 @@ pub(crate) async fn prepare(
         files: files.clone(),
         skills: skills.clone(),
         cwd: cwd.clone(),
+        scratch: env.temp_dir().to_owned(),
     };
     let known = tools::known(&tools);
     let subagents = subagents::subagents(
@@ -367,7 +368,7 @@ pub(crate) async fn prepare(
     tools.extend(skills.tool());
     let (base, problem) = Base::load(&paths::config_dir());
     problems.extend(problem);
-    let instructions = prompt::instructions(&base.text, &tools, &files, &skills, &cwd);
+    let instructions = prompt::instructions(&base.text, &tools, &files, &skills, env.as_ref());
 
     // rho's own repository, outside the workspace: git writes there unsandboxed, which only rho asks for.
     let snapshots = Snapshots::new(paths::snapshots_dir(&cwd)).unsandboxed(true);

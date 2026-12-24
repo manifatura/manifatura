@@ -12,7 +12,7 @@ use manifatura::kit::task::{Subagent, Task};
 use manifatura::policy::{Policy, Rules};
 use manifatura::skills::{SKILL_TOOL, SkillSet, SystemPromptExt};
 
-use super::prompt::today;
+use super::prompt;
 
 /// Where a project keeps subagents of its own, beside yours in rho's config directory.
 pub(crate) const PROJECT_AGENTS: &str = ".rho/agents";
@@ -32,6 +32,7 @@ pub(crate) struct PromptParts {
     /// The skills, for a subagent with the skill tool.
     pub(crate) skills: SkillSet,
     pub(crate) cwd: PathBuf,
+    pub(crate) scratch: PathBuf,
 }
 
 /// A defined subagent's own agent, built from its parent's when its task starts: only the tools its `tools` name,
@@ -49,7 +50,7 @@ fn subagent_agent(parent: Agent, definition: &Definition, parts: &PromptParts) -
     if tools.iter().any(|t| t.name() == SKILL_TOOL) {
         prompt = prompt.skills(&parts.skills);
     }
-    agent.with_instructions(prompt.cwd(&parts.cwd).date(today()).build())
+    agent.with_instructions(prompt::finish(prompt, &parts.cwd, &parts.scratch))
 }
 
 /// A project definition replaces the entire personal definition of the same name, its rules included. A
@@ -195,6 +196,7 @@ mod tests {
             }],
             skills: SkillSet::default(),
             cwd: PathBuf::from("/w"),
+            scratch: PathBuf::from("/scratch"),
         };
         let definition = |front: &str| {
             Definition::parse(&format!(
@@ -214,6 +216,7 @@ mod tests {
         assert_eq!(names(&child), ["read", "update_plan", "exa__search"]);
         let prompt = child.instructions();
         assert!(prompt.starts_with(AGENT_PREAMBLE.trim_end()), "{prompt}");
+        assert!(prompt.contains("Scratch directory: /scratch"));
         assert!(prompt.contains("You research one question."), "{prompt}");
         assert!(
             !prompt.contains("You are rho, a coding agent."),
@@ -246,6 +249,7 @@ mod tests {
             files: Vec::new(),
             skills: SkillSet::default(),
             cwd: dir.clone(),
+            scratch: dir.join("scratch"),
         };
         let known = ["read".to_string(), "grep".into()];
         assert!(

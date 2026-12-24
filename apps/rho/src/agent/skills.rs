@@ -86,7 +86,7 @@ impl Prepared {
             &self.base.text,
             &self.context,
             &self.skills,
-            &self.cwd,
+            self.env.as_ref(),
         );
     }
 }
@@ -97,13 +97,13 @@ fn with_skills(
     base: &str,
     files: &[ContextFile],
     skills: &SkillSet,
-    cwd: &Path,
+    env: &dyn manifatura::Env,
 ) -> Agent {
     let agent = match skills.tool() {
         Some(tool) => agent.with_tool(tool),
         None => agent.without_tool(manifatura::skills::SKILL_TOOL),
     };
-    let text = instructions(base, agent.tool_list(), files, skills, cwd);
+    let text = instructions(base, agent.tool_list(), files, skills, env);
     agent.with_instructions(text)
 }
 

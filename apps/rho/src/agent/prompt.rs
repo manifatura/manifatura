@@ -3,9 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use manifatura::Tool;
 use manifatura::kit::context::{ContextFile, SystemPrompt};
 use manifatura::skills::{SkillSet, SystemPromptExt};
+use manifatura::{Env, Tool};
 
 use super::Prepared;
 
@@ -69,13 +69,19 @@ pub(super) fn instructions(
     tools: &[Tool],
     files: &[ContextFile],
     skills: &SkillSet,
-    cwd: &Path,
+    env: &dyn Env,
 ) -> String {
-    SystemPrompt::new(base)
+    let prompt = SystemPrompt::new(base)
         .tools(tools)
         .context_files(files)
-        .skills(skills)
+        .skills(skills);
+    finish(prompt, env.cwd(), env.temp_dir())
+}
+
+pub(super) fn finish(prompt: SystemPrompt, cwd: &Path, scratch: &Path) -> String {
+    prompt
         .cwd(cwd)
+        .fact("Scratch directory", scratch.display().to_string())
         .date(today())
         .build()
 }
@@ -94,7 +100,7 @@ impl Prepared {
             self.agent.tool_list(),
             &self.context,
             &self.skills,
-            &self.cwd,
+            self.env.as_ref(),
         );
         self.agent = self.agent.clone().with_instructions(text);
         (problem, Some(&self.base))
@@ -103,7 +109,7 @@ impl Prepared {
 
 /// Today's local date, for the system prompt. Day granularity keeps the prompt the same all day, so the
 /// provider's prompt cache stays warm.
-pub(super) fn today() -> String {
+fn today() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
@@ -113,6 +119,7 @@ mod tests {
     use manifatura::SessionId;
     use manifatura::kit::agents::Definition;
     use manifatura::kit::task::{Subagent, Task};
+    use manifatura::tools::Local;
 
     #[test]
     fn your_system_md_replaces_rhos_own_instructions() {
@@ -126,7 +133,9 @@ mod tests {
         assert_eq!(base.text, "You are terse.");
         assert_eq!(base.file.as_deref(), Some(path.as_path()));
         assert!(problem.is_none());
-        let prompt = instructions(&base.text, &[], &[], &SkillSet::default(), &dir);
+        let env = Local::new(&dir).unwrap();
+        let prompt = instructions(&base.text, &[], &[], &SkillSet::default(), &env);
+        assert!(prompt.contains(&format!("Scratch directory: {}", env.temp_dir().display())));
         assert!(prompt.starts_with("You are terse."), "{prompt}");
         assert!(!prompt.contains("You are rho"));
 
@@ -145,9 +154,9 @@ mod tests {
 
     #[test]
     fn with_subagents_the_prompt_says_to_keep_what_their_reports_found() {
-        let cwd = PathBuf::from("/w");
+        let env = Local::new(".").unwrap();
         let tools = vec![manifatura::tools::read()];
-        let without = instructions(BASE, &tools, &[], &SkillSet::default(), &cwd);
+        let without = instructions(BASE, &tools, &[], &SkillSet::default(), &env);
         assert!(
             !without.contains("A report is evidence"),
             "no subagents, no guidance"
@@ -161,7 +170,7 @@ mod tests {
                 .unwrap();
         let mut with = tools.clone();
         with.push(Task::new([Subagent::from_definition(def)]).tool());
-        let prompt = instructions(BASE, &with, &[], &SkillSet::default(), &cwd);
+        let prompt = instructions(BASE, &with, &[], &SkillSet::default(), &env);
         assert!(
             prompt.contains("a table of what was affected")
                 && prompt.contains("\"several services\""),
