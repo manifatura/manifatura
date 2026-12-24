@@ -35,7 +35,7 @@ pub(super) struct Rewinding {
     /// What it goes back to, as the notice says it.
     what: String,
     /// The message to put back in the composer, once the conversation goes back.
-    text: Option<String>,
+    message: Option<Point>,
     task: tokio::task::JoinHandle<ops::Report>,
 }
 
@@ -60,8 +60,8 @@ impl App {
             return;
         };
         let first = point.text.lines().next().unwrap_or_default();
-        let text = target.leaf.is_some().then(|| point.text.clone());
-        self.start_rewind(target, format!("rewound to before: {first}"), text);
+        let message = target.leaf.is_some().then(|| point.clone());
+        self.start_rewind(target, format!("rewound to before: {first}"), message);
     }
 
     /// Takes up the last rewind a session opened from `entries` recorded, for the picker's undo row, unless a
@@ -91,7 +91,7 @@ impl App {
 
     /// Runs a rewind on its own task, unless something running would still change the files or the
     /// conversation while it does; its report comes back through [`Self::rewound`].
-    fn start_rewind(&mut self, target: ops::Target, what: String, text: Option<String>) {
+    fn start_rewind(&mut self, target: ops::Target, what: String, message: Option<Point>) {
         let Some(ready) = &self.ready else { return };
         if self.rewinding.is_some() {
             return self.toast("Already rewinding");
@@ -129,12 +129,16 @@ impl App {
             env: ready.env.clone(),
         };
         let task = tokio::spawn(async move { ops::rewind(&handles, &target).await });
-        self.rewinding = Some(Rewinding { what, text, task });
+        self.rewinding = Some(Rewinding {
+            what,
+            message,
+            task,
+        });
     }
 
     /// A rewind's report: the transcript drawn again if the conversation moved, and what happened, step by step.
     pub(super) async fn rewound(&mut self, report: ops::Report) {
-        let Some(Rewinding { what, text, .. }) = self.rewinding.take() else {
+        let Some(Rewinding { what, message, .. }) = self.rewinding.take() else {
             return;
         };
         if report.undo.is_some() {
@@ -144,7 +148,13 @@ impl App {
             // The transcript goes back too: what came after the message is gone from the screen.
             self.redraw().await;
             self.read_context();
-            if let Some(text) = text {
+            if let Some(message) = message {
+                let session = self.ready.as_ref().map(|ready| ready.session());
+                let entries = match session {
+                    Some(session) => session.entries().await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let text = self.pasted.recall(&entries, &message.id, &message.text);
                 self.input = composer();
                 self.input.insert_str(&text);
             }

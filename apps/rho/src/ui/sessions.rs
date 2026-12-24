@@ -267,12 +267,14 @@ impl App {
                 .notice(Level::Error, format!("could not fork the session: {error}"));
             return false;
         }
+        let entries = source.entries().await.unwrap_or_default();
         self.modal = None;
         if !self.show_session_opening(id, false).await {
             return false;
         }
         self.input = super::composer();
-        self.input.insert_str(&point.text);
+        let text = self.pasted.recall(&entries, &point.id, &point.text);
+        self.input.insert_str(text);
         self.toast("Forked session");
         true
     }

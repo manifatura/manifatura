@@ -247,6 +247,10 @@ WezTerm; others turn Cmd-← and Cmd-→ into Home and End, which work too, as d
 With mouse support on, click a transcript block to expand or collapse it. To copy part of the transcript,
 drag over the text and release. Use your terminal’s paste shortcut to insert it into the composer.
 
+Paste a screenshot or drag an image into the composer to attach it, in terminals that paste the image's path. It
+shows as `[Image #1]`, where Backspace takes it out whole, and goes with the message, also one sent while rho works.
+An `@` before an image's path attaches it too.
+
 Scroll over the transcript with the wheel or trackpad, or use Page Up and Page Down. The composer stays editable
 while you read. Scroll back to the bottom to follow new output.
 

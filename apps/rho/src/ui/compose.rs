@@ -17,6 +17,17 @@ pub(super) fn edit(input: &mut TextArea<'_>, key: KeyEvent) -> bool {
     let alt = m.contains(KeyModifiers::ALT);
     let ctrl = m.contains(KeyModifiers::CONTROL);
     let cmd = m.contains(KeyModifiers::SUPER);
+    // An image's mark goes as one.
+    if key.code == KeyCode::Backspace && !cmd && !input.is_selecting() {
+        let ratatui_textarea::DataCursor(row, column) = input.cursor();
+        let before: String = input.lines()[row].chars().take(column).collect();
+        if let Some(length) = crate::agent::media::mark_at_end(&before) {
+            for _ in 0..length {
+                input.delete_char();
+            }
+            return true;
+        }
+    }
     let to = match key.code {
         KeyCode::Left if cmd => CursorMove::Head,
         KeyCode::Right if cmd => CursorMove::End,
@@ -108,6 +119,15 @@ mod tests {
             KeyModifiers::SUPER | KeyModifiers::SHIFT,
         );
         assert!(input.is_selecting());
+    }
+
+    #[test]
+    fn backspace_takes_an_images_mark_whole() {
+        let mut input = TextArea::from(["é [Image #12] x"]);
+        input.move_cursor(CursorMove::Jump(0, 13));
+        assert!(press(&mut input, KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(text(&input), "é  x");
+        assert!(!press(&mut input, KeyCode::Backspace, KeyModifiers::NONE));
     }
 
     #[test]

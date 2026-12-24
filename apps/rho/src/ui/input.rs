@@ -149,6 +149,15 @@ impl App {
             {
                 self.picked = 0;
                 self.completions_hidden = false;
+                // An image comes as the path of its file, and stands in the message as `[Image #1]`.
+                let text = match self.pasted.paste(&text) {
+                    Some(Ok(marks)) => format!("{marks} "),
+                    Some(Err(error)) => {
+                        self.view.notice(Level::Warn, format!("{error:#}"));
+                        text
+                    }
+                    None => text,
+                };
                 self.input
                     .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
             }

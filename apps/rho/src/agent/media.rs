@@ -1,11 +1,12 @@
-//! Media attachments (`Content::Media`) for user prompts: `@path` mentions in the TUI and
-//! `--attach` arguments in headless mode.
+//! Media attachments (`Content::Media`) for user prompts: images pasted in the TUI, `@path`
+//! mentions, and `--attach` arguments in headless mode.
 //!
 //! URLs stay as `MediaSource::Url` so append-only session logs stay small; local images, PDFs,
 //! and audio files are read (up to [`MAX_MEDIA_BYTES`]) and encoded as `MediaSource::Base64`.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
@@ -145,6 +146,170 @@ pub(crate) fn extract_mentions(text: &str, cwd: &Path) -> (Vec<Attachment>, Vec<
     (attachments, problems)
 }
 
+/// The images pasted in this run, by the number their `[Image #1]` in the message has. A terminal pastes the path of
+/// an image: of one dragged in, or of the file it saved the clipboard's image to. Each is read as it is pasted, since
+/// that file may be gone by the time the message is sent.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Pasted(Arc<Mutex<Images>>);
+
+#[derive(Debug, Default)]
+struct Images {
+    /// The highest number given, here or in a session opened.
+    last: u32,
+    held: BTreeMap<u32, Attachment>,
+}
+
+impl Images {
+    fn add(&mut self, mut image: Attachment) -> String {
+        self.last += 1;
+        image.label = format!("Image #{}", self.last);
+        let mark = format!("[{}]", image.label);
+        self.held.insert(self.last, image);
+        mark
+    }
+}
+
+impl Pasted {
+    /// What to put in the message for the pasted `text`: a mark for each image when it is only paths of images, and
+    /// `None` for any other text.
+    pub(crate) fn paste(&self, text: &str) -> Option<Result<String>> {
+        let paths = image_paths(text)?;
+        let read: Result<Vec<Attachment>> = paths
+            .iter()
+            .map(|path| resolve_attachment(&path.to_string_lossy(), Path::new("/")))
+            .collect();
+        Some(read.map(|images| {
+            let mut held = self.0.lock().unwrap();
+            let marks: Vec<String> = images.into_iter().map(|image| held.add(image)).collect();
+            marks.join(" ")
+        }))
+    }
+
+    /// The images `text` has marks of, each once.
+    pub(crate) fn within(&self, text: &str) -> Vec<Attachment> {
+        let held = self.0.lock().unwrap();
+        let mut found: Vec<Attachment> = Vec::new();
+        for (number, _) in marks(text) {
+            if let Some(image) = held.held.get(&number)
+                && !found.iter().any(|a| a.label == image.label)
+            {
+                found.push(image.clone());
+            }
+        }
+        found
+    }
+
+    /// Takes over what `earlier` holds, pasted before this one was there.
+    pub(crate) fn take_over(&self, earlier: &Pasted) {
+        let earlier = std::mem::take(&mut *earlier.0.lock().unwrap());
+        let mut held = self.0.lock().unwrap();
+        held.last = held.last.max(earlier.last);
+        held.held.extend(earlier.held);
+    }
+
+    /// Numbers the next images after those the session `entries` holds.
+    pub(crate) fn count_from(&self, entries: &[Entry]) {
+        let highest = entries
+            .iter()
+            .filter_map(|e| match &e.record {
+                Record::Custom { kind, data } if kind == KIND => data["attachments"].as_array(),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|a| image_number(a["label"].as_str()?))
+            .max()
+            .unwrap_or(0);
+        let mut held = self.0.lock().unwrap();
+        held.last = held.last.max(highest);
+    }
+
+    /// The text of the message `id` in `entries`, to send again with its images: one whose number stands for another
+    /// image by now gets a new one.
+    pub(crate) fn recall(&self, entries: &[Entry], id: &str, text: &str) -> String {
+        let mut text = text.to_owned();
+        let Some(message) = on_branch(entries, Some(id)).pop() else {
+            return text;
+        };
+        let mut held = self.0.lock().unwrap();
+        for image in message.attachments {
+            let Some(number) = image_number(&image.label) else {
+                continue;
+            };
+            match held.held.get(&number) {
+                Some(now) if *now == image => {}
+                Some(_) => {
+                    let old = format!("[{}]", image.label);
+                    text = text.replace(&old, &held.add(image));
+                }
+                None => {
+                    held.last = held.last.max(number);
+                    held.held.insert(number, image);
+                }
+            }
+        }
+        text
+    }
+}
+
+fn image_number(label: &str) -> Option<u32> {
+    label.strip_prefix("Image #")?.parse().ok()
+}
+
+/// The numbers of the `[Image #1]` marks in `text`, with where each is.
+fn marks(text: &str) -> impl Iterator<Item = (u32, Range<usize>)> + '_ {
+    text.match_indices("[Image #").filter_map(|(at, _)| {
+        let end = at + text[at..].find(']')?;
+        Some((image_number(&text[at + 1..end])?, at..end + 1))
+    })
+}
+
+/// How long the image mark that `text` ends with is, for deleting it as one.
+pub(crate) fn mark_at_end(text: &str) -> Option<usize> {
+    let (_, at) = marks(text).last()?;
+    (at.end == text.len()).then_some(at.len())
+}
+
+/// The files `text` names when it is nothing but absolute paths of images, as terminals paste them: as they are,
+/// quoted, or with backslashes before spaces.
+fn image_paths(text: &str) -> Option<Vec<PathBuf>> {
+    let text = text.trim();
+    let image = |path: &str| {
+        let path = Path::new(path);
+        (path.is_absolute()
+            && media_type_for_path(path.to_str()?)?.starts_with("image/")
+            && path.is_file())
+        .then(|| path.to_owned())
+    };
+    if let Some(path) = image(text) {
+        return Some(vec![path]);
+    }
+    let words = shell_words(text)?;
+    let paths: Option<Vec<PathBuf>> = words.iter().map(|word| image(word)).collect();
+    paths.filter(|paths| !paths.is_empty())
+}
+
+/// `text` split at spaces as a shell does; `None` when a quote stays open.
+fn shell_words(text: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None | Some('"'), '\\') => word.get_or_insert_default().push(chars.next()?),
+            (None, c) if c.is_whitespace() => words.extend(word.take()),
+            (_, c) => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    quote.is_none().then_some(words)
+}
+
 /// Formats compact display pills for the transcript, e.g. `[image/png screen.png]`.
 pub(crate) fn format_pills(attachments: &[Attachment]) -> String {
     attachments
@@ -173,6 +338,8 @@ pub(crate) struct MediaContext {
     pending: Arc<Mutex<HashMap<SessionId, Vec<Attachment>>>>,
     /// Read from the session once per user message, since reading it parses the whole log.
     attached: Arc<Mutex<HashMap<SessionId, Arc<Attached>>>>,
+    /// A message that has the mark of one of these takes it along.
+    pub(crate) pasted: Pasted,
 }
 
 impl MediaContext {
@@ -195,11 +362,18 @@ impl MediaContext {
                 let media = on_input.clone();
                 async move {
                     media.attached.lock().unwrap().remove(cx.session_id());
-                    if e.kind == hook::InputKind::Prompt
-                        && let Some(attachments) =
-                            media.pending.lock().unwrap().remove(cx.session_id())
-                        && !attachments.is_empty()
-                    {
+                    let mut attachments = match e.kind {
+                        hook::InputKind::Prompt => media
+                            .pending
+                            .lock()
+                            .unwrap()
+                            .remove(cx.session_id())
+                            .unwrap_or_default(),
+                        hook::InputKind::Steer => Vec::new(),
+                        _ => return Some(e),
+                    };
+                    attachments.extend(media.pasted.within(&e.text));
+                    if !attachments.is_empty() {
                         let stored = StoredAttachments {
                             text: e.text.clone(),
                             attachments,
@@ -517,6 +691,113 @@ mod tests {
             !after.iter().any(|i| i == "a" || i == "b" || i == "c"),
             "{after:?}"
         );
+    }
+
+    #[test]
+    fn pasted_paths_of_images_become_marks_and_other_text_stays() {
+        let dir = std::env::temp_dir().join(format!("rho-paste-{}", manifatura::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.png"), dir.join("my shot.jpg"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"n").unwrap();
+        let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+        let pasted = Pasted::default();
+        let paste = |text: &str| pasted.paste(text).map(Result::unwrap);
+
+        assert_eq!(paste(&format!("{a}\n")).unwrap(), "[Image #1]");
+        assert_eq!(paste(b).unwrap(), "[Image #2]");
+        let escaped = b.replace(' ', "\\ ");
+        assert_eq!(
+            paste(&format!("{a} {escaped}")).unwrap(),
+            "[Image #3] [Image #4]"
+        );
+        assert_eq!(paste(&format!("'{b}'")).unwrap(), "[Image #5]");
+        for text in [
+            "",
+            "a.png",
+            "it's",
+            &format!("look at {a}"),
+            &format!("{a}.gone.png"),
+            dir.join("notes.txt").to_str().unwrap(),
+        ] {
+            assert_eq!(paste(text), None, "{text}");
+        }
+
+        // Read as pasted: the file may go.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let found =
+            pasted.within("[Image #2] and [Image #1], [Image #2] not [Image #99] [Image #x]");
+        let labels: Vec<&str> = found.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, ["Image #2", "Image #1"]);
+        assert_eq!(found[0].source, MediaSource::Base64(encode_base64(b"b")));
+
+        assert_eq!(mark_at_end("see [Image #12]"), Some(11));
+        assert_eq!(mark_at_end("see [Image #12] "), None);
+        assert_eq!(mark_at_end("[Image #1] see [x]"), None);
+    }
+
+    #[tokio::test]
+    async fn an_image_goes_with_a_message_sent_while_the_model_works() {
+        let p = ScriptedProvider::new().text("1").text("2");
+        let media = MediaContext::default();
+        media.pasted.0.lock().unwrap().add(shot("a").remove(0));
+        let running: Arc<std::sync::OnceLock<manifatura::Session>> = Arc::default();
+        let once = std::sync::Once::new();
+        let steer = running.clone();
+        let steers = Hooks::new().on(move |e: hook::Context, _: HookCx| {
+            once.call_once(|| {
+                let session = steer.get().unwrap();
+                assert!(session.steer("and [Image #1]").is_some());
+            });
+            async move { e }
+        });
+        let rt = runtime(&p, &Arc::new(MemoryStore::new()));
+        let agent = Agent::new("x").hooks(steers).hooks(media.hooks());
+        let s = rt.session(&agent, SessionId::from("s"));
+        assert!(running.set(s.clone()).is_ok());
+        send(&media, &s, "look", "").await;
+        assert_eq!(images(&p), ["", "a"]);
+    }
+
+    #[tokio::test]
+    async fn a_recalled_message_keeps_its_images_and_their_numbers_never_mix() {
+        let store = Arc::new(MemoryStore::new());
+        let p = ScriptedProvider::new().text("1").text("2");
+        let image = |name: &str| shot(name).remove(0);
+        let media = MediaContext::default();
+        media.pasted.0.lock().unwrap().add(image("a"));
+        let rt = runtime(&p, &store);
+        let s = rt.session(&Agent::new("x").hooks(media.hooks()), SessionId::from("s"));
+        send(&media, &s, "look [Image #1]", "").await;
+        send(&media, &s, "and now", "").await;
+        assert_eq!(images(&p), ["a", ""]);
+
+        let entries = s.entries().await.unwrap();
+        let id = entries
+            .iter()
+            .find(
+                |e| matches!(&e.record, Record::Message { message } if message.role == Role::User),
+            )
+            .unwrap()
+            .id
+            .clone();
+        let source = |pasted: &Pasted, text: &str| pasted.within(text)[0].source.clone();
+        // Another run has none of it yet: the number stays, and the next image comes after it.
+        let later = Pasted::default();
+        later.count_from(&entries);
+        assert_eq!(
+            later.recall(&entries, &id, "look [Image #1]"),
+            "look [Image #1]"
+        );
+        assert_eq!(source(&later, "[Image #1]"), MediaSource::Url("a".into()));
+        assert_eq!(later.0.lock().unwrap().add(image("b")), "[Image #2]");
+        // One where the number is another image's by now.
+        let other = Pasted::default();
+        other.0.lock().unwrap().add(image("c"));
+        let text = other.recall(&entries, &id, "look [Image #1]");
+        assert_eq!(text, "look [Image #2]");
+        assert_eq!(source(&other, &text), MediaSource::Url("a".into()));
     }
 
     #[tokio::test]

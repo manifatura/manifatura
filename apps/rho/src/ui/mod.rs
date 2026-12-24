@@ -196,6 +196,8 @@ struct App {
     view: View,
     input: TextArea<'static>,
     files: files::FilePicker,
+    /// The images pasted, shared with the agent once it is set up.
+    pasted: crate::agent::media::Pasted,
     history: Vec<String>,
     /// The recalled entry and the draft to restore when Down reaches the end.
     browsing: Option<(usize, TextArea<'static>)>,
@@ -465,6 +467,7 @@ async fn restore_view(
     match entries {
         Ok(entries) => {
             view.recall_edits(&entries);
+            ready.media.pasted.count_from(&entries);
             // The line under each turn, from the branch shown.
             view.set_turn_facts(facts::turns(&facts::branch(&entries)));
             recount_spend(ready, id, &entries).await;
@@ -580,6 +583,7 @@ impl App {
             input: composer(),
             files: files::FilePicker::new(cwd),
             place,
+            pasted: Default::default(),
             history: Vec::new(),
             browsing: None,
             log: VecDeque::new(),
@@ -670,6 +674,8 @@ impl App {
         self.progress = prepared.progress.take();
         self.sessions = recent_sessions(prepared.store.as_ref()).await?;
         let entries = std::mem::take(&mut prepared.entries);
+        prepared.media.pasted.take_over(&self.pasted);
+        self.pasted = prepared.media.pasted.clone();
         self.ready = Some(prepared);
         self.discover_models();
         self.read_context();
@@ -1512,6 +1518,9 @@ impl App {
         if let Some(child) = self.viewing().and_then(|i| self.children.get(i)) {
             let session = ready.runtime.session(&ready.agent, child.id.clone());
             let agent = child.agent.clone();
+            if !self.pasted.within(&text).is_empty() {
+                return self.toast("Subagents take no images · ↑ to recall");
+            }
             match child.finished.is_none() && session.steer(text).is_some() {
                 true => self
                     .view
@@ -1522,8 +1531,10 @@ impl App {
         }
         if self.view.is_busy() {
             // Sent while the agent works: it reads it before its next step.
+            let images = self.pasted.within(&text);
             match ready.session().steer(text).is_some() {
                 true => {
+                    self.warn_of_images(&images);
                     // A message sent after a rewind is where its undo ends.
                     self.undo = None;
                     self.view
@@ -1539,26 +1550,33 @@ impl App {
         for problem in problems {
             self.view.notice(Level::Warn, problem);
         }
+        let images = [attachments.clone(), self.pasted.within(&text)].concat();
+        self.warn_of_images(&images);
         let shown = if attachments.is_empty() {
             shown
         } else {
-            if attachments
-                .iter()
-                .any(|a| a.media_type.starts_with("image/"))
-                && let Some(m) = ready.models.iter().find(|m| m.slug == self.model)
-                && !m.images
-            {
-                self.view.notice(
-                    Level::Warn,
-                    format!("{} may not accept image attachments", m.display_name),
-                );
-            }
             let pills = crate::agent::media::format_pills(&attachments);
             format!("{shown}\n{pills}")
         };
         self.view.push(Item::User(shown));
         self.name_session(&text);
         self.prompt(text, attachments).await;
+    }
+
+    /// Says so when `attachments` has an image the model may not take.
+    fn warn_of_images(&mut self, attachments: &[crate::agent::media::Attachment]) {
+        if attachments
+            .iter()
+            .any(|a| a.media_type.starts_with("image/"))
+            && let Some(ready) = &self.ready
+            && let Some(m) = ready.models.iter().find(|m| m.slug == self.model)
+            && !m.images
+        {
+            self.view.notice(
+                Level::Warn,
+                format!("{} may not accept image attachments", m.display_name),
+            );
+        }
     }
 
     /// Starts a turn for `text` and its attachments, which the transcript already shows.
@@ -3350,6 +3368,62 @@ mod tests {
         );
         assert_eq!(store.load(&source).await.unwrap(), original);
         assert!(!store.load(&fork).await.unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pasted_screenshot_shows_as_a_mark_and_goes_with_its_message() {
+        use manifatura::Content;
+        use manifatura::testing::ScriptedProvider;
+
+        let provider = ScriptedProvider::new().text("one").text("two");
+        let (mut app, dir, _) = fork_app("paste-image", provider.clone()).await;
+        let shot = dir.join("rex clipboard.png");
+        std::fs::write(&shot, b"shot").unwrap();
+        app.input(Input::Paste(shot.to_str().unwrap().into())).await;
+        app.input(Input::Paste("what is this?".into())).await;
+        assert_eq!(app.text(), "[Image #1] what is this?");
+        // The terminal's file may be gone by the time the message is sent.
+        std::fs::remove_file(&shot).unwrap();
+        let text = app.text();
+        app.input = composer();
+        app.submit(text).await;
+        let screen = rendered(&mut app, 80, 20);
+        assert!(screen.contains("[Image #1] what is this?"), "{screen}");
+        assert!(!screen.contains("clipboard"), "{screen}");
+        let sent = || {
+            let requests = provider.requests();
+            requests.last().is_some_and(|r| {
+                let last = r.messages.last().unwrap();
+                last.content.iter().any(
+                    |c| matches!(c, Content::Media { media_type, .. } if media_type == "image/png"),
+                )
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !sent() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the image is sent");
+
+        // Another run of rho, which pasted another image, forks from before the message.
+        let session = app.ready.as_ref().unwrap().session();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.history().await.unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the turn ends");
+        app.pasted = Default::default();
+        std::fs::write(&shot, b"another").unwrap();
+        app.input(Input::Paste(shot.to_str().unwrap().into())).await;
+        assert_eq!(app.text(), "[Image #1] ");
+        app.command("/fork").await;
+        app.key(KeyEvent::from(KeyCode::Enter)).await;
+        assert_eq!(app.text(), "[Image #2] what is this?");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
