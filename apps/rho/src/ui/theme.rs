@@ -96,6 +96,11 @@ pub(crate) struct DiffStyles {
 }
 
 impl Theme {
+    /// Default ink and surface for transcript rows, controls and empty space.
+    pub(super) fn base(self) -> Style {
+        fg(self.text).bg(self.answer)
+    }
+
     pub(crate) fn token_ink(self, color: syntect::highlighting::Color) -> Color {
         let SyntaxPalette::Tokens(tokens) = self.syntax else {
             return Color::Rgb(color.r, color.g, color.b);

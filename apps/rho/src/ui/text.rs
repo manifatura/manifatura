@@ -301,10 +301,10 @@ mod tests {
         let long = "x".repeat(130);
         let source = format!("{long}\n\n```\n{long}\n```\n\n| header |\n| --- |\n| {long} |");
         let rows = text(&crate::ui::view::Item::answer(&source).lines(160));
-        assert!(rows.iter().any(|row| row.trim_end() == format!("▎ {long}")));
+        assert!(rows.iter().any(|row| row.trim_end() == format!("  {long}")));
         assert!(
             rows.iter()
-                .any(|row| row.trim_end() == format!("▎ │ {long}"))
+                .any(|row| row.trim_end() == format!("  │ {long}"))
         );
         assert!(
             rows.iter()

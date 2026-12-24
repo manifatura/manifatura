@@ -348,6 +348,8 @@ impl ToolOutput {
                 };
                 block.activity(verb).connected()
             }
+        } else if !verbose && status == Status::Done {
+            block.quiet().activity(word)
         } else {
             block
         };
@@ -802,7 +804,7 @@ fn answer(text: &str, opens: bool, width: usize) -> Vec<Row> {
         .chain(markdown_text(text, block::inner(width)))
         .map(|mut text| {
             text.line.style = Style::new().fg(theme.text).patch(text.line.style);
-            Row::edged(Some(theme.rule), theme.answer, text, width)
+            Row::edged(None, theme.answer, text, width)
         })
         .collect()
 }
@@ -2432,10 +2434,10 @@ mod tests {
         let items = view.take_committed();
         let lines = squash(&items[0].lines(60));
         assert!(
-            lines[1].starts_with("▎ explore where main is 2 calls · ") && lines[1].ends_with('✓'),
+            lines[1].starts_with("• explore where main is 2 calls · ") && lines[1].ends_with('s'),
             "{lines:?}"
         );
-        assert_eq!(lines[2..], ["▎ main is in src/main.rs:1"]);
+        assert_eq!(lines[2..], ["main is in src/main.rs:1"]);
     }
 
     /// The lines a finished call shows, after starting and ending it.
@@ -2488,11 +2490,11 @@ mod tests {
             json!({"query": "ratatui"}),
             "first\n[image image/png]\nsecond",
         );
-        assert_eq!(lines, ["", "▎ exa web_search ratatui 2 lines · 1 image ✓"]);
+        assert_eq!(lines, ["", "• exa web_search ratatui 2 lines · 1 image"]);
         // Through the catalog it shows as the tool it runs.
         let input = json!({"name": "exa__web_search", "input": {"query": "ratatui"}});
         let lines = finished("run_tool", input, "one result");
-        assert_eq!(lines, ["", "▎ exa web_search ratatui one result ✓"]);
+        assert_eq!(lines, ["", "• exa web_search ratatui one result"]);
     }
 
     #[test]
@@ -2900,10 +2902,10 @@ mod tests {
         assert_eq!(
             lines[1..],
             [
-                "▎ plan 1 of 3 steps ✓",
-                "▎ ✓ Read the code",
-                "▎ ● Fix the bug",
-                "▎ ○ Run the tests",
+                "• plan 1 of 3 steps",
+                "✓ Read the code",
+                "● Fix the bug",
+                "○ Run the tests",
             ]
         );
     }
@@ -2940,11 +2942,7 @@ mod tests {
         let last = items.iter().rev().find(|i| i.is_plan()).expect("a plan");
         assert_eq!(
             squash(&last.lines(60))[1..],
-            [
-                "▎ plan 2 of 2 steps ✓",
-                "▎ ✓ Read the code",
-                "▎ ✓ Explain it"
-            ]
+            ["• plan 2 of 2 steps", "✓ Read the code", "✓ Explain it"]
         );
         assert!(
             view.plan()
@@ -2963,7 +2961,7 @@ mod tests {
             text: "Let me look.".into(),
         });
         assert_eq!(view.activity, Activity::Generating);
-        assert_eq!(squash(&view.live_lines(40, 10)), ["▎ Let me look."]);
+        assert_eq!(squash(&view.live_lines(40, 10)), ["Let me look."]);
         view.apply(&Event::MessageAppended {
             entry: "e".into(),
             turn: turn.clone(),
@@ -3050,7 +3048,8 @@ mod tests {
             Line::default(),
         ));
         assert_eq!(rows, Item::answer(&parts.concat()).lines(18));
-        assert_eq!(rows[1].spans[0].style.fg, Some(theme().rule));
+        assert_eq!(rows[1].spans[0].content, " ");
+        assert_eq!(rows[1].spans[0].style.bg, Some(theme().answer));
         assert_eq!(rows[1].spans[2].style.fg, Some(theme().text));
         assert_eq!(rows[3].spans[2].style.fg, Some(theme().bright));
     }
@@ -3065,7 +3064,7 @@ mod tests {
         let mut rows = view.take_committed()[0].lines(40);
         rows.extend(view.live_lines(40, usize::MAX));
         assert_eq!(rows, Item::answer("First.\n\nSecond.").lines(40));
-        assert_eq!(squash(&rows), ["", "▎ First.", "▎", "▎ Second."]);
+        assert_eq!(squash(&rows), ["", "First.", "", "Second."]);
     }
 
     #[test]
@@ -3104,7 +3103,7 @@ mod tests {
         let replayed = rows(&mut replay);
         assert_eq!(
             squash(&replayed),
-            ["", "rho Looking.", "", "rho Still looking.", "", "▎ Done."]
+            ["", "rho Looking.", "", "rho Still looking.", "", "Done."]
         );
 
         let mut streamed = View::new();
@@ -3242,7 +3241,7 @@ mod tests {
         );
         assert_eq!(items[0].lines(40)[1].spans[1].style.fg, None);
         assert_eq!(items[1], Item::answer("Done."));
-        assert_eq!(lines(&items[1])[1..], ["▎ Done."]);
+        assert_eq!(lines(&items[1])[1..], ["Done."]);
     }
 
     #[test]

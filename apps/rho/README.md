@@ -304,7 +304,8 @@ Shift-PgUp/PgDn or, with mouse support on, the wheel over the pane. PgUp/PgDn st
 The sidebar shows the session’s model, effort and context, every background command, subagent,
 MCP server and skill. Set `sidebar = true` to start with it open.
 
-`/theme <name>` switches the colours and saves the choice; lines already in the scrollback keep theirs.
+`/theme <name>` recolours the entire transcript and saves the choice. The `answer` colour sets the base
+background, including the space between messages.
 
 `terminal` uses your terminal's own colours and is the default. The other presets ship as [standalone TOML files](themes/).
 To make a personal theme, copy [dracula.toml](themes/dracula.toml) to `$XDG_CONFIG_HOME/rho/themes/mine.toml`

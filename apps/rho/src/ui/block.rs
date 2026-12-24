@@ -89,7 +89,7 @@ impl Block {
     /// Keep the text columns but let routine activity sit directly on the transcript.
     pub(crate) fn quiet(mut self) -> Self {
         self.edge = None;
-        self.fill = Color::Reset;
+        self.fill = theme().answer;
         if let Some(kind) = self.head.first_mut() {
             kind.style = dim();
         }

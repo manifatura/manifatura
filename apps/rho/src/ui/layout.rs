@@ -451,7 +451,7 @@ impl App {
             for x in behind.left()..behind.right() {
                 let cell = &mut buffer[(x, y)];
                 cell.set_fg(faded);
-                cell.set_bg(ratatui::style::Color::Reset);
+                cell.set_bg(theme.answer);
                 cell.modifier = Modifier::empty();
             }
         }
@@ -460,7 +460,7 @@ impl App {
         let frame = Block::bordered()
             .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(Style::new().fg(theme.accent))
-            .style(Style::new().bg(theme.band))
+            .style(theme.base().bg(theme.band))
             .padding(Padding::horizontal(1));
         let body = frame.inner(area);
         f.render_widget(frame, area);

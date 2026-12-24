@@ -207,6 +207,7 @@ impl App {
             return;
         }
         f.render_widget(ratatui::widgets::Clear, area);
+        f.buffer_mut().set_style(area, super::theme::theme().base());
         super::layout::vrule(f, area.x, area);
         let width = area.width.saturating_sub(2);
         let mut rows = Vec::new();

@@ -54,7 +54,8 @@ pub(super) struct Transcript {
     items: Vec<Item>,
     /// For each item, the first item of its selectable block, if any.
     block_owners: Vec<Option<usize>>,
-    /// Start of each item's rows. Rewrap completed items only when the width changes.
+    /// Cached rows include colours as well as wrapping.
+    palette: Option<super::theme::Theme>,
     starts: Vec<usize>,
     rows: Vec<Row>,
     width: usize,
@@ -130,7 +131,9 @@ impl Transcript {
             self.items.push(item);
         }
         let mut anchor = None;
-        if self.width != width {
+        let palette = super::theme::theme();
+        if self.width != width || self.palette != Some(palette) {
+            self.palette = Some(palette);
             if let Some(top) = self.top {
                 let item = self
                     .starts
@@ -551,7 +554,9 @@ impl App {
         {
             self.toast = None;
         }
-        let (screen, sidebar) = self.sidebar_layout(f.area());
+        let area = f.area();
+        f.buffer_mut().set_style(area, super::theme::theme().base());
+        let (screen, sidebar) = self.sidebar_layout(area);
         let dock = self.pane_height(screen.width, screen.height);
         let area = Rect {
             height: screen.height.saturating_sub(dock),
@@ -1343,7 +1348,7 @@ mod tests {
                 "• Explored 1 search",
                 "└ Search needle 1 match",
                 "",
-                "▎ Done."
+                "Done."
             ]
         );
         let theme = crate::ui::theme::theme();
@@ -1475,6 +1480,23 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_palette_rebuilds_cached_rows_at_the_same_width() {
+        let mut view = View::new();
+        view.push(Item::answer("first"));
+        view.push(Item::answer("second"));
+        let mut transcript = Transcript::default();
+        transcript.update(&mut view, 60);
+        transcript.top = Some(1);
+        let original = transcript.rows.clone();
+        // Simulate stale colours without changing the process-wide theme in parallel tests.
+        transcript.palette = None;
+        transcript.rows[1].line = Line::default();
+        transcript.update(&mut view, 60);
+        assert_eq!(transcript.rows, original);
+        assert_eq!(transcript.top, Some(1));
+    }
+
+    #[test]
     fn resize_keeps_the_anchored_item_and_switching_conversations_resets_it() {
         let mut view = View::new();
         let mut transcript = Transcript::default();
@@ -1501,7 +1523,7 @@ mod tests {
             .iter()
             .map(|row| row.to_string().trim_end().to_owned())
             .collect();
-        assert_eq!(text, ["", "▎ other conversation"]);
+        assert_eq!(text, ["", "  other conversation"]);
     }
 
     #[test]
