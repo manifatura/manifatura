@@ -173,7 +173,7 @@ impl Transcript {
         let item = &self.items[i];
         let mut rows = match self.opened.contains(&i) {
             true => item.open_rows(width),
-            false => item.rows(width),
+            false => item.rows_after(&self.items[..i], width),
         };
         if self.selected.is_some() && self.selected == self.block_owners[i] && !item.is_patch() {
             let theme = super::theme::theme();
@@ -572,7 +572,12 @@ impl App {
             let activity = self.activity_line(self.main_view_ref(), width, false);
             if let Some(focused) = self.focused.as_mut() {
                 focused.transcript.update(&mut focused.session, width);
-                let live = Self::transcript_preview(&focused.session, width, activity);
+                let live = Self::transcript_preview(
+                    &focused.transcript.items,
+                    &focused.session,
+                    width,
+                    activity,
+                );
                 focused.transcript.draw(f, left, self.tick, live);
             }
             super::layout::vrule(f, left.right(), area);
@@ -590,7 +595,7 @@ impl App {
         let width = usize::from(conversation_area(area).width);
         self.transcript.update(&mut self.view, width);
         let activity = self.activity_line(&self.view, width, true);
-        let live = Self::transcript_preview(&self.view, width, activity);
+        let live = Self::transcript_preview(&self.transcript.items, &self.view, width, activity);
         self.transcript.draw(f, area, self.tick, live);
         self.draw_controls(
             f,
@@ -880,7 +885,8 @@ mod tests {
             text: text.into(),
         });
         let (mut transcript, mut term, area) = drawn(vec![], 26, 10);
-        let live = App::transcript_preview(&view, area.width.into(), Line::default());
+        let live =
+            App::transcript_preview(&transcript.items, &view, area.width.into(), Line::default());
         let last = live.len() as u16 - 1;
         assert!(last > 1);
         term.draw(|f| transcript.draw(f, f.area(), 0, live))
@@ -1168,7 +1174,12 @@ mod tests {
                 let width = conversation_area(f.area()).width.into();
                 transcript.update(view, width);
                 let status = app.activity_line(view, width, false);
-                transcript.draw(f, f.area(), 0, App::transcript_preview(view, width, status));
+                transcript.draw(
+                    f,
+                    f.area(),
+                    0,
+                    App::transcript_preview(&transcript.items, view, width, status),
+                );
             })
             .unwrap();
             term.backend()
@@ -1430,6 +1441,8 @@ mod tests {
                 "◦ Explored",
                 "Search needle",
                 "",
+                &"─".repeat(77),
+                "",
                 "ρ Done."
             ]
         );
@@ -1444,6 +1457,38 @@ mod tests {
             transcript.rows[4].line.spans[0].style.bg,
             Some(theme.select)
         );
+    }
+
+    #[test]
+    fn answer_rule_survives_streaming_and_stays_out_of_copy() {
+        let mut view = View::new();
+        let plan =
+            view_plan(&serde_json::json!({"plan":[{"step":"Explain","status":"completed"}]}));
+        let history = [
+            plan,
+            Item::Update {
+                text: "Checked.".into(),
+                opens: true,
+            },
+        ];
+        view.apply(&Event::TextDelta {
+            turn: "t".into(),
+            text: "Done.".into(),
+        });
+        let live = App::transcript_preview(&history, &view, 32, Line::default());
+        let answer = Item::answer("Done.");
+        assert_eq!(live, answer.rows_after(&history, 32));
+        assert!(live[1].text.is_empty());
+        assert_eq!(live[1].to_string().trim(), "─".repeat(29));
+        assert_eq!(
+            answer.rows_after(&[Item::User("Hi".into())], 32),
+            answer.rows(32)
+        );
+        let next = Item::Answer {
+            text: "More.".into(),
+            opens: false,
+        };
+        assert_eq!(next.rows_after(&history, 32), next.rows(32));
     }
 
     #[test]

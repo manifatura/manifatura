@@ -631,6 +631,7 @@ impl App {
 
     /// Include the whole live paragraph so it can be scrolled before it is committed.
     pub(super) fn transcript_preview(
+        previous: &[super::Item],
         view: &super::View,
         width: usize,
         activity: Line<'static>,
@@ -649,6 +650,9 @@ impl App {
         }
         if !lines.is_empty() && !view.continues_reply() {
             lines.insert(0, Row::default());
+            if view.starts_answer() {
+                super::view::separate_answer(&mut lines, previous, width);
+            }
         }
         lines
     }

@@ -32,6 +32,28 @@ use super::text::{markdown, markdown_text, plain, plain_text};
 pub(crate) use super::theme::{accent, dim};
 use super::theme::{bright, text, theme};
 
+/// Leave commentary in the flow of work. Only the first answer after tools gets
+/// a rule, with no selectable text. The answer already has a leading blank row.
+pub(super) fn separate_answer(rows: &mut Vec<Row>, previous: &[Item], width: usize) {
+    for item in previous.iter().rev() {
+        match item {
+            Item::User(_) | Item::Answer { .. } | Item::Facts(_) => break,
+            Item::Tool(_) | Item::Explored(_) => {
+                let rule = Row {
+                    line: Line::styled(
+                        format!("  {}", "─".repeat(width.saturating_sub(3))),
+                        Style::new().fg(theme().rule),
+                    ),
+                    ..Row::default()
+                };
+                rows.splice(0..0, [Row::default(), rule]);
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A finished piece of the transcript.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Item {
@@ -952,6 +974,14 @@ impl Item {
     #[cfg(test)]
     pub(crate) fn lines(&self, width: usize) -> Vec<Line<'static>> {
         self.rows(width).into_iter().map(|row| row.line).collect()
+    }
+
+    pub(super) fn rows_after(&self, previous: &[Item], width: usize) -> Vec<Row> {
+        let mut rows = self.rows(width);
+        if matches!(self, Self::Answer { opens: true, .. }) {
+            separate_answer(&mut rows, previous, width);
+        }
+        rows
     }
 
     /// The item as rows, after a blank row that separates it from the one before, each knowing where its text is.
@@ -2217,6 +2247,10 @@ impl View {
         }
     }
 
+    pub(super) fn starts_answer(&self) -> bool {
+        !self.update && !self.opened && !self.streaming[self.streamed..].trim().is_empty()
+    }
+
     /// A continuing reply already includes its paragraph separator in the live rows.
     pub(super) fn continues_reply(&self) -> bool {
         self.opened && !self.streaming[self.streamed..].trim().is_empty()
@@ -3049,6 +3083,7 @@ mod tests {
             );
         }
         rows.extend(super::super::App::transcript_preview(
+            &[],
             &view,
             18,
             Line::default(),
@@ -3126,6 +3161,7 @@ mod tests {
         let mut live = rows(&mut streamed);
         let committed_len = live.len();
         live.extend(super::super::App::transcript_preview(
+            &[],
             &streamed,
             40,
             Line::default(),
