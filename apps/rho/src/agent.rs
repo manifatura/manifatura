@@ -7,6 +7,7 @@
 //! In auto mode (Shift-Tab, for the session) those run without asking too. In either mode the guards
 //! ([`guards`]) ask, whatever the rules allow.
 
+mod compaction;
 mod failures;
 mod guards;
 pub(crate) mod media;
@@ -25,9 +26,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use manifatura::actions::{Actions, Approvals};
 use manifatura::durable::{Durable, Resume, Resuming, Storage};
+use manifatura::kit;
 use manifatura::kit::context::{ContextFile, ContextFiles};
 use manifatura::kit::task::{Progress, Task};
-use manifatura::kit::{self, Summarizer};
 use manifatura::policy::{Policy, Rules};
 use manifatura::sandbox::Sandbox;
 use manifatura::skills::{SkillSet, Visibility};
@@ -380,7 +381,6 @@ pub(crate) async fn prepare(
     let media = media::MediaContext::default();
     let approvals = Approvals::new();
     let mcp_connections = crate::mcp::Connections::default();
-    let summarizer = Arc::new(Summarizer::default());
     let overflowed = Overflowed::default();
     let (hook_bundles, hooks_listed) = options
         .hooks
@@ -445,11 +445,7 @@ pub(crate) async fn prepare(
         .hooks(snapshots.hooks())
         .hooks(media.hooks())
         .hooks(nested_files)
-        // Older turns' tool results stay in the session but out of the requests; a summary is asked for only past
-        // 85% of the window, or when the provider still finds the request too long.
-        .hooks(kit::compaction::drop_old_results())
-        .hooks(kit::compaction::auto(0.85, summarizer.clone()))
-        .hooks(kit::compaction::on_overflow(summarizer))
+        .hooks(compaction::hooks())
         // Last of the result hooks: what the model reads for a failed call, marked as an error.
         .hooks(failures::tool_results())
         .hooks(overflow_seen(&overflowed))

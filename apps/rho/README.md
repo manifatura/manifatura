@@ -84,8 +84,12 @@ For servers that support OAuth Client ID Metadata Documents (CIMD), set `client_
 
 - **Context**: the session keeps every tool result, but the model is sent only the current turn's and the previous
   one's; older ones become a one-line stub it can act on by calling the tool again. A long turn drops its own oldest
-  results in batches past 70% of the window. Only past 85% is a summary written, and when the model still finds the
-  request too long, the turn ends with your message back in the composer and the footer's context share in red.
+  results in batches past 70% of the window. Past 85%, rho asks for a handoff before the next model call,
+  keeping about 20k recent tokens (at most a quarter of the history). It requests 8,192 output tokens and retries
+  a cutoff once with up to 16,384 if the model allows more. A partial summary never replaces the conversation.
+  Each attempt saves timing, size, usage when available and the stop reason under `rho.compaction_attempt`.
+  A provider overflow also triggers compaction once per turn. If the request still overflows, the turn ends
+  with your message back in the composer and the footer's context share in red.
 - **Model and effort**: `/models` opens the active connection's models: ↑↓ choose one, which starts at `default`, ←→
   change the effort, Enter uses them. `default` sends no effort, so the model reasons at its own; the other levels
   are the ones the model takes. `/effort` opens the current model's efforts alone; `/effort <level>` and
