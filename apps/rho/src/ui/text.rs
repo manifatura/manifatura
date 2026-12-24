@@ -202,7 +202,9 @@ impl StyleSheet for ChatMarkdown {
     }
 
     fn code(&self) -> Style {
-        theme::fg(theme::theme().code)
+        // Keep code at normal intensity. The explicit modifier also distinguishes
+        // code blocks from alerts and quotes when the palette shares an ink.
+        theme::fg(theme::theme().code).remove_modifier(Modifier::DIM)
     }
 
     fn code_block_fence(&self) -> &str {
@@ -358,6 +360,13 @@ mod tests {
             rows.iter()
                 .any(|row| row.contains(&long) && row.trim_end().ends_with('│'))
         );
+    }
+
+    #[test]
+    fn alerts_do_not_inherit_the_code_gutter() {
+        let rows = text(&markdown("> [!NOTE]\n> hello", 40));
+        assert!(rows.iter().any(|row| row.contains("hello")));
+        assert!(!rows.iter().any(|row| row.starts_with('│')), "{rows:?}");
     }
 
     #[test]
