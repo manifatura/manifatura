@@ -121,7 +121,6 @@ effort = "medium"         # and on this effort, when the model has it
 mouse = true              # wheel scrolls the transcript; false leaves the mouse to the terminal
 theme = "terminal"        # default; also charcoal, dark, dracula, light or a personal theme
 sidebar = false           # start with the sidebar open (Ctrl-B toggles it)
-verbosity = "normal"      # normal (default) or verbose: how much of each call shows (/verbosity)
 compat = ["claude"]       # also read .claude/skills and ~/.claude/skills
 skill_dirs = ["~/shared/skills", "/opt/team/skills"]  # additional folders containing <name>/SKILL.md
 
@@ -211,7 +210,7 @@ A server with `approve = true` asks before every call, whatever the rules allow,
 | `~/.config/manifatura/chatgpt/rho.json` | The ChatGPT sign-in, owner-only |
 
 In the chat, `/help` lists the keys and the commands: `/models` and `/effort`, `/tasks` and `/kill` for background
-commands and subagents, `/rules`, `/rewind`, `/fork`, `/sessions`, `/theme`, `/verbosity`, `/sidebar` and more. Enter while the
+commands and subagents, `/rules`, `/rewind`, `/fork`, `/sessions`, `/theme`, `/sidebar` and more. Enter while the
 agent works steers it before its next step; Esc stops it.
 
 Every list opens in the command bar at the top of the screen: sessions, models, servers, skills, tasks, messages to
@@ -236,8 +235,8 @@ Use `/sessions` or Ctrl-R to open this directory's sessions. Select a session an
 to delete the session and its subagent conversations: Enter or `y` deletes it, and Esc or `n` stops and returns to
 the list. If you delete the current session, rho opens a new one.
 
-Alt-↑ and Alt-↓ select a block of the conversation, from the latest back: Enter opens it in place (a call with all its
-output, a subagent's whole report, reasoning whole) or closes it, `c` copies it (a command, a patch, a report, the text)
+Alt-↑ and Alt-↓ select a block of the conversation, from the latest back: Enter opens it in place (work with its
+calls, a call with all its output, a subagent's whole report) or closes it, `c` copies it (a command, a patch, a report, the text)
 through the terminal's clipboard, `@` puts it in the composer, and Esc lets it go.
 
 In the composer, Alt-← and Alt-→ (or Ctrl) move a word back or on, and Cmd-← and Cmd-→ to the start or end of the
@@ -251,33 +250,36 @@ drag over the text and release. Use your terminal’s paste shortcut to insert i
 Scroll over the transcript with the wheel or trackpad, or use Page Up and Page Down. The composer stays editable
 while you read. Scroll back to the bottom to follow new output.
 
-How much of the agent's work the transcript shows is `verbosity` in `config.toml`, switched with `/verbosity`, which saves
-it and draws the conversation again:
-
-| Level | Shows |
-| --- | --- |
-| `normal` (default) | exploration counts, change counts per file, command summaries, up to three diagnostic lines on failure and up to three lines per subagent report |
-| `verbose` | each call with its output, up to 200 lines, all diff hunks, a subagent's whole report and every call it made |
-
 Your message keeps the composer’s `›` marker, full-width background, padding and line wrapping when you send it.
 Rho’s updates and answers start with `ρ`. Wrapped lines and later paragraphs align with the first word.
 Copying the text leaves the markers behind. Extra space separates tool activity from the next reply.
 
-In `normal`, consecutive successful actions sit together as indented summaries. A pulsing dot marks a running
-command, a hollow dot marks a completed action and a red `✗` marks a failure. Diagnostics appear below failures.
-Click a summary or select it with Alt-↑↓ and press Enter to expand or collapse it.
+What rho does between two messages is one grey row: `Read 6 files · searched 4 times · ran 2 commands · memento
+context, read ×4`. A call on its own is named: `Read docs/hooks.md`. Click the row, or select it with Alt-↑↓ and press
+Enter, for the calls in the order made, with rho's thoughts among them; each of those opens to its result. A result
+that is a JSON object shows a field a line. Thoughts with no call beside them don't show.
 
-- Consecutive reads, searches, finds and supported MCP lookups share a summary. Expand it for paths, queries
-  and results in order.
-- Commands stay in place from start to exit. Expand a successful command to read its output. Waiting for
-  background output updates the original command. Typing into it or interrupting it gets a separate entry.
-- Each edited file has a heading with its path and change counts. Expand the edit to see every hunk.
+What you would want to see without asking has rows of its own:
 
-In `verbose`, running calls show their details under the transcript. Diffs open by default. With at least 156
-columns inside the block, updates show old and new code side by side, with aligned line numbers and up to
-three lines of context. Narrower blocks use a unified diff. New and deleted files use the full width.
-Older sessions show the context saved in the patch without guessing line numbers. Use `/theme charcoal` for
-syntax-colored code with muted red and green change bands, or `/theme terminal` to keep your terminal's sixteen colors.
+- **Failures**, with a red `✗` and the last lines of output. Reading a file that isn't there is not one: the row counts
+  it, `1 not found`.
+- **Edits**, with their diffs: up to 20 rows for a call, and Enter for the rest. The words that changed within a line
+  stand out. With at least 156 columns inside the block, updates show old and new code side by side; narrower ones, and
+  new and deleted files, use the full width. Older sessions show the context saved in the patch without line numbers.
+- **Commands that changed files**, with the same diffs. rho compares a snapshot from before the call with one from after
+  it, so it can't tell the command's changes from yours in that moment, and it doesn't see what a background command
+  changes while rho isn't waiting on it. Files `.gitignore` leaves out don't show, the first 20 of many do, and where a
+  snapshot takes over a second rho stops taking them for commands.
+- **Plans** and **subagents**.
+- **What is running**, under a dot: how long it has, the command, and what is known of its output, or a subagent's
+  latest calls. A call over within a second never shows. A background command keeps its row until it exits, then joins
+  the work around it if it went well.
+
+The row above the composer says what rho is doing, for how long, and how many tokens it wrote in the turn's finished
+model calls; Esc stops it.
+
+All of it takes its colours from the theme. Use `/theme charcoal` for syntax-colored code with muted red and green
+change bands, or `/theme terminal` to keep your terminal's sixteen colors, where the changed words are bold.
 
 A turn keeps one plan block, brought up to date as the plan moves on; when
 the turn finishes, a step still in progress is ticked. Secondary text is grey, never the terminal's faint mode. There is no header: the sandbox and the session are in

@@ -87,6 +87,8 @@ impl SyntaxPalette {
 pub(crate) struct DiffSide {
     pub(crate) code: Style,
     pub(crate) marker: Style,
+    /// Added to the words that changed within a line.
+    pub(crate) changed: Style,
 }
 
 pub(crate) struct DiffStyles {
@@ -122,6 +124,14 @@ impl Theme {
         let side = |accent, surface| DiffSide {
             code: fg(self.text).bg(surface),
             marker: fg(accent).bg(surface),
+            changed: match (surface, accent) {
+                (Color::Rgb(r, g, b), Color::Rgb(ar, ag, ab)) => {
+                    // A quarter of the way from the line's band to its marker.
+                    let mix = |from: u8, to: u8| ((u16::from(from) * 3 + u16::from(to)) / 4) as u8;
+                    Style::new().bg(Color::Rgb(mix(r, ar), mix(g, ag), mix(b, ab)))
+                }
+                _ => Style::new().add_modifier(Modifier::BOLD),
+            },
         };
         DiffStyles {
             added: side(self.ok, self.added),

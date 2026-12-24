@@ -1,5 +1,6 @@
 //! Tools implemented by Rho.
 
+pub(crate) mod command;
 pub(crate) mod patch;
 mod plan;
 

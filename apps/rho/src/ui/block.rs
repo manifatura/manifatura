@@ -86,39 +86,28 @@ impl Block {
         self
     }
 
-    /// Keep the text columns but let routine activity sit directly on the transcript.
-    pub(crate) fn quiet(mut self) -> Self {
-        self.edge = None;
-        self.fill = theme().answer;
-        if let Some(kind) = self.head.first_mut() {
-            kind.style = dim();
-        }
-        self
-    }
-
     /// Routine actions use the gutter for status, leaving the right side for facts.
-    pub(super) fn activity(mut self, verb: &str) -> Self {
+    pub(super) fn activity(mut self) -> Self {
         self.activity = true;
-        self.head[0] = Span::styled(verb.to_owned(), dim().add_modifier(Modifier::BOLD));
-        self
-    }
-
-    /// Normal tools sit one level below the conversation. Leave room for the target
-    /// for a running timer only if it fits without reflowing the header.
-    fn activity_rows(mut self, width: usize) -> Vec<Row> {
-        let room = inner(width).saturating_sub(INSET);
+        self.fill = theme().answer;
+        self.head[0].style = dim().add_modifier(Modifier::BOLD);
         if let Some(gap) = self.head.get_mut(1) {
             gap.content = " ".into();
         }
-        if self.status == Status::Done {
+        self
+    }
+
+    /// Calls with rows of their own sit on the transcript: the text at its left edge, or after a `✗`, and what came
+    /// of it one level in.
+    fn activity_rows(mut self, width: usize) -> Vec<Row> {
+        let failed = self.status == Status::Failed;
+        let room = inner(width) - if failed { INSET } else { 0 };
+        if !failed {
             for span in &mut self.head {
                 span.style = span.style.patch(dim());
             }
         }
-        let used: usize = self.head.iter().map(Span::width).sum();
-        if !self.facts.is_empty()
-            && (self.status != Status::Running || used + 2 + self.facts.width() <= room)
-        {
+        if !self.facts.is_empty() {
             self.head
                 .push(Span::styled(format!("  {}", self.facts), dim()));
         }
@@ -127,11 +116,10 @@ impl Block {
             .into_iter()
             .enumerate()
         {
-            let marker = match (i, self.status) {
-                (0, Status::Failed) => Span::styled("  ✗", error()),
-                (0, Status::Running) => Span::styled(format!("  {}", pulse(0)), accent()),
-                (0, _) => Span::styled("  ◦", dim()),
-                _ => Span::raw("   "),
+            let marker = match (i, failed) {
+                (0, true) => Span::styled("  ✗", error()),
+                (_, true) => Span::raw("   "),
+                (_, false) => Span::raw(" "),
             };
             rows.push(Row::marked(marker, self.fill, text, width));
         }
@@ -143,12 +131,6 @@ impl Block {
 
     pub(crate) fn body(mut self, body: Vec<Line<'static>>) -> Self {
         self.body = body.into_iter().map(Text::from).collect();
-        self
-    }
-
-    /// The rows under the head as text, which knows where it wrapped.
-    pub(crate) fn text(mut self, body: Vec<Text>) -> Self {
-        self.body = body;
         self
     }
 
@@ -287,9 +269,7 @@ mod tests {
 
     #[test]
     fn activity_verbs_are_bold_secondary_text() {
-        let action = Block::new("run", theme().text, vec![Span::raw("cargo test")])
-            .quiet()
-            .activity("Ran");
+        let action = Block::new("Ran", theme().text, vec![Span::raw("cargo test")]).activity();
         assert_eq!(action.head[0].style, dim().add_modifier(Modifier::BOLD));
         assert_eq!(action.head[2].style, Style::default());
     }

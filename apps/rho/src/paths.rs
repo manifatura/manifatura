@@ -112,8 +112,6 @@ pub(crate) struct Config {
     pub(crate) theme: Option<String>,
     /// Start with the sidebar open (Ctrl-B toggles it).
     pub(crate) sidebar: Option<bool>,
-    /// How much of each call the scrollback shows: `normal` (the default) or `verbose`.
-    pub(crate) verbosity: Option<Verbosity>,
     /// Other agents' folders to read too: `claude` reads `.claude/skills` and `~/.claude/skills`.
     #[serde(default)]
     pub(crate) compat: Vec<Compat>,
@@ -132,47 +130,6 @@ pub(crate) struct Config {
     /// Your hooks: programs run on an event.
     #[serde(default)]
     pub(crate) hooks: crate::hooks::HooksConfig,
-}
-
-/// How much of each call the scrollback shows: `verbosity` in `config.toml`, `/verbosity`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Verbosity {
-    /// Grouped exploration, full patch diffs and short command and subagent results.
-    #[default]
-    Normal,
-    /// Each call with its output.
-    Verbose,
-}
-
-impl Verbosity {
-    /// The levels, by name, and what each shows.
-    pub(crate) const ALL: [(Verbosity, &'static str, &'static str); 2] = [
-        (
-            Verbosity::Normal,
-            "normal",
-            "grouped exploration, full diffs, commands and failures",
-        ),
-        (
-            Verbosity::Verbose,
-            "verbose",
-            "each call with its output, up to 200 lines",
-        ),
-    ];
-
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::Verbose => "verbose",
-        }
-    }
-
-    pub(crate) fn parse(name: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .find(|(_, n, _)| *n == name)
-            .map(|(level, _, _)| *level)
-    }
 }
 
 /// `[commands]`: how the agent's commands run.
@@ -317,11 +274,6 @@ pub(crate) fn save_skills(path: &Path, visibility: &BTreeMap<String, Visibility>
 /// Sets `theme` in `path`, keeping the rest of the file as it is.
 pub(crate) fn save_theme(path: &Path, theme: &str) -> Result<()> {
     save_setting(path, "theme", theme)
-}
-
-/// Sets `verbosity` in `path`, keeping the rest of the file as it is.
-pub(crate) fn save_verbosity(path: &Path, verbosity: &str) -> Result<()> {
-    save_setting(path, "verbosity", verbosity)
 }
 
 fn save_setting(path: &Path, key: &str, value: &str) -> Result<()> {

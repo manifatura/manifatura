@@ -16,7 +16,7 @@ use manifatura::{Error, SessionId};
 use ratatui::text::{Line, Span};
 
 use super::theme::agent;
-use super::view::{TAIL_LINES, Verbosity, accent, clip, dim};
+use super::view::{TAIL_LINES, accent, clip, dim};
 use super::{App, Level, View, WAKE};
 
 /// How much of a command's output the panel reads, from its end.
@@ -198,7 +198,7 @@ impl App {
             return;
         }
         let level = if code == 0 { Level::Info } else { Level::Warn };
-        let tail = if code != 0 && self.main_view_ref().verbosity == Verbosity::Normal {
+        let tail = if code != 0 {
             ready
                 .exec
                 .processes(&session)
@@ -653,7 +653,6 @@ impl App {
         let entries = session.entries().await;
         let child = &self.children[i];
         let mut view = View::new();
-        view.verbosity = self.main_view_ref().verbosity;
         view.clear();
         view.notice(
             Level::Info,

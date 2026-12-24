@@ -17,12 +17,13 @@ pub(crate) enum ToolKind {
     Other,
 }
 
-/// How the transcript names a kind: its block's word, its title in a line, what is said while it runs, and
-/// what its results count.
+/// How the transcript names a kind: its block's word, its title in a line, what is said while it runs and
+/// after, and what its results count.
 struct Names {
     word: &'static str,
     title: &'static str,
     running: Option<&'static str>,
+    done: Option<&'static str>,
     units: (&'static str, &'static str),
 }
 
@@ -45,31 +46,51 @@ impl ToolKind {
     }
 
     fn names(self) -> Option<Names> {
-        let names = |word, title, running, units| Names {
+        let names = |word, title, running, done, units| Names {
             word,
             title,
             running,
+            done,
             units,
         };
         let lines = ("line", "lines");
         Some(match self {
-            Self::Read => names("read", "Read", Some("Reading"), lines),
-            Self::Grep => names("search", "Search", Some("Searching"), ("match", "matches")),
-            Self::Glob => names("find", "Find", Some("Finding"), ("path", "paths")),
-            Self::Exec => names("run", "Run", Some("Running"), lines),
-            Self::Stdin => names("input", "Input", Some("Waiting on"), lines),
-            Self::Patch => names("edit", "Patch", Some("Patching"), lines),
-            Self::Plan => names("plan", "Plan", None, lines),
-            Self::Skill => names("skill", "Skill", None, lines),
-            Self::FindTools => names("tools", "Find tools", None, lines),
-            Self::RunTool => names("run_tool", "Tool", None, lines),
+            Self::Read => names("read", "Read", Some("Reading"), Some("Read"), lines),
+            Self::Grep => names(
+                "search",
+                "Search",
+                Some("Searching"),
+                Some("Searched"),
+                ("match", "matches"),
+            ),
+            Self::Glob => names(
+                "find",
+                "Find",
+                Some("Finding"),
+                Some("Searched"),
+                ("path", "paths"),
+            ),
+            Self::Exec => names("run", "Run", Some("Running"), Some("Ran"), lines),
+            Self::Stdin => names("input", "Input", Some("Waiting on"), Some("Sent"), lines),
+            Self::Patch => names("edit", "Patch", Some("Patching"), Some("Edited"), lines),
+            Self::Plan => names("plan", "Plan", None, None, lines),
+            Self::Skill => names(
+                "skill",
+                "Skill",
+                Some("Loading skill"),
+                Some("Loaded skill"),
+                lines,
+            ),
+            Self::FindTools => names(
+                "tools",
+                "Find tools",
+                Some("Finding tools"),
+                Some("Found tools"),
+                lines,
+            ),
+            Self::RunTool => names("run_tool", "Tool", None, None, lines),
             Self::Task | Self::Other => return None,
         })
-    }
-
-    /// Whether it only looks: reads and searches, which the transcript groups.
-    pub(crate) fn looks(self) -> bool {
-        matches!(self, Self::Read | Self::Grep | Self::Glob)
     }
 
     /// Whether it runs or feeds a command.
@@ -84,6 +105,11 @@ impl ToolKind {
     /// How it is named in a line, `Search`.
     pub(crate) fn title(self) -> Option<&'static str> {
         self.names().map(|n| n.title)
+    }
+
+    /// What is said once it is done, `Searched`.
+    pub(crate) fn done(self) -> Option<&'static str> {
+        self.names().and_then(|n| n.done)
     }
 
     /// What is said while it runs, `Searching`.

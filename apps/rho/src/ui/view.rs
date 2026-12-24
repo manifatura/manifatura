@@ -2,9 +2,9 @@
 //! live part (the reply as it streams, the tools running) redrawn below them. It is fed manifatura's session
 //! events only.
 //!
-//! Everything in a turn is a block ([`super::block`]): you, each call under its kind (`read`, `search`, `edit`,
-//! `run`, a subagent's name, an MCP server's), and the answer. Reads, searches and finds made back to back
-//! merge into one block, a row per call. Updates between calls are a line led by `ρ`, outside any block.
+//! What rho does between two messages is one quiet row ([`work`]), which opens to its calls. What you would want to
+//! see without asking has rows of its own: a failure, an edit with its diff, a plan, a subagent, and a command still
+//! running. There is one level of detail; more is a matter of opening.
 
 mod exec;
 mod patch;
@@ -12,38 +12,37 @@ pub(crate) mod plan;
 #[cfg(test)]
 mod preview;
 mod tool;
+pub(super) mod work;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
 use manifatura::{Content, Error, Event, Message, Phase, Role};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
-use self::exec::{exec_exit, exec_facts, exec_session, exec_tail};
+use self::exec::{exec_exit, exec_facts, exec_lines, exec_session, exec_tail};
 pub(crate) use self::tool::ToolKind;
 use super::block::{self, Block, Status};
 use super::row::{Break, Fold, Row, Text};
 use super::tasks::duration;
 use super::text::{markdown, markdown_text, plain, plain_text};
 pub(crate) use super::theme::{accent, dim};
-use super::theme::{bright, text, theme};
+use super::theme::{bright, theme};
 
 /// The user band has its own padding. Give a new reply after work another
 /// clear row, both while streaming and when replaying the conversation.
 pub(super) fn reply_gap(previous: &[Item]) -> bool {
+    // Thoughts with no call beside them show nothing.
+    let shown = previous
+        .iter()
+        .rfind(|item| !matches!(item, Item::Reasoning { .. } | Item::Work));
     matches!(
-        previous.last(),
-        Some(
-            Item::Tool(_)
-                | Item::Explored(_)
-                | Item::Update { .. }
-                | Item::Reasoning { .. }
-                | Item::Notice(..)
-        )
+        shown,
+        Some(Item::Tool(_) | Item::Update { .. } | Item::Notice(..))
     )
 }
 
@@ -62,35 +61,20 @@ pub(crate) enum Item {
         text: String,
         opens: bool,
     },
-    /// Reasoning, whole, with how long it went on when that is known.
+    /// Reasoning, whole, with how long it went on when that is known. It shows among the calls it came between.
     Reasoning {
         text: String,
         seconds: Option<u64>,
     },
+    /// The calls and thoughts after it, as one row ([`work`]).
+    Work,
     Tool(Arc<ToolOutput>),
-    /// Reads and searches made back to back.
-    Explored(Vec<Arc<ToolOutput>>),
     Notice(Level, String),
     /// What a turn came to, under it: its model, time, speed and cost.
     Facts(String),
 }
 
 impl Item {
-    /// Consecutive completed batches share a summary even if a frame was drawn between them.
-    pub(super) fn merge_exploration(&mut self, next: &Self) -> bool {
-        if let (Self::Explored(previous), Self::Explored(batch)) = (self, next)
-            && previous
-                .first()
-                .is_some_and(|c| c.verbosity == Verbosity::Normal)
-            && batch
-                .first()
-                .is_some_and(|c| c.verbosity == Verbosity::Normal)
-        {
-            previous.extend(batch.iter().cloned());
-            return true;
-        }
-        false
-    }
     /// The answer, or a paragraph of it.
     #[cfg(test)]
     pub(crate) fn answer(text: &str) -> Self {
@@ -197,18 +181,13 @@ pub(crate) struct ToolOutput {
     seconds: Option<u64>,
     /// Lines shown under the call: a patch's changes, a plan's steps.
     details: Details,
-    /// How much of it the scrollback shows.
-    verbosity: Verbosity,
+    /// The files a command changed.
+    edits: patch::Edits,
     /// Original exec call id, shared by in-place updates to a background command.
     command_id: Option<String>,
     command_started: Option<Instant>,
     /// Last output available when a background exit arrives before its final poll.
     exit_tail: Vec<String>,
-}
-
-/// Whether a call only looks: reads and searches, which the transcript groups.
-fn looks(name: &str) -> bool {
-    ToolKind::of(name).looks()
 }
 
 /// How many of a running subagent's latest calls show under it.
@@ -226,10 +205,8 @@ enum Details {
     Plan(Vec<plan::Step>),
 }
 
-/// How many lines of one call's output show when verbose; a read of a large file stops there.
+/// How many lines of one call's output show when it is opened; a read of a large file stops there.
 const FULL_LINES: usize = 200;
-
-pub(crate) use crate::paths::Verbosity;
 
 impl ToolOutput {
     /// A read of a file that isn't there: a miss while looking around, not a failure.
@@ -237,127 +214,198 @@ impl ToolOutput {
         self.name == "read" && self.is_error && self.output.starts_with("file not found")
     }
 
-    /// The call's output lines, cut to `FULL_LINES`, for a verbose block.
-    fn full(&self, inner: usize) -> Vec<Line<'static>> {
-        let text = self.output.replace('\t', "    ");
-        let lines: Vec<&str> = text.trim_end().lines().collect();
+    /// What opening the call shows: a command's output, a result's fields, or its lines, cut to `FULL_LINES`.
+    fn result(&self, inner: usize) -> Vec<Line<'static>> {
         let style = super::theme::text();
-        let mut out = Vec::new();
-        for line in lines.iter().take(FULL_LINES) {
-            out.extend(plain(line, inner, style));
+        let mut out = if ToolKind::of(&self.name).command() && self.output.contains("Output:\n") {
+            exec_lines(&self.output)
+                .iter()
+                .flat_map(|line| plain(line, inner, style))
+                .collect()
+        } else {
+            work::fields(&self.output, inner).unwrap_or_else(|| {
+                let text = self.output.replace('\t', "    ");
+                // Past the limit there is nothing to lay out.
+                text.trim_end()
+                    .lines()
+                    .take(FULL_LINES + 1)
+                    .flat_map(|line| plain(line, inner, style))
+                    .chain(
+                        text.trim_end()
+                            .lines()
+                            .skip(FULL_LINES + 1)
+                            .map(|_| Line::default()),
+                    )
+                    .collect()
+            })
+        };
+        if out.is_empty() {
+            out.push(Line::styled("no output", dim()));
         }
-        if lines.len() > FULL_LINES {
-            out.push(Line::styled(
-                format!("⋯ {} more lines", lines.len() - FULL_LINES),
-                dim(),
-            ));
+        if out.len() > FULL_LINES {
+            let more = out.len() - FULL_LINES;
+            out.truncate(FULL_LINES);
+            out.push(Fold::marker(more));
         }
         out
     }
 
-    /// What the block's first row says after its kind.
-    fn target(&self) -> Vec<Span<'static>> {
-        match (self.name.as_str(), mcp_name(&self.name)) {
-            ("update_plan", _) => {
-                let Details::Plan(steps) = &self.details else {
-                    return Vec::new();
-                };
+    /// What the call did, as a row of its own says it: a verb, a server or a tool, and what it acted on.
+    fn act(&self) -> (String, Vec<Span<'static>>) {
+        let target = |text: &str| match text {
+            "" => Vec::new(),
+            text => vec![Span::raw(text.to_owned())],
+        };
+        if self.subagent {
+            return (self.name.clone(), target(&self.summary));
+        }
+        if let Some((server, tool)) = mcp_name(&self.name) {
+            let text = format!("{tool} {}", self.summary);
+            return (server.to_owned(), target(text.trim_end()));
+        }
+        let kind = ToolKind::of(&self.name);
+        let spans = match (kind, &self.details) {
+            (ToolKind::Plan, Details::Plan(steps)) => {
                 let done = steps
                     .iter()
                     .filter(|step| step.status == plan::Status::Completed)
                     .count();
-                vec![Span::raw(format!("{done} of {} steps", steps.len()))]
+                target(&format!("{done} of {} steps", steps.len()))
             }
-            (_, Some((_, tool))) => {
-                let label = if self.verbosity == Verbosity::Normal {
-                    mcp_label(&self.name)
-                } else {
-                    tool
-                };
-                vec![
-                    Span::styled(label.to_owned(), text()),
-                    Span::raw(format!(" {}", self.summary)),
-                ]
+            (ToolKind::Grep | ToolKind::Glob, _) => {
+                let mut spans = target("for ");
+                spans.extend(pattern_spans(&self.summary, &self.scope));
+                spans
             }
-            _ => vec![Span::raw(self.summary.clone())],
-        }
+            _ => target(&self.summary),
+        };
+        let verb = kind.done().or(kind.title()).unwrap_or(&self.name);
+        (verb.to_owned(), spans)
     }
 
-    #[cfg(test)]
-    fn lines(&self, width: usize) -> Vec<Line<'static>> {
-        self.rows(width).into_iter().map(|row| row.line).collect()
-    }
-
-    fn rows(&self, width: usize) -> Vec<Row> {
-        let folded = || {
-            let (block, more) = self.block(width);
-            Fold {
-                shown: block.rows(width),
-                more,
-            }
-            .rows()
-        };
-        let Details::Patch(files) = &self.details else {
-            return folded();
-        };
-        if files.is_empty() {
-            return folded();
-        }
-        let mut out = Vec::new();
-        if self.is_error {
-            out.extend(folded());
-        }
-        for file in files {
-            let collapsed = self.verbosity == Verbosity::Normal && !self.is_error;
-            if !collapsed && !out.is_empty() {
-                out.push(Row::default());
-            }
-            let block = file.block(width, theme(), self.is_error, collapsed);
-            out.extend(
-                Fold {
-                    shown: block.rows(width),
-                    more: usize::from(collapsed),
-                }
-                .rows(),
+    /// The call as a step of the work it was part of: its kind, and what it acted on.
+    fn label(&self) -> (&str, Vec<Span<'static>>) {
+        let tone = super::theme::text();
+        if let Some((server, tool)) = mcp_name(&self.name) {
+            let target = format!("{tool} {}", self.summary);
+            return (
+                server,
+                vec![Span::styled(target.trim_end().to_owned(), tone)],
             );
         }
+        let kind = ToolKind::of(&self.name);
+        let target = match kind {
+            ToolKind::Grep | ToolKind::Glob => pattern_spans(&self.summary, &self.scope),
+            _ => vec![Span::raw(self.summary.clone())],
+        };
+        (
+            kind.word().unwrap_or(&self.name),
+            target
+                .into_iter()
+                .map(|span| Span::styled(span.content, tone.patch(span.style)))
+                .collect(),
+        )
+    }
+
+    /// Whether the call is part of the work around it, rather than something to see on its own.
+    fn joins(&self) -> bool {
+        if self.is_error {
+            return self.missed();
+        }
+        !self.subagent
+            && self.edits.files.is_empty()
+            && !self.running()
+            && !self.facts().1
+            && !matches!(
+                ToolKind::of(&self.name),
+                ToolKind::Patch | ToolKind::Plan | ToolKind::Stdin
+            )
+    }
+
+    /// The command it left running is over.
+    fn ended(&mut self) {
+        // The time so far was only until rho stopped waiting on it.
+        self.seconds = self
+            .command_started
+            .take()
+            .map(|start| start.elapsed().as_secs());
+    }
+
+    /// A command still running, in the background of what rho does next.
+    fn running(&self) -> bool {
+        !self.is_error && (self.command_started.is_some() || self.background())
+    }
+
+    /// The call in rows of its own; `open`, with all that came of it.
+    fn rows(&self, width: usize, open: bool) -> Vec<Row> {
+        let patch = match &self.details {
+            Details::Patch(files) => files.as_slice(),
+            _ => &[],
+        };
+        let mut out = Vec::new();
+        if patch.is_empty() || self.is_error {
+            let (rows, more) = if self.running() {
+                self.running_rows(width, open, 0)
+            } else {
+                self.block(width, open)
+            };
+            out.extend(Fold { shown: rows, more }.rows());
+        }
+        out.extend(patch::rows(patch, 0, self.is_error, width, open));
+        let edits = &self.edits;
+        out.extend(patch::rows(&edits.files, edits.more, false, width, open));
         out
+    }
+
+    /// A command still running: how long it has, and the last it said.
+    fn running_rows(&self, width: usize, open: bool, tick: usize) -> (Vec<Row>, usize) {
+        let facts = [
+            exec_session(&self.output).map(|id| format!("task {id}")),
+            self.command_started
+                .map(|start| duration(start.elapsed().as_secs())),
+        ];
+        let facts: Vec<String> = facts.into_iter().flatten().collect();
+        let mut under = vec![format!("$ {}", self.summary)];
+        under.extend(exec_tail(&self.output).pop());
+        let mut rows = running_rows("Running", &facts.join(" · "), &under, width, tick);
+        let more = exec_lines(&self.output).len();
+        if open {
+            let inner = block::inner(width) - block::INSET;
+            let gutter = |line: Line<'static>| {
+                Row::marked(Span::raw("   "), theme().answer, line.into(), width)
+            };
+            rows.truncate(2);
+            rows.extend(self.result(inner).into_iter().map(gutter));
+        }
+        (rows, more)
     }
 
     /// The call as a block: what it did on its first row, what came of it under; and how many rows of what came
     /// of it the block leaves out, which opening it shows.
-    fn block(&self, width: usize) -> (Block, usize) {
-        let word = kind(&self.name, self.subagent);
+    fn block(&self, width: usize, open: bool) -> (Vec<Row>, usize) {
+        let (verb, target) = self.act();
         let (facts, failed) = self.facts();
-        let status = match (
-            self.is_error || failed,
-            self.command_started.is_some() || self.background(),
-        ) {
-            (true, _) => Status::Failed,
-            (false, true) => Status::Running,
-            (false, false) => Status::Done,
-        };
-        let verbose = self.verbosity == Verbosity::Verbose;
-        let inner = block::inner(width) - if verbose { 0 } else { block::INSET };
+        let failed = self.is_error || failed;
+        let inner = block::inner(width) - block::INSET;
         let mut body = Vec::new();
         let mut more = 0;
-        match self.name.as_str() {
+        match ToolKind::of(&self.name) {
             _ if self.subagent => {
-                if verbose {
+                if open {
                     for call in &self.children {
                         body.extend(plain(&format!("· {call}"), inner, dim()));
                     }
                 }
                 let report = markdown(self.output.trim(), inner);
-                let shown = if verbose { report.len() } else { REPORT_LINES };
+                let shown = if open { report.len() } else { REPORT_LINES };
                 let hidden = report.len().saturating_sub(shown);
                 body.extend(report.into_iter().take(shown));
                 if hidden > 0 {
                     body.push(Fold::marker(hidden));
                 }
-                more = hidden + if verbose { 0 } else { self.children.len() };
+                more = hidden + if open { 0 } else { self.children.len() };
             }
-            "update_plan" => {
+            ToolKind::Plan if !self.is_error => {
                 if let Details::Plan(steps) = &self.details {
                     for step in steps {
                         let (text, style) = step.row();
@@ -365,13 +413,9 @@ impl ToolOutput {
                     }
                 }
             }
-            "exec_command" | "write_stdin" if verbose => body = self.full(inner),
-            "exec_command" if status == Status::Running => {
-                // The live heading refreshes on every tick. Wrap output only when opened.
-                more = usize::from(!self.output.is_empty());
-            }
-            "exec_command" | "write_stdin" => {
-                if failed || self.is_error {
+            _ if open => body = self.result(inner),
+            kind if kind.command() => {
+                if failed {
                     let mut tail = if self.exit_tail.is_empty() {
                         exec_tail(&self.output)
                     } else {
@@ -387,45 +431,28 @@ impl ToolOutput {
                         );
                     }
                     for line in tail {
-                        body.push(Line::styled(clip(&line, inner), text()));
+                        body.push(Line::styled(clip(&line, inner), super::theme::text()));
                     }
                 }
-                more = self.full(inner).len().saturating_sub(body.len());
+                more = self.result(inner).len().saturating_sub(body.len());
             }
-            _ if self.is_error => {
+            _ => {
                 let first = self.output.lines().find(|l| !l.trim().is_empty());
-                body.extend(plain(first.unwrap_or("failed"), inner, text()));
-                more = self.full(inner).len().saturating_sub(body.len());
+                body.extend(plain(
+                    first.unwrap_or("failed"),
+                    inner,
+                    super::theme::text(),
+                ));
+                more = self.result(inner).len().saturating_sub(body.len());
             }
-            _ if verbose => body = self.full(inner),
-            _ => more = self.full(inner).len(),
         }
-        let block = Block::new(word, theme().text, self.target())
+        let rows = Block::new(&verb, theme().text, target)
             .facts(facts)
-            .status(status)
-            .body(body);
-        let block = if !verbose {
-            let verb = match self.name.as_str() {
-                "exec_command" if status == Status::Running => "Running",
-                "exec_command" => "Ran",
-                "write_stdin" => "Input",
-                "update_plan" => "Plan",
-                _ => word,
-            };
-            block.quiet().activity(verb)
-        } else if self.quiet_command() {
-            block.quiet()
-        } else {
-            block
-        };
-        (block, more)
-    }
-
-    fn quiet_command(&self) -> bool {
-        !self.subagent
-            && !self.is_error
-            && ToolKind::of(&self.name).command()
-            && exec_exit(&self.output) == Some(0)
+            .status(if failed { Status::Failed } else { Status::Done })
+            .body(body)
+            .activity()
+            .rows(width);
+        (rows, more)
     }
 
     /// Whether the call left a command running in the background.
@@ -437,13 +464,15 @@ impl ToolOutput {
     /// then how long it ran when that was a second or more.
     fn facts(&self) -> (String, bool) {
         let (facts, failed) = self.outcome_facts();
-        let ran = self
-            .seconds
-            .filter(|s| *s >= 1 && !self.subagent && self.command_started.is_none());
-        match ran {
-            Some(seconds) => (join(facts, &duration(seconds)), failed),
-            None => (facts, failed),
-        }
+        (join(facts, &self.time()), failed)
+    }
+
+    /// How long the call ran, when that was a second or more.
+    fn time(&self) -> String {
+        self.seconds
+            .filter(|s| *s >= 1 && !self.subagent)
+            .map(duration)
+            .unwrap_or_default()
     }
 
     /// What the call came to, for its block's first row, and whether that says it failed.
@@ -461,58 +490,53 @@ impl ToolOutput {
             };
             return (facts, false);
         }
+        if self.missed() {
+            return ("not found".into(), false);
+        }
         if self.is_error {
             return (String::new(), false);
         }
-        if self.verbosity == Verbosity::Normal
-            && let Some(start) = self.command_started
-        {
-            let elapsed = duration(start.elapsed().as_secs());
-            return (
-                match exec_session(&self.output) {
-                    Some(id) => format!("task {id} · background · {elapsed}"),
-                    None => elapsed,
-                },
-                false,
-            );
-        }
         match ToolKind::of(&self.name) {
-            kind if kind.command() => return exec_facts(&self.output, self.verbosity),
+            kind if kind.command() => return exec_facts(&self.output),
             ToolKind::Patch | ToolKind::Plan => return (String::new(), false),
             _ => {}
         }
-        let lines: Vec<_> = self
-            .output
-            .lines()
-            .map(str::trim_end)
-            .filter(|l| !l.trim().is_empty())
-            .collect();
+        // What an MCP result comes to is for its reader; its size says nothing.
         if mcp_name(&self.name).is_some() {
-            return (
-                mcp_result(&lines, self.verbosity == Verbosity::Verbose),
-                false,
-            );
+            return (String::new(), false);
         }
-        (count(&self.name, lines.len()), false)
+        let lines = self.output.lines().filter(|l| !l.trim().is_empty());
+        (count(&self.name, lines.count()), false)
     }
 }
 
-/// How many lines of a subagent's report show in its block, unless verbose.
+/// How many lines of a subagent's report show before it is opened.
 const REPORT_LINES: usize = 3;
 
-/// The word a call is shown under: an MCP tool under its server, a task under its subagent.
-fn kind(name: &str, subagent: bool) -> &str {
-    if subagent {
-        return name;
+/// Something under way: what, for how long, and what about it under that, a line each.
+fn running_rows(what: &str, facts: &str, under: &[String], width: usize, tick: usize) -> Vec<Row> {
+    let fill = theme().answer;
+    let inner = block::inner(width);
+    let mut head = vec![Span::styled(
+        what.to_owned(),
+        bright().add_modifier(Modifier::BOLD),
+    )];
+    if !facts.is_empty() {
+        head.push(Span::styled(format!(" · {facts}"), dim()));
     }
-    ToolKind::of(name)
-        .word()
-        .unwrap_or_else(|| mcp_name(name).map_or(name, |(server, _)| server))
-}
-
-/// A thought's block: about `target`, and how long it went on when that is known.
-fn thought(target: Vec<Span<'static>>, seconds: Option<u64>) -> Block {
-    Block::new("thought", grey(), target).facts(seconds.map(duration).unwrap_or_default())
+    let head = Line::from(block::clip_spans(head, inner));
+    let mut out = vec![Row::marked(
+        Span::styled(block::pulse(tick), accent()),
+        fill,
+        head.into(),
+        width,
+    )];
+    for (i, line) in under.iter().enumerate() {
+        let line = Line::styled(clip(line, inner - block::INSET), dim());
+        let marker = Span::styled(if i == 0 { "  └" } else { "   " }, dim());
+        out.push(Row::marked(marker, fill, line.into(), width));
+    }
+    out
 }
 
 /// A count of a look's results: `871 lines`, `5 matches`, `15 paths`.
@@ -542,311 +566,25 @@ pub(crate) fn tool_scope(name: &str, input: &Value) -> String {
     }
 }
 
-/// A path as a row shows it: its directory grey, its name in the row's tone.
-fn path_spans(path: &str, crossed: bool) -> Vec<Span<'static>> {
-    if crossed {
-        return vec![Span::styled(
-            path.to_owned(),
-            dim().add_modifier(Modifier::CROSSED_OUT),
-        )];
-    }
-    match path.rsplit_once('/') {
-        Some((dir, name)) => vec![
-            Span::styled(format!("{dir}/"), dim()),
-            Span::raw(name.to_owned()),
-        ],
-        None => vec![Span::raw(path.to_owned())],
-    }
-}
-
-/// Paths joined with ` · ` while they fit in `room`, then `+3 more`.
-fn path_list(paths: &[&str], crossed: bool, room: usize) -> Vec<Span<'static>> {
-    let mut out: Vec<Span<'static>> = Vec::new();
-    let mut used = 0;
-    for (i, path) in paths.iter().enumerate() {
-        let sep = if i == 0 { 0 } else { 3 };
-        let rest = paths.len() - i - 1;
-        let tail = match rest {
-            0 => 0,
-            n => format!("  +{n} more").width(),
-        };
-        if i > 0 && used + sep + path.width() + tail > room {
-            out.push(Span::styled(format!("  +{} more", paths.len() - i), dim()));
-            return out;
-        }
-        if i > 0 {
-            out.push(Span::styled(" · ", dim()));
-        }
-        out.extend(path_spans(path, crossed));
-        used += sep + path.width();
-    }
-    block::clip_spans(out, room)
-}
-
 /// A search's pattern, its runs of spaces made one, then where it looked.
-fn pattern_spans(pattern: &str, scope: &str, style: Style) -> Vec<Span<'static>> {
+fn pattern_spans(pattern: &str, scope: &str) -> Vec<Span<'static>> {
     let pattern = pattern.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out = vec![Span::styled(pattern, style)];
+    let mut out = vec![Span::raw(pattern)];
     if !scope.is_empty() {
         out.push(Span::styled(format!("  in {scope}"), dim()));
     }
     out
 }
 
-/// One row of an explored block: the call's kind, what it looked at, and what it found on the right.
-fn look_row(
-    label: Span<'static>,
-    target: impl FnOnce(usize) -> Vec<Span<'static>>,
-    facts: &str,
-    inner: usize,
-) -> Line<'static> {
-    const LABEL: usize = 8;
-    // Preserve the target when the result count would crowd it out.
-    let (facts, room) = if !facts.is_empty() && inner >= LABEL + facts.width() + 10 {
-        (facts, inner - LABEL - facts.width() - 2)
-    } else {
-        ("", inner.saturating_sub(LABEL))
-    };
-    let mut spans = vec![Span::styled(
-        format!("{:<LABEL$}", label.content),
-        label.style,
-    )];
-    let target = block::clip_spans(target(room), room);
-    let used: usize = target.iter().map(|s| s.content.width()).sum();
-    spans.extend(target);
-    if !facts.is_empty() {
-        let gap = inner.saturating_sub(LABEL + used + facts.width());
-        spans.push(Span::raw(" ".repeat(gap)));
-        spans.push(Span::styled(facts.to_owned(), dim()));
-    }
-    Line::from(block::clip_spans(spans, inner))
-}
-
-/// Reads, searches and finds made back to back: one block, a row for each call in the order made. Reads in a
-/// row share one, each file once; a file that isn't there is a grey row in its place. `running` are the looks
-/// still going, shown last.
-fn explored(
-    calls: &[Arc<ToolOutput>],
-    running: &[&Running],
-    width: usize,
-    live: bool,
-    expanded: bool,
-) -> Vec<Row> {
-    let theme = theme();
-    let inner = block::inner(width);
-    let verbose = calls
-        .first()
-        .is_some_and(|c| c.verbosity == Verbosity::Verbose);
-    let compact = !verbose && !live;
-    let inner = if compact { inner - 2 } else { inner };
-    let pattern_style = if compact {
-        text()
-    } else {
-        Style::new().fg(theme.code)
-    };
-    let label = |name: &str| {
-        if compact {
-            Span::styled(ToolKind::of(name).title().unwrap_or("Lookup"), dim())
-        } else {
-            Span::styled(kind(name, false).to_owned(), text())
-        }
-    };
-    let lines_of = |c: &ToolOutput| c.output.lines().filter(|l| !l.trim().is_empty()).count();
-
-    let mut body = Vec::new();
-    let details = verbose || expanded;
-    let runs =
-        calls.chunk_by(|a, b| a.name == "read" && b.name == "read" && a.missed() == b.missed());
-    let mut read = BTreeSet::new();
-    let mut missing = BTreeSet::new();
-    let (mut finds, mut searches) = (0, 0);
-    let mut servers = BTreeSet::new();
-    let mut lookups = 0;
-    for run in runs {
-        let first = &run[0];
-        if let Some((server, _)) = mcp_name(&first.name) {
-            servers.insert(server);
-            lookups += 1;
-            if compact && !expanded {
-                continue;
-            }
-            let label = format!("{server} · {}", mcp_label(&first.name));
-            let mut row = vec![Span::styled(label, dim())];
-            if !first.summary.is_empty() {
-                row.push(Span::raw(format!("  {}", first.summary)));
-            }
-            body.push(Line::from(block::clip_spans(row, inner)));
-            if expanded {
-                body.extend(first.full(inner));
-            }
-            continue;
-        }
-        match first.name.as_str() {
-            "read" if first.missed() => missing.extend(run.iter().map(|c| &c.summary)),
-            "read" => read.extend(run.iter().map(|c| &c.summary)),
-            "glob" => finds += 1,
-            _ => searches += 1,
-        }
-        if compact && !expanded {
-            continue;
-        }
-        let mut paths: Vec<&str> = Vec::new();
-        for call in run {
-            if !paths.contains(&call.summary.as_str()) {
-                paths.push(&call.summary);
-            }
-        }
-        if compact && first.name != "read" {
-            let mut spans = vec![label(&first.name), Span::raw("  ")];
-            spans.extend(pattern_spans(&first.summary, &first.scope, pattern_style));
-            if expanded {
-                spans.push(Span::styled(
-                    format!("  {}", count(&first.name, lines_of(first))),
-                    dim(),
-                ));
-            }
-            body.extend(super::text::wrap(spans, inner, "  "));
-        } else {
-            let row = if first.missed() {
-                look_row(
-                    Span::styled("read", dim()),
-                    |room| path_list(&paths, true, room),
-                    "not found",
-                    inner,
-                )
-            } else if first.name == "read" {
-                let facts = if details {
-                    count("read", run.iter().map(|c| lines_of(c)).sum())
-                } else {
-                    String::new()
-                };
-                look_row(
-                    label("read"),
-                    |room| path_list(&paths, false, room),
-                    &facts,
-                    inner,
-                )
-            } else {
-                let facts = if details {
-                    count(&first.name, lines_of(first))
-                } else {
-                    String::new()
-                };
-                look_row(
-                    label(&first.name),
-                    |_| pattern_spans(&first.summary, &first.scope, pattern_style),
-                    &facts,
-                    inner,
-                )
-            };
-            body.push(row);
-        }
-        if details && !first.missed() {
-            for call in run {
-                if run.len() > 1 {
-                    body.push(Line::styled(clip(&call.summary, inner), bright()));
-                }
-                body.extend(call.full(inner));
-            }
-        }
-    }
-    for call in running {
-        let target = match call.card.name.as_str() {
-            "read" => path_spans(&call.card.summary, false),
-            _ => pattern_spans(&call.card.summary, &call.card.scope, pattern_style),
-        };
-        body.push(look_row(label(&call.card.name), |_| target, "…", inner));
-    }
-
-    let mut facts = Vec::new();
-    if !read.is_empty() {
-        facts.push(counted(read.len(), "file", "files"));
-    }
-    if finds > 0 {
-        facts.push(counted(finds, "find", "finds"));
-    }
-    if searches > 0 {
-        facts.push(counted(searches, "search", "searches"));
-    }
-    if !missing.is_empty() {
-        facts.push(format!("{} not found", missing.len()));
-    }
-    let only_mcp = lookups > 0 && lookups == calls.len();
-    if lookups > 0 {
-        facts.push(if only_mcp {
-            counted(lookups, "call", "calls")
-        } else {
-            counted(lookups, "MCP call", "MCP calls")
-        });
-    }
-    let (word, status) = match live && (verbose || !running.is_empty()) {
-        true => ("exploring", Status::Running),
-        false if only_mcp => ("looked up", Status::Done),
-        false => ("explored", Status::Done),
-    };
-    let servers = servers.into_iter().collect::<Vec<_>>().join(", ");
-    let target = (details && !servers.is_empty())
-        .then(|| Span::raw(servers))
-        .into_iter()
-        .collect();
-    let block = Block::new(word, theme.text, target)
-        .facts(if compact && !expanded {
-            facts.join(", ")
-        } else {
-            facts.join(" · ")
-        })
-        .status(status)
-        .body(body);
-    let block = if compact {
-        let verb = if only_mcp { "Looked up" } else { "Explored" };
-        block.quiet().activity(verb)
-    } else if status == Status::Done {
-        block.quiet()
-    } else {
-        block
-    };
-    Fold {
-        shown: block.rows(width),
-        more: if details { 0 } else { calls.len() },
-    }
-    .rows()
-}
-
 /// How many of a command's last lines of output show under it.
 pub(super) const TAIL_LINES: usize = 3;
 
-/// Counts of MCP output lines, images, and resources, or a preview of a single line.
-fn mcp_result(lines: &[&str], verbose: bool) -> String {
-    let images = lines.iter().filter(|l| l.starts_with("[image ")).count();
-    let resources = lines.iter().filter(|l| l.starts_with("[resource ")).count();
-    let text = lines.len() - images - resources;
-    let mut parts = Vec::new();
-    match text {
-        0 => {}
-        1 if images + resources == 0 => {
-            let line = lines[0].trim();
-            if verbose || (line.width() <= 60 && !line.starts_with(['{', '['])) {
-                return line.to_owned();
-            }
-            parts.push("1 line".to_owned());
-        }
-        1 => parts.push("1 line".to_owned()),
-        n => parts.push(format!("{n} lines")),
-    }
-    let count = |n: usize, one: &str| (n > 0).then(|| counted(n, one, &format!("{one}s")));
-    parts.extend(count(images, "image"));
-    parts.extend(count(resources, "resource"));
-    if parts.is_empty() {
-        return "No output".to_owned();
-    }
-    parts.join(" · ")
-}
-
 /// `head · tail`, or `head` alone.
 fn join(head: String, tail: &str) -> String {
-    match tail {
-        "" => head,
-        tail => format!("{head} · {tail}"),
+    match (head.as_str(), tail) {
+        (_, "") => head,
+        ("", tail) => tail.to_owned(),
+        _ => format!("{head} · {tail}"),
     }
 }
 
@@ -887,12 +625,6 @@ fn reply_rows(text: &str, opens: bool, width: usize) -> Vec<Row> {
         .collect()
 }
 
-/// The grey of facts and hints, as a colour.
-fn grey() -> Color {
-    let theme = theme();
-    theme.dim.unwrap_or(theme.text)
-}
-
 impl Item {
     pub(super) fn command_id(&self) -> Option<&str> {
         match self {
@@ -905,31 +637,39 @@ impl Item {
     pub(super) fn timed_command_head(&self, width: usize, tick: usize) -> Option<Line<'static>> {
         let Item::Tool(tool) = self else { return None };
         tool.command_started?;
-        let mut head = tool.block(width).0.lines(width).into_iter().next()?;
-        if tool.verbosity == Verbosity::Normal {
-            head.spans[0].content = format!("  {}", block::pulse(tick)).into();
-        }
-        Some(head)
+        let (rows, _) = tool.running_rows(width, false, tick);
+        Some(rows.into_iter().next()?.line)
     }
+
+    /// Whether it is part of the run of work around it, which one row stands for.
+    pub(super) fn joins(&self) -> bool {
+        match self {
+            Item::Work | Item::Reasoning { .. } => true,
+            Item::Tool(tool) => tool.joins(),
+            _ => false,
+        }
+    }
+
+    /// Whether it may start such a run: it is part of one now, or will be once its command ends well.
+    pub(super) fn may_join(&self) -> bool {
+        self.joins() || matches!(self, Item::Tool(tool) if tool.running())
+    }
+
     /// Whether it is a plan's block, which a later one in the same turn replaces.
     pub(crate) fn is_plan(&self) -> bool {
         matches!(self, Item::Tool(tool) if tool.name == "update_plan" && !tool.is_error)
     }
 
-    pub(super) fn is_patch(&self) -> bool {
-        matches!(self, Item::Tool(tool) if tool.name == "apply_patch")
-    }
-
     /// Whether Alt-↑↓ stops on it: a block, not an update, a notice or the rest of the answer.
     pub(crate) fn selectable(&self) -> bool {
         match self {
-            Item::User(_) | Item::Reasoning { .. } | Item::Tool(_) | Item::Explored(_) => true,
+            Item::User(_) | Item::Reasoning { .. } | Item::Tool(_) | Item::Work => true,
             Item::Answer { opens, .. } => *opens,
             _ => false,
         }
     }
 
-    /// The item opened in place: a call with all its output, reasoning whole.
+    /// The item opened in place: a call with all that came of it.
     #[cfg(test)]
     pub(crate) fn open_lines(&self, width: usize) -> Vec<Line<'static>> {
         self.open_rows(width)
@@ -938,22 +678,12 @@ impl Item {
             .collect()
     }
 
-    /// The item opened in place, as the transcript holds its rows: a call with all its output, reasoning whole.
+    /// The item opened in place, as the transcript holds its rows: a call with all that came of it.
     pub(crate) fn open_rows(&self, width: usize) -> Vec<Row> {
-        let verbose = |tool: &Arc<ToolOutput>| {
-            let mut tool = (**tool).clone();
-            tool.verbosity = Verbosity::Verbose;
-            Arc::new(tool)
-        };
         match self {
-            Item::Tool(tool) => Item::Tool(verbose(tool)).rows(width),
-            Item::Explored(calls) => std::iter::once(Row::default())
-                .chain(explored(calls, &[], width, false, true))
-                .collect(),
-            Item::Reasoning { text, seconds } => {
-                let body = plain_text(text.trim(), block::inner(width), dim());
+            Item::Tool(tool) => {
                 let mut out = vec![Row::default()];
-                out.extend(thought(Vec::new(), *seconds).text(body).rows(width));
+                out.extend(tool.rows(width, true));
                 out
             }
             other => other.rows(width),
@@ -979,11 +709,6 @@ impl Item {
                 },
                 _ => tool.output.trim().to_owned(),
             },
-            Item::Explored(calls) => calls
-                .iter()
-                .map(|c| c.summary.as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
             _ => String::new(),
         }
     }
@@ -994,8 +719,9 @@ impl Item {
             Item::User(_) => "your message".into(),
             Item::Answer { .. } => "the answer".into(),
             Item::Reasoning { .. } => "the thought".into(),
-            Item::Tool(tool) => format!("the {} block", kind(&tool.name, tool.subagent)),
-            Item::Explored(_) => "the explored block".into(),
+            Item::Tool(tool) if tool.subagent => format!("the {} report", tool.name),
+            Item::Tool(tool) => format!("the {} call", tool.label().0),
+            Item::Work => "the work".into(),
             _ => "it".into(),
         }
     }
@@ -1006,29 +732,9 @@ impl Item {
         self.rows(width).into_iter().map(|row| row.line).collect()
     }
 
-    /// Completed summaries can sit together without joining their selection targets.
-    pub(super) fn summary(&self) -> bool {
-        match self {
-            Self::Explored(calls) => calls
-                .first()
-                .is_some_and(|c| c.verbosity == Verbosity::Normal),
-            Self::Tool(tool) => {
-                tool.verbosity == Verbosity::Normal
-                    && !tool.is_error
-                    && !tool.subagent
-                    && tool.name != "update_plan"
-                    && tool.command_started.is_none()
-                    && (!ToolKind::of(&tool.name).command() || tool.quiet_command())
-            }
-            _ => false,
-        }
-    }
-
     pub(super) fn rows_after(&self, previous: &[Item], width: usize) -> Vec<Row> {
         let mut rows = self.rows(width);
-        if self.summary() && previous.last().is_some_and(Item::summary) {
-            rows.remove(0);
-        } else if matches!(
+        if matches!(
             self,
             Self::Answer { opens: true, .. } | Self::Update { opens: true, .. }
         ) && reply_gap(previous)
@@ -1069,25 +775,9 @@ impl Item {
                 }
                 out.extend(reply_rows(text.trim_end(), *opens, width));
             }
-            Item::Reasoning { text, seconds } => {
-                let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-                let first = first.trim().trim_matches('*').to_owned();
-                // Opened, the whole thought shows under the head: more than the head has when it goes on past
-                // its first line, or that line is cut.
-                let facts = seconds.map(duration).unwrap_or_default();
-                let rows = plain_text(text.trim(), inner, dim()).len();
-                let cut = "thought  ".len() + first.width() + facts.width() + 2 > inner;
-                let more = rows.saturating_sub(usize::from(!cut));
-                out.extend(
-                    Fold {
-                        shown: thought(vec![Span::styled(first, dim())], *seconds).rows(width),
-                        more,
-                    }
-                    .rows(),
-                );
-            }
-            Item::Tool(tool) => out.extend(tool.rows(width)),
-            Item::Explored(calls) => out.extend(explored(calls, &[], width, false, false)),
+            // Drawn as part of their run.
+            Item::Work | Item::Reasoning { .. } => out.clear(),
+            Item::Tool(tool) => out.extend(tool.rows(width, false)),
             Item::Notice(Level::Info, text) => out.extend(block::notice_rows(text, width)),
             Item::Facts(text) => {
                 // Right under the turn's last block, dim.
@@ -1173,46 +863,11 @@ fn mcp_name(name: &str) -> Option<(&str, &str)> {
         .filter(|(server, tool)| !server.is_empty() && !tool.is_empty())
 }
 
-/// Known lookups for display grouping. Names are scoped to their server; this has no effect on approvals.
-fn mcp_lookup(name: &str) -> Option<&'static str> {
-    Some(match mcp_name(name)? {
-        ("slack", "slack_search_public" | "slack_search") => "Search",
-        ("slack", "slack_read_thread") => "Read thread",
-        ("slack", "slack_read_channel") => "Read channel",
-        ("KnowledgeBase", "search") => "Search knowledge",
-        ("KnowledgeBase", "search_spaces") => "Find spaces",
-        ("KnowledgeBase", "get_document") => "Read source",
-        ("KnowledgeBase", "get_skill" | "read_skill_file") => "Read skill",
-        ("KnowledgeBase", "list_spaces") => "List spaces",
-        ("KnowledgeBase", "list_skills") => "List skills",
-        ("atlassian", "searchJiraIssuesUsingJql") => "Search Jira",
-        ("atlassian", "getJiraIssue") => "Read Jira issue",
-        ("atlassian", "getAccessibleAtlassianResources") => "List sites",
-        ("atlassian", "executeRead") => "Read",
-        ("atlassian", "discover") => "Discover operations",
-        ("atlassian", "searchConfluence" | "search") => "Search",
-        ("atlassian", "getConfluenceContent") => "Read page",
-        _ => return None,
-    })
-}
-
-fn mcp_label(name: &str) -> &str {
-    match mcp_name(name) {
-        Some(("KnowledgeBase", "assess_answer")) => "Assess answer",
-        Some(("atlassian", "executeWrite")) => "Write",
-        Some(("atlassian", "executeDestructive")) => "Destructive operation",
-        Some((_, tool)) => mcp_lookup(name).unwrap_or(tool),
-        None => name,
-    }
-}
-
-/// Summarize the target in Normal mode without falling back to dumping MCP argument JSON.
-fn display_summary(name: &str, input: &Value, verbosity: Verbosity) -> String {
-    if verbosity == Verbosity::Verbose {
-        return tool_summary(name, input);
-    }
+/// What a call acts on, in a few words. An MCP call whose input doesn't name it shows without one, rather than with
+/// its JSON.
+fn display_summary(name: &str, input: &Value) -> String {
     if let Some((tool, inner)) = through_catalog(name, input) {
-        return display_summary(&tool, &inner, verbosity);
+        return display_summary(&tool, &inner);
     }
     if mcp_name(name).is_none() {
         return tool_summary(name, input);
@@ -1379,19 +1034,22 @@ struct CallCard {
     summary: String,
     scope: String,
     details: Details,
+    /// The files it changed, for a command.
+    edits: patch::Edits,
     tool: String,
     input: Value,
 }
 
 impl CallCard {
-    fn new(name: &str, input: &Value, verbosity: Verbosity) -> Self {
+    fn new(name: &str, input: &Value) -> Self {
         let (shown, subagent) = shown_name(name, input);
         Self {
             name: shown,
             subagent,
-            summary: display_summary(name, input, verbosity),
+            summary: display_summary(name, input),
             scope: tool_scope(name, input),
             details: tool_details(name, input),
+            edits: patch::Edits::default(),
             tool: name.to_owned(),
             input: input.clone(),
         }
@@ -1405,8 +1063,19 @@ impl CallCard {
             summary: String::new(),
             scope: String::new(),
             details: Details::None,
+            edits: patch::Edits::default(),
             tool: String::new(),
             input: Value::Null,
+        }
+    }
+
+    /// Takes the files the call changed, as its tool recorded them.
+    fn edited(&mut self, edits: patch::Edits, failed: bool) {
+        match &mut self.details {
+            // A patch that failed shows what it attempted.
+            Details::Patch(files) if !failed => *files = edits.files,
+            Details::Patch(_) => {}
+            _ => self.edits.extend(edits),
         }
     }
 
@@ -1429,6 +1098,7 @@ impl CallCard {
             children,
             subagent: self.subagent,
             details: self.details,
+            edits: self.edits,
             ..Default::default()
         }
     }
@@ -1444,10 +1114,10 @@ struct Running {
 }
 
 impl Running {
-    fn new(call_id: &str, name: &str, input: &Value, verbosity: Verbosity) -> Self {
+    fn new(call_id: &str, name: &str, input: &Value) -> Self {
         Self {
             call_id: call_id.to_owned(),
-            card: CallCard::new(name, input, verbosity),
+            card: CallCard::new(name, input),
             children: Vec::new(),
             started: Instant::now(),
         }
@@ -1457,9 +1127,9 @@ impl Running {
 /// The display state of one session.
 ///
 /// A reply goes to the scrollback as it streams, not when it ends: the answer paragraph by paragraph (at blank
-/// lines outside code blocks, so its markdown renders as a whole). Reasoning stays live while it goes on, its
-/// latest lines showing, and goes to the scrollback as one line once the answer (or a tool call) starts. Only
-/// the part still being written is live, so text never moves once it is on the screen.
+/// lines outside code blocks, so its markdown renders as a whole). Reasoning goes there whole once the answer (or a
+/// tool call) starts, to be read among the calls it came between. Only the part still being written is live, so text
+/// never moves once it is on the screen.
 pub(crate) struct View {
     committed: Vec<Item>,
     /// The model calls of the turn under way, for the line under it.
@@ -1476,10 +1146,8 @@ pub(crate) struct View {
     thinking_since: Option<Instant>,
     running: Vec<Running>,
     commands: BTreeMap<u32, Arc<ToolOutput>>,
-    /// The diffs `apply_patch` recorded, by call id, for replaying its cards.
-    edits: HashMap<String, Vec<patch::FileEdit>>,
-    /// Reads and searches finished back to back, shown live until something else comes.
-    exploring: Vec<Arc<ToolOutput>>,
+    /// The diffs patches and commands recorded, by call id, for replaying them.
+    edits: HashMap<String, patch::Edits>,
     /// Whether the message streaming now is an update rather than the answer, whether its first paragraph is
     /// in the scrollback, and whether this model call streamed any text.
     update: bool,
@@ -1499,8 +1167,6 @@ pub(crate) struct View {
     pub(crate) activity: Activity,
     /// When the turn started.
     pub(crate) since: Option<Instant>,
-    /// How much of each call the scrollback shows.
-    pub(crate) verbosity: Verbosity,
     /// Whether this turn showed a plan, which the transcript keeps as one block, brought up to date.
     planned: bool,
 }
@@ -1560,7 +1226,6 @@ impl View {
             thinking_since: None,
             running: Vec::new(),
             commands: BTreeMap::new(),
-            exploring: Vec::new(),
             update: false,
             opened: false,
             streamed_text: false,
@@ -1571,8 +1236,6 @@ impl View {
             cleared: false,
             activity: Activity::Idle,
             since: None,
-            // The app sets its own; a subagent's view shows each call.
-            verbosity: Verbosity::Normal,
             planned: false,
         }
     }
@@ -1581,7 +1244,7 @@ impl View {
         self.activity != Activity::Idle
     }
 
-    /// Adds a finished item, after the reads and searches before it.
+    /// Adds an item, in place of the one its command had.
     pub(crate) fn push(&mut self, item: Item) {
         // During replay several polls can arrive before the transcript drains the queue.
         if let Some(id) = item.command_id()
@@ -1593,23 +1256,7 @@ impl View {
             *command = item;
             return;
         }
-        self.flush_explored();
         self.committed.push(item);
-    }
-
-    /// The reads and searches made back to back go to the scrollback as one item.
-    fn flush_explored(&mut self) {
-        if !self.exploring.is_empty() {
-            let calls = std::mem::take(&mut self.exploring);
-            let batch = Item::Explored(calls);
-            if !self
-                .committed
-                .last_mut()
-                .is_some_and(|last| last.merge_exploration(&batch))
-            {
-                self.committed.push(batch);
-            }
-        }
     }
 
     /// A turn done: the step its plan left in progress is done too, and the plan's block says so.
@@ -1628,7 +1275,6 @@ impl View {
             name: "update_plan".into(),
             output: "Plan updated".into(),
             details: Details::Plan(self.plan.clone()),
-            verbosity: self.verbosity,
             ..ToolOutput::default()
         })));
     }
@@ -1672,7 +1318,6 @@ impl View {
     pub(crate) fn clear(&mut self) {
         self.committed.clear();
         self.commands.clear();
-        self.exploring.clear();
         self.plan.clear();
         self.changes.clear();
         self.cleared = true;
@@ -1697,7 +1342,7 @@ impl View {
             if let Content::ToolCall { id, name, input } = content
                 && !answered.contains(id.as_str())
             {
-                self.start_call(Running::new(id, name, input, self.verbosity));
+                self.running.push(Running::new(id, name, input));
             }
         }
         self.activity = if self.running.is_empty() {
@@ -1764,54 +1409,38 @@ impl View {
         std::mem::take(&mut self.committed)
     }
 
-    fn start_call(&mut self, call: Running) {
-        if self.verbosity == Verbosity::Normal && call.card.name == "exec_command" {
-            self.push(Item::Tool(Arc::new(ToolOutput {
-                name: call.card.name.clone(),
-                summary: call.card.summary.clone(),
-                command_id: Some(call.call_id.clone()),
-                command_started: Some(call.started),
-                ..Default::default()
-            })));
-        }
-        self.running.push(call);
-    }
-
     fn finish_tool(&mut self, call_id: &str, mut tool: ToolOutput) {
-        tool.verbosity = self.verbosity;
         if tool.name == "exec_command" {
             tool.command_id = Some(call_id.to_owned());
         }
         self.planned |= tool.name == "update_plan" && !tool.is_error;
-        if self.verbosity == Verbosity::Normal && !tool.is_error {
-            if tool.name == "exec_command"
-                && let Some(session) = exec_session(&tool.output)
+        let changes = tool.edits.files.iter().map(|file| file.counts()).collect();
+        self.count_changes(changes);
+        if let Details::Stdin { session, wait } = tool.details {
+            // What changed while it was waited on is the command's doing.
+            if let Some(command) = self.commands.get_mut(&session)
+                && !tool.edits.files.is_empty()
             {
-                let command = Arc::new(tool);
-                self.commands.insert(session, command.clone());
-                self.push(Item::Tool(command));
+                let edits = std::mem::take(&mut tool.edits);
+                Arc::make_mut(command).edits.extend(edits);
+                let item = Item::Tool(command.clone());
+                self.push(item);
+            }
+            if !tool.is_error && self.update_command(session, &tool.output) && wait {
                 return;
             }
-            if let Details::Stdin { session, wait } = tool.details
-                && self.update_command(session, &tool.output)
-                && wait
-            {
-                return;
-            }
+        }
+        if !tool.is_error
+            && tool.name == "exec_command"
+            && let Some(session) = exec_session(&tool.output)
+        {
+            let command = Arc::new(tool);
+            self.commands.insert(session, command.clone());
+            self.push(Item::Tool(command));
+            return;
         }
         tool.command_started = None;
-        let local_lookup = looks(&tool.name)
-            && (!tool.is_error || (self.verbosity == Verbosity::Verbose && tool.missed()));
-        let mcp_lookup = self.verbosity == Verbosity::Normal
-            && !tool.is_error
-            && mcp_lookup(&tool.name).is_some();
-        let looked = !tool.subagent && (local_lookup || mcp_lookup);
-        let tool = Arc::new(tool);
-        if looked {
-            self.exploring.push(tool);
-        } else {
-            self.push(Item::Tool(tool));
-        }
+        self.push(Item::Tool(Arc::new(tool)));
     }
 
     /// Fold a poll into its command. Preserve earlier chunks for Enter and for the final diagnostic.
@@ -1835,7 +1464,7 @@ impl View {
         };
         cmd.output = format!("{header}Output:\n{body}{chunk}");
         if exec_exit(report).is_some() {
-            cmd.command_started = None;
+            cmd.ended();
         }
         let item = Item::Tool(command.clone());
         if exec_exit(report).is_some() {
@@ -1846,15 +1475,12 @@ impl View {
     }
 
     pub(super) fn command_exit(&mut self, session: u32, code: i32, tail: Vec<String>) -> bool {
-        if self.verbosity != Verbosity::Normal {
-            return false;
-        }
         let Some(command) = self.commands.get_mut(&session) else {
             return false;
         };
         let cmd = Arc::make_mut(command);
         cmd.exit_tail = tail;
-        cmd.command_started = None;
+        cmd.ended();
         let body = cmd
             .output
             .split_once("Output:\n")
@@ -1865,95 +1491,55 @@ impl View {
         true
     }
 
-    pub(crate) fn running_label(&self) -> Option<String> {
-        let call = self.running.iter().find(|call| {
-            if self.verbosity == Verbosity::Verbose {
-                return true;
+    /// The calls running now: a subagent with its latest calls under it. One that is over in a moment never shows.
+    pub(crate) fn running_lines(&self, width: usize, tick: usize) -> Vec<Row> {
+        const MOMENT: std::time::Duration = std::time::Duration::from_secs(1);
+        let mut out: Vec<Row> = Vec::new();
+        for call in &self.running {
+            // A command waited on has a row of its own already.
+            let waits = match &call.card.details {
+                Details::Stdin { session, wait } => *wait && self.commands.contains_key(session),
+                _ => false,
+            };
+            let elapsed = call.started.elapsed();
+            if waits || elapsed < MOMENT {
+                continue;
             }
-            match &call.card.details {
-                Details::Stdin {
-                    session,
-                    wait: true,
-                } => !self.commands.contains_key(session),
-                _ => call.card.name != "exec_command",
-            }
-        })?;
-        let mut label = match (self.verbosity, mcp_name(&call.card.name)) {
-            (Verbosity::Normal, Some((server, _))) => {
-                format!("{server} · {}", mcp_label(&call.card.name))
-            }
-            _ => match (
-                ToolKind::of(&call.card.name).running(),
-                call.card.name.as_str(),
-            ) {
-                (Some(running), _) => running,
-                (None, "explore") => "Exploring",
-                (None, other) => other,
-            }
-            .to_owned(),
-        };
-        if !call.card.summary.is_empty() {
-            label.push(' ');
-            label.push_str(&call.card.summary);
-        }
-        if let Some(latest) = call.children.last() {
-            label.push_str(&format!(" · {latest}"));
-        }
-        if self.running.len() > 1 {
-            label.push_str(&format!(" (+{} more)", self.running.len() - 1));
-        }
-        Some(label)
-    }
-
-    /// The calls running now, as blocks: a subagent with its latest calls under it.
-    pub(crate) fn running_lines(&self, width: usize) -> Vec<Line<'static>> {
-        if self.verbosity == Verbosity::Normal {
-            return Vec::new();
-        }
-        let inner = block::inner(width);
-        let mut out = Vec::new();
-        // Looks still going are rows of the block the looks before them made.
-        let (looking, others): (Vec<&Running>, Vec<&Running>) = self
-            .running
-            .iter()
-            .partition(|call| looks(&call.card.name) && !call.card.subagent);
-        if !self.exploring.is_empty() || !looking.is_empty() {
-            out.extend(
-                explored(&self.exploring, &looking, width, true, false)
-                    .into_iter()
-                    .map(|row| row.line),
-            );
-        }
-        for call in others {
             if !out.is_empty() {
-                out.push(Line::default());
+                out.push(Row::default());
             }
-            let word = kind(&call.card.name, call.card.subagent);
-            let shown = call.children.len().saturating_sub(LIVE_CHILDREN);
-            let body = call.children[shown..]
-                .iter()
-                .map(|child| Line::styled(clip(child, inner), dim()))
-                .collect();
-            let mut facts = duration(call.started.elapsed().as_secs());
-            if call.card.subagent && !call.children.is_empty() {
-                facts = format!(
-                    "{} · {facts}",
-                    counted(call.children.len(), "call", "calls")
-                );
-            }
-            out.extend(
-                Block::new(
-                    word,
-                    theme().text,
-                    vec![Span::raw(call.card.summary.clone())],
-                )
-                .facts(facts)
-                .status(Status::Running)
-                .body(body)
-                .lines(width),
-            );
+            let card = &call.card;
+            let mut facts = duration(elapsed.as_secs());
+            let mut under = Vec::new();
+            let what = if card.subagent {
+                if !call.children.is_empty() {
+                    let calls = counted(call.children.len(), "call", "calls");
+                    facts = format!("{calls} · {facts}");
+                }
+                under.push(card.summary.clone());
+                let shown = call.children.len().saturating_sub(LIVE_CHILDREN);
+                under.extend_from_slice(&call.children[shown..]);
+                card.name.clone()
+            } else if let Some((server, tool)) = mcp_name(&card.name) {
+                under.push(format!("{tool} {}", card.summary));
+                server.to_owned()
+            } else {
+                let kind = ToolKind::of(&card.name);
+                under.push(match kind {
+                    ToolKind::Exec => format!("$ {}", card.summary),
+                    _ => card.summary.clone(),
+                });
+                kind.running().unwrap_or(&card.name).to_owned()
+            };
+            under.retain(|line| !line.trim().is_empty());
+            out.extend(running_rows(&what, &facts, &under, width, tick));
         }
         out
+    }
+
+    /// The tokens the model wrote this turn, in the calls it finished.
+    pub(super) fn written(&self) -> u64 {
+        self.turn_calls.iter().map(|call| call.output).sum()
     }
 
     /// Ends the reasoning: it goes to the scrollback whole.
@@ -1963,7 +1549,7 @@ impl View {
             .thinking_since
             .take()
             .map(|since| since.elapsed().as_secs());
-        if self.verbosity == Verbosity::Verbose && !reasoning.trim().is_empty() {
+        if !reasoning.trim().is_empty() {
             self.push(Item::Reasoning {
                 text: reasoning.trim().to_owned(),
                 seconds,
@@ -2008,7 +1594,7 @@ impl View {
         }
     }
 
-    /// Keeps the diffs `apply_patch` recorded in a session's entries, for the next [`replay_with`](Self::replay_with).
+    /// Keeps the diffs patches and commands recorded in a session's entries, for the next [`replay_with`](Self::replay_with).
     pub(crate) fn recall_edits(&mut self, entries: &[manifatura::Entry]) {
         self.edits = entries
             .iter()
@@ -2035,7 +1621,6 @@ impl View {
         subagent_calls: &mut std::collections::HashMap<String, Vec<String>>,
     ) {
         self.commands.clear();
-        self.exploring.clear();
         let mut calls = std::collections::HashMap::new();
         // Each turn's line goes after it: before the next user message, and after the last turn.
         let mut facts = std::mem::take(&mut self.turn_facts).into_iter();
@@ -2045,7 +1630,6 @@ impl View {
                 if turns > 0
                     && let Some(Some(line)) = facts.next()
                 {
-                    self.flush_explored();
                     self.push(Item::Facts(line));
                 }
                 turns += 1;
@@ -2063,13 +1647,11 @@ impl View {
                             self.command_exit(id, code, Vec::new());
                         }
                     }
-                    (Role::User, Content::Text { text, .. })
-                        if text != super::WAKE || self.verbosity == Verbosity::Verbose =>
-                    {
+                    (Role::User, Content::Text { text, .. }) if text != super::WAKE => {
                         self.push(Item::User(typed(text)))
                     }
                     (Role::Assistant, Content::Thinking { text, .. })
-                        if self.verbosity == Verbosity::Verbose && !text.trim().is_empty() =>
+                        if !text.trim().is_empty() =>
                     {
                         self.push(Item::Reasoning {
                             text: text.trim().to_owned(),
@@ -2081,7 +1663,7 @@ impl View {
                     }
                     (Role::Assistant, Content::ToolCall { id, name, input }) => {
                         // What it did to the plan and the files counts once its result says it worked.
-                        calls.insert(id.clone(), CallCard::new(name, input, self.verbosity));
+                        calls.insert(id.clone(), CallCard::new(name, input));
                     }
                     (
                         Role::Tool,
@@ -2100,11 +1682,8 @@ impl View {
                             true => subagent_calls.remove(call_id).unwrap_or_default(),
                             false => Vec::new(),
                         };
-                        if let (Details::Patch(_), Some(files)) =
-                            (&card.details, self.edits.get(call_id))
-                            && !is_error
-                        {
-                            card.details = Details::Patch(files.clone());
+                        if let Some(edits) = self.edits.remove(call_id) {
+                            card.edited(edits, *is_error);
                         }
                         self.finish_tool(call_id, card.finish(output, *is_error, children, None));
                     }
@@ -2112,7 +1691,6 @@ impl View {
                 }
             }
         }
-        self.flush_explored();
         if turns > 0
             && let Some(Some(line)) = facts.next()
         {
@@ -2189,7 +1767,7 @@ impl View {
                 ..
             } => {
                 // What it does to the plan and the files counts once it succeeds, as when read back.
-                self.start_call(Running::new(call_id, name, input, self.verbosity));
+                self.running.push(Running::new(call_id, name, input));
                 self.activity = Activity::Running;
             }
             Event::ActionLog { call_id, text, .. } => {
@@ -2198,14 +1776,10 @@ impl View {
                 }
             }
             Event::Custom { kind, data, .. } if kind == crate::tools::patch::KIND => {
-                if let Some((call_id, files)) = patch::recorded(data)
-                    && let Some(running) = self
-                        .running
-                        .iter_mut()
-                        .find(|r| r.call_id == call_id && r.card.name == "apply_patch")
+                if let Some((call_id, edits)) = patch::recorded(data)
+                    && let Some(running) = self.running.iter_mut().find(|r| r.call_id == call_id)
                 {
-                    running.card.details = Details::Patch(files.clone());
-                    self.edits.insert(call_id, files);
+                    running.card.edited(edits, false);
                 }
             }
             Event::ActionResult {
@@ -2243,9 +1817,6 @@ impl View {
                     },
                 };
                 self.finish_tool(call_id, tool);
-                if self.verbosity == Verbosity::Normal && self.running.is_empty() {
-                    self.flush_explored();
-                }
                 self.activity = match self.running.is_empty() {
                     true => Activity::Thinking,
                     false => Activity::Running,
@@ -2268,12 +1839,11 @@ impl View {
             Event::TurnCompleted { result, .. } => {
                 // What an interrupted reply got to stays on the screen.
                 self.finish_reply();
-                self.flush_explored();
                 if result.is_ok() {
                     self.finish_plan();
                 }
                 for call in std::mem::take(&mut self.running) {
-                    if call.card.name == "exec_command" && self.verbosity == Verbosity::Normal {
+                    if call.card.name == "exec_command" {
                         self.finish_tool(
                             &call.call_id,
                             ToolOutput {
@@ -2314,33 +1884,9 @@ impl View {
         self.opened && !self.streaming[self.streamed..].trim().is_empty()
     }
 
-    /// The live part: what is being written and not yet in the scrollback (the reasoning's latest lines, the
-    /// answer's unfinished paragraph), limited to its last `max` lines.
+    /// The live part: what is being written and not yet in the scrollback, limited to its last `max` lines.
     pub(crate) fn live_rows(&self, width: usize, max: usize) -> Vec<Row> {
         let mut out = Vec::new();
-        if self.verbosity == Verbosity::Verbose && !self.reasoning.trim().is_empty() {
-            let inner = block::inner(width);
-            let tail: Vec<_> = self
-                .reasoning
-                .lines()
-                .rev()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .take(max.saturating_sub(1))
-                .collect();
-            let body = tail
-                .into_iter()
-                .rev()
-                .flat_map(|line| plain(line, inner, dim()))
-                .collect();
-            let seconds = self.thinking_since.map(|since| since.elapsed().as_secs());
-            out.extend(
-                thought(Vec::new(), seconds)
-                    .status(Status::Running)
-                    .body(body)
-                    .rows(width),
-            );
-        }
         let text = &self.streaming[self.streamed..];
         if !text.trim().is_empty() {
             out.extend(reply_rows(text, !self.opened, width));
@@ -2503,9 +2049,11 @@ mod tests {
             name: "task".into(),
             input: json!({ "agent": "explore", "description": "where main is", "prompt": "Find main." }),
         });
+        assert!(view.running_lines(60, 0).is_empty(), "only just started");
+        view.running[0].started -= std::time::Duration::from_secs(5);
         assert_eq!(
-            view.running_label().as_deref(),
-            Some("Exploring where main is")
+            squash(&view.running_lines(60, 0)),
+            ["• explore · 5s", "└ where main is"]
         );
         for text in [
             r#"glob {"pattern":"**/*.rs"}"#,
@@ -2518,8 +2066,13 @@ mod tests {
             });
         }
         assert_eq!(
-            view.running_label().as_deref(),
-            Some("Exploring where main is · Search fn main")
+            squash(&view.running_lines(60, 0)),
+            [
+                "• explore · 2 calls · 5s",
+                "└ where main is",
+                "Find **/*.rs",
+                "Search fn main"
+            ]
         );
         view.apply(&Event::ActionResult {
             turn,
@@ -2532,7 +2085,7 @@ mod tests {
         let items = view.take_committed();
         let lines = squash(&items[0].lines(60));
         assert!(
-            lines[1].starts_with("◦ explore where main is 2 calls · ") && lines[1].ends_with('s'),
+            lines[1].starts_with("explore where main is 2 calls · ") && lines[1].ends_with('s'),
             "{lines:?}"
         );
         assert_eq!(lines[2..], ["main is in src/main.rs:1"]);
@@ -2557,7 +2110,16 @@ mod tests {
             sent: crate::ui::tool_result(output, false),
             duration_ms: 0,
         });
-        squash(&view.take_committed()[0].lines(80))
+        shown(view.take_committed().remove(0), false)
+    }
+
+    /// What the transcript shows of a call on its own, or opened.
+    fn shown(item: Item, open: bool) -> Vec<String> {
+        squash(&match (item.joins(), open) {
+            (true, _) => work::head(&[Item::Work, item], 80, open),
+            (false, false) => item.rows(80),
+            (false, true) => item.open_rows(80),
+        })
     }
 
     #[test]
@@ -2571,28 +2133,66 @@ mod tests {
         let lines = finished("exec_command", input, report);
         assert_eq!(
             lines[1..],
-            ["• Running npm run dev (outside the sandbox) task 3 · background · 0s"]
+            [
+                "• Running · task 3 · 0s",
+                "└ $ npm run dev (outside the sandbox)",
+                "ready"
+            ]
         );
         let lines = finished(
             "write_stdin",
             json!({"session_id": 3, "chars": "\u{3}"}),
             "Process exited with code 130\nOutput:\n",
         );
-        assert_eq!(lines[1], "✗ Input interrupt 3 exit 130");
+        assert_eq!(lines[1], "✗ Sent interrupt 3 exit 130");
     }
 
     #[test]
-    fn an_mcp_tool_shows_its_server_and_what_it_returned() {
-        let lines = finished(
-            "exa__web_search",
-            json!({"query": "ratatui"}),
-            "first\n[image image/png]\nsecond",
+    fn an_mcp_tool_shows_its_server_and_opens_to_its_fields() {
+        let input = json!({"query": "ratatui"});
+        assert_eq!(
+            finished("exa__web_search", input.clone(), "first\nsecond"),
+            ["", "exa web_search ratatui"]
         );
-        assert_eq!(lines, ["", "◦ exa web_search ratatui 2 lines · 1 image"]);
         // Through the catalog it shows as the tool it runs.
-        let input = json!({"name": "exa__web_search", "input": {"query": "ratatui"}});
-        let lines = finished("run_tool", input, "one result");
-        assert_eq!(lines, ["", "◦ exa web_search ratatui one result"]);
+        let input = json!({"name": "exa__web_search", "input": input});
+        assert_eq!(
+            finished("run_tool", input, "one result"),
+            ["", "exa web_search ratatui"]
+        );
+        let result = json!({
+            "content": "# rho\n\nA coding agent.",
+            "range": {"from": 64, "to": 86},
+            "tags": ["a", "b"],
+            "a_rather_long_field_name": [{"deep": 1}],
+            "more": null
+        });
+        let call = CallCard::new("memento__read", &json!({"path": "rho.md"}));
+        let item = Item::Tool(Arc::new(call.finish(
+            &result.to_string(),
+            false,
+            vec![],
+            None,
+        )));
+        assert_eq!(
+            shown(item, true),
+            [
+                "",
+                "▾ memento read rho.md",
+                "a_rather_long_field_name",
+                "[",
+                "{",
+                "\"deep\": 1",
+                "}",
+                "]",
+                "content # rho",
+                "",
+                "A coding agent.",
+                "more null",
+                "range from 64, to 86",
+                "tags a, b",
+            ]
+        );
     }
 
     #[test]
@@ -2620,7 +2220,7 @@ mod tests {
             ["Search fn main", "linear · list_issues bug"]
         );
 
-        // Verbose lists them all under the subagent, then its report.
+        // Opened, it lists them all, then its report.
         let parent = [
             Message::user("look"),
             Message::new(
@@ -2642,24 +2242,23 @@ mod tests {
         ];
         let mut calls = [("t1".to_owned(), subagent_calls(&child))].into();
         let mut view = View::new();
-        view.verbosity = Verbosity::Verbose;
         view.replay_with(&parent, &mut calls);
         let full: Vec<String> = view
             .take_committed()
             .iter()
-            .flat_map(|item| squash(&item.lines(80)))
+            .flat_map(|item| squash(&item.open_lines(80)))
             .collect();
         let at = |text: &str| {
             full.iter()
                 .position(|l| l == text)
                 .unwrap_or_else(|| panic!("{text}: {full:?}"))
         };
-        assert!(at("▎ · Search fn main") < at("▎ · linear · list_issues bug"));
-        assert!(at("▎ · linear · list_issues bug") < at("▎ It is in src/main.rs."));
+        assert!(at("· Search fn main") < at("· linear · list_issues bug"));
+        assert!(at("· linear · list_issues bug") < at("It is in src/main.rs."));
     }
 
     #[test]
-    fn a_patch_summarizes_each_file() {
+    fn a_patch_shows_each_file_and_its_diff() {
         let patch = "*** Begin Patch\n*** Update File: src/a.rs\n@@ fn a\n-    old();\n+    new();\n*** Add File: b.md\n+# B\n*** End Patch";
         let lines = finished(
             "apply_patch",
@@ -2668,8 +2267,176 @@ mod tests {
         );
         assert_eq!(
             lines,
-            ["", "◦ Edited src/a.rs +1 −1", "◦ Edited b.md +1 −0",]
+            [
+                "",
+                "Edited src/a.rs +1 −1",
+                "- old();",
+                "+ new();",
+                "",
+                "Edited b.md +1 −0",
+                "+ # B"
+            ]
         );
+    }
+
+    #[test]
+    fn a_command_that_changed_files_shows_them_live_and_on_replay() {
+        let record = |id: &str, path: &str, more: u64| {
+            json!({"call_id": id, "more": more, "files": [{
+                "path": path, "single_side": false,
+                "hunks": [{"old": 7, "new": 7, "lines": ["-old", "+new"]}]
+            }]})
+        };
+        let steps = [
+            (
+                "c",
+                "exec_command",
+                json!({"cmd": "sed -i s/old/new/ a.rs"}),
+                record("c", "a.rs", 2),
+                "Process running with session ID 3\nOutput:\n",
+            ),
+            (
+                "p",
+                "write_stdin",
+                json!({"session_id": 3}),
+                record("p", "b.rs", 0),
+                "Process exited with code 0\nOutput:\n",
+            ),
+        ];
+        let mut live = View::new();
+        let mut entries = Vec::new();
+        for (id, name, input, record, output) in steps {
+            use manifatura::{Entry, Record};
+            let mut add = |record| entries.push(Entry::new(None, record));
+            live.apply(&Event::ActionStarted {
+                turn: "t".into(),
+                call_id: id.into(),
+                name: name.into(),
+                input: input.clone(),
+            });
+            live.apply(&Event::Custom {
+                entry: "e".into(),
+                call_id: None,
+                turn: "t".into(),
+                kind: crate::tools::patch::KIND.into(),
+                data: record.clone(),
+            });
+            live.apply(&Event::ActionResult {
+                turn: "t".into(),
+                call_id: id.into(),
+                name: name.into(),
+                outcome: Ok(crate::ui::tool_result(output, false)),
+                sent: crate::ui::tool_result(output, false),
+                duration_ms: 0,
+            });
+            let call = Content::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                input,
+            };
+            let result = Content::ToolResult {
+                call_id: id.into(),
+                output: output.into(),
+                is_error: false,
+            };
+            add(Record::Message {
+                message: Message::new(Role::Assistant, vec![call]),
+            });
+            add(Record::Custom {
+                kind: crate::tools::patch::KIND.into(),
+                data: record,
+            });
+            add(Record::Message {
+                message: Message::new(Role::Tool, vec![result]),
+            });
+        }
+        let messages: Vec<Message> = entries
+            .iter()
+            .filter_map(|entry| match &entry.record {
+                manifatura::Record::Message { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut replayed = View::new();
+        replayed.recall_edits(&entries);
+        replayed.replay(&messages);
+        let changes = BTreeMap::from([("a.rs".into(), (1, 1)), ("b.rs".into(), (1, 1))]);
+        for mut view in [live, replayed] {
+            let mut items = view.take_committed();
+            assert_eq!(items.len(), 1, "the wait shows nothing of its own");
+            assert!(!items[0].joins());
+            assert_eq!(
+                shown(items.remove(0), false),
+                [
+                    "",
+                    "Ran sed -i s/old/new/ a.rs",
+                    "Edited a.rs +1 −1",
+                    "7 - old",
+                    "7 + new",
+                    "",
+                    "Edited b.rs +1 −1",
+                    "7 - old",
+                    "7 + new",
+                    "⋯ 2 other files changed",
+                ]
+            );
+            assert_eq!(view.changes(), &changes);
+        }
+    }
+
+    #[test]
+    fn a_long_diff_stops_after_twenty_rows_until_it_is_opened() {
+        let lines: String = (1..=30).map(|i| format!("+line {i}\n")).collect();
+        let patch = format!("*** Add File: a\n{lines}*** Add File: b\n+one\n+two");
+        let tool = ToolOutput {
+            name: "apply_patch".into(),
+            details: tool_details("apply_patch", &json!({"input": patch})),
+            ..Default::default()
+        };
+        let item = Item::Tool(Arc::new(tool));
+        let rows = item.rows(80);
+        assert!(
+            rows[1..]
+                .iter()
+                .filter(|row| !row.line.spans.is_empty())
+                .all(|row| row.fold)
+        );
+        let rows = squash(&rows);
+        assert_eq!(rows[21], "+ line 20");
+        assert_eq!(
+            rows[22..],
+            ["⋯ 12 more changed lines in 1 more file · Enter shows all"]
+        );
+        let open = item.open_rows(80);
+        assert!(!open.iter().any(|row| row.fold));
+        assert_eq!(squash(&open).last().unwrap(), "+ two");
+    }
+
+    #[test]
+    fn the_words_that_changed_in_a_line_stand_out() {
+        let patch = "*** Update File: a\n-let count = 5;\n+let count = 10;\n-gone\n+unlike it";
+        let item = Item::Tool(Arc::new(ToolOutput {
+            name: "apply_patch".into(),
+            details: tool_details("apply_patch", &json!({"input": patch})),
+            ..Default::default()
+        }));
+        let diff = theme().diff();
+        let strong = |line: &Line| -> String {
+            let side = if line.to_string().contains("- ") {
+                diff.removed
+            } else {
+                diff.added
+            };
+            line.spans
+                .iter()
+                .filter(|span| span.style == side.code.patch(side.changed))
+                .map(|span| span.content.as_ref())
+                .collect()
+        };
+        let lines = item.lines(80);
+        assert_eq!(strong(&lines[2]), "5");
+        assert_eq!(strong(&lines[3]), "10");
+        assert_eq!(strong(&lines[4]), "", "too different to compare");
     }
 
     #[test]
@@ -2754,42 +2521,26 @@ mod tests {
 
     #[test]
     fn only_what_leaves_something_out_folds() {
-        let folds = |item: Item| item.rows(80).iter().any(|row| row.fold);
-        let thought = |text: &str| Item::Reasoning {
-            text: text.into(),
-            seconds: Some(1),
-        };
-        assert!(folds(thought("one\ntwo")));
-        assert!(!folds(thought("one")), "its head says it all");
-        assert!(folds(thought(&"long ".repeat(30))), "its head cuts it");
-        assert!(!folds(Item::answer("an answer")));
-        assert!(!folds(Item::User("a question".into())));
-        let tool = |name: &str, output: &str, verbosity| {
+        let folds = |rows: Vec<Row>| rows.iter().any(|row| row.fold);
+        assert!(!folds(Item::answer("an answer").rows(80)));
+        assert!(!folds(Item::User("a question".into()).rows(80)));
+        let tool = |name: &str, output: &str, is_error| {
             Item::Tool(Arc::new(ToolOutput {
                 name: name.into(),
                 output: output.into(),
+                is_error,
                 details: tool_details(
                     name,
                     &json!({"plan": [{"step": "Read", "status": "completed"}]}),
                 ),
-                verbosity,
                 ..Default::default()
             }))
         };
-        assert!(folds(tool("skill", "what it said", Verbosity::Normal)));
-        assert!(
-            !folds(tool("skill", "", Verbosity::Normal)),
-            "nothing to show"
-        );
-        assert!(
-            !folds(tool("skill", "what it said", Verbosity::Verbose)),
-            "all shown"
-        );
-        assert!(!folds(tool(
-            "update_plan",
-            "Plan updated",
-            Verbosity::Normal
-        )));
+        assert!(folds(tool("skill", "why\nand more", true).rows(80)));
+        assert!(!folds(tool("skill", "why", true).rows(80)), "all shown");
+        assert!(!folds(tool("update_plan", "Plan updated", false).rows(80)));
+        // A run of work always opens to its calls.
+        assert!(folds(work::head(&[tool("skill", "", false)], 80, false)));
     }
 
     #[test]
@@ -2830,7 +2581,6 @@ mod tests {
     #[test]
     fn a_running_subagent_with_one_call_says_one_call() {
         let mut view = View::new();
-        view.verbosity = Verbosity::Verbose;
         view.apply(&Event::ActionStarted {
             turn: "t".into(),
             call_id: "c".into(),
@@ -2842,7 +2592,8 @@ mod tests {
             call_id: "c".into(),
             text: "read a.rs".into(),
         });
-        let lines = squash(&view.running_lines(80)).join("\n");
+        view.running[0].started -= std::time::Duration::from_secs(2);
+        let lines = squash(&view.running_lines(80, 0)).join("\n");
         assert!(lines.contains("1 call ·"), "{lines}");
     }
 
@@ -2933,58 +2684,34 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_patch_shows_all_hunks_as_in_verbose_mode() {
-        let patch = "*** Update File: a\n-古\n+new\n+extra\n context\n-old\n@@\n+one\n+two\n+three\n*** Add File: b\n+last";
+    fn a_wide_patch_shows_both_sides() {
+        let patch = "*** Update File: a\n-古\n+new\n+extra\n context\n-old\n@@\n+one\n+two\n*** Add File: b\n+last";
         let tool = ToolOutput {
             name: "apply_patch".into(),
             details: tool_details("apply_patch", &json!({"input": patch})),
-            verbosity: Verbosity::Normal,
             ..Default::default()
         };
-        let item = Item::Tool(Arc::new(tool.clone()));
-        assert!(item.rows(159)[1].fold);
-        let rows = item.open_lines(159)[1..].to_vec();
+        let item = Item::Tool(Arc::new(tool));
+        let rows = item.lines(159)[1..].to_vec();
         assert_eq!(
             squash(&rows),
             [
-                "◦ Edited a +5 −2",
-                "",
+                "Edited a +4 −2",
                 "- 古 + new",
                 "+ extra",
                 "context context",
                 "- old",
-                "",
+                "⋯",
                 "+ one",
                 "+ two",
-                "+ three",
                 "",
-                "◦ Edited b +1 −0",
-                "",
+                "Edited b +1 −0",
                 "+ last",
             ]
         );
-        assert_eq!(rows[2].width(), 159);
-        let narrow = item.open_lines(158)[1..].to_vec();
-        let verbose = ToolOutput {
-            verbosity: Verbosity::Verbose,
-            ..tool
-        };
-        for (width, normal) in [(159, &rows), (158, &narrow)] {
-            let full = verbose.lines(width);
-            assert_eq!(full.len(), normal.len());
-            for (a, b) in full.iter().zip(normal) {
-                if !b.to_string().contains("Edited") {
-                    assert_eq!(a, b);
-                }
-            }
-        }
-        let narrow = squash(&narrow);
-        assert!(narrow.iter().any(|s| s == "+ three"));
-        assert!(
-            !narrow
-                .iter()
-                .any(|s| s.contains("│") || s.contains("more hunk"))
-        );
+        assert_eq!(rows[1].width(), 159);
+        let narrow = squash(&item.lines(158));
+        assert_eq!(narrow[2..4], ["- 古", "+ new"]);
     }
 
     #[test]
@@ -2998,7 +2725,7 @@ mod tests {
         assert_eq!(
             lines[1..],
             [
-                "◦ Plan 1 of 3 steps",
+                "Plan 1 of 3 steps",
                 "✓ Read the code",
                 "● Fix the bug",
                 "○ Run the tests",
@@ -3038,7 +2765,7 @@ mod tests {
         let last = items.iter().rev().find(|i| i.is_plan()).expect("a plan");
         assert_eq!(
             squash(&last.lines(60))[1..],
-            ["◦ Plan 2 of 2 steps", "✓ Read the code", "✓ Explain it"]
+            ["Plan 2 of 2 steps", "✓ Read the code", "✓ Explain it"]
         );
         assert!(
             view.plan()
@@ -3095,20 +2822,18 @@ mod tests {
         });
         let items = view.take_committed();
         assert_eq!(items[0], Item::answer("Let me look."));
-        // A search, with the reads and searches after it, is one item once something else comes.
-        assert!(matches!(&items[1], Item::Explored(calls) if calls[0].summary == "fn main"));
+        assert!(items[1].joins());
         assert_eq!(
             items[2],
             Item::Notice(Level::Error, "error: model call failed: boom".into())
         );
         assert!(!view.is_busy());
-        assert_eq!(squash(&items[1].lines(60)), ["", "◦ Explored 1 search"]);
+        assert_eq!(shown(items[1].clone(), false), ["", "Searched for fn main"]);
         assert_eq!(
-            squash(&items[1].open_lines(60)),
+            shown(items[1].clone(), true),
             [
                 "",
-                "◦ Explored 1 search",
-                "Search fn main 2 matches",
+                "▾ Searched for fn main",
                 "src/main.rs:1: fn main() {",
                 "src/bin.rs:3: fn main() {"
             ]
@@ -3140,6 +2865,7 @@ mod tests {
             &view,
             18,
             Line::default(),
+            0,
         ));
         assert_eq!(rows, Item::answer(&parts.concat()).rows(18));
         assert_eq!(rows[1].line.spans[0].content, "ρ");
@@ -3218,6 +2944,7 @@ mod tests {
             &streamed,
             40,
             Line::default(),
+            0,
         ));
         assert_eq!(live, replayed);
         streamed.apply(&appended);
@@ -3231,7 +2958,6 @@ mod tests {
     #[test]
     fn replies_reach_the_scrollback_as_they_stream() {
         let mut view = View::new();
-        view.verbosity = Verbosity::Verbose;
         let turn = "t".to_owned();
         let delta = |view: &mut View, text: &str, reasoning: bool| {
             let text = text.to_owned();
@@ -3241,11 +2967,11 @@ mod tests {
                 false => Event::TextDelta { turn, text },
             });
         };
-        // Reasoning stays live, all of it, while it goes on.
+        // Reasoning is not shown while it goes on.
         delta(&mut view, "First thought.\nSecond", true);
         delta(&mut view, " thought.\nThird", true);
         assert!(view.take_committed().is_empty());
-        assert_eq!(view.live_rows(40, 10).len(), 4);
+        assert!(view.live_rows(40, 10).is_empty());
         // Once the answer starts it goes to the scrollback whole; the answer goes in paragraph by paragraph, not
         // inside a code block.
         delta(&mut view, "One.\n\n```\na\n\nb\n", false);
@@ -3261,10 +2987,11 @@ mod tests {
                 Item::answer("One.\n\n")
             ]
         );
-        // In the scrollback it folds to its first line.
+        // On its own it says nothing there; it is a step of the work around it.
+        assert!(items[0].rows(80).is_empty());
         assert_eq!(
-            squash(&items[0].lines(80)),
-            ["", "▎ thought First thought. 0s"]
+            squash(&work::step(&items[0], 7, 80, false)),
+            ["thought First thought. 0s"]
         );
         delta(&mut view, "```\nAfter.", false);
         assert_eq!(
@@ -3339,263 +3066,111 @@ mod tests {
         assert_eq!(lines(&items[1])[1..], ["ρ Done."]);
     }
 
+    fn call(name: &str, input: Value, output: &str, is_error: bool) -> Item {
+        let card = CallCard::new(name, &input);
+        Item::Tool(Arc::new(card.finish(output, is_error, vec![], None)))
+    }
+
     #[test]
-    fn normal_groups_known_mcp_lookups_in_live_and_replayed_transcripts() {
-        let calls = [
+    fn a_run_of_work_is_one_row_that_counts_it() {
+        let read = |path: &str| call("read", json!({"path": path}), "x", false);
+        let grep = |pattern: &str| call("grep", json!({"pattern": pattern}), "x", false);
+        let run = |cmd: &str| {
+            let output = "Process exited with code 0\nOutput:\nok\n";
+            call("exec_command", json!({"cmd": cmd}), output, false)
+        };
+        let missing = call(
+            "read",
+            json!({"path": "AGENTS.md"}),
+            "file not found: AGENTS.md. Relative paths resolve against /w.",
+            true,
+        );
+        let mcp = |tool: &str| call(&format!("memento__{tool}"), json!({}), "{}", false);
+        let row = |items: &[Item]| squash(&work::head(items, 120, false))[1].clone();
+
+        assert_eq!(
+            row(&[read("a"), grep("x"), read("a"), read("b"), grep("y")]),
+            "Read 2 files · searched 2 times"
+        );
+        assert_eq!(
+            row(&[grep("x"), run("git log"), missing.clone()]),
+            "1 not found · searched once · ran git log"
+        );
+        assert_eq!(row(&[run("a"), run("b")]), "Ran 2 commands");
+        assert_eq!(
+            row(&[mcp("context"), mcp("read"), mcp("list"), mcp("read")]),
+            "memento context, read ×2, list"
+        );
+        assert_eq!(row(&[read("a"), mcp("list")]), "Read 1 file · memento list");
+        // A call on its own is named, and thoughts alone say nothing.
+        assert_eq!(row(&[read("docs/hooks.md")]), "Read docs/hooks.md");
+        assert_eq!(
+            row(std::slice::from_ref(&missing)),
+            "Read AGENTS.md not found"
+        );
+        assert_eq!(
+            squash(&work::step(&missing, 4, 80, false)),
+            ["read AGENTS.md not found"]
+        );
+        let thought = Item::Reasoning {
+            text: "Hm.".into(),
+            seconds: None,
+        };
+        assert_eq!(row(&[thought.clone(), run("cargo fmt")]), "Ran cargo fmt");
+        assert!(work::head(&[thought], 80, false).is_empty());
+        // It is only as long as what joins it.
+        let failed = call("exec_command", json!({"cmd": "x"}), "no", true);
+        assert_eq!(row(&[run("a"), failed, run("b")]), "Ran a");
+        for width in [18, 40] {
+            let rows = work::head(&[read("a"), mcp("context"), mcp("list")], width, true);
+            assert!(rows.iter().all(|row| row.line.width() <= width));
+        }
+    }
+
+    #[test]
+    fn what_you_would_want_to_see_stays_out_of_the_work() {
+        let ok = "Process exited with code 0\nOutput:\n";
+        let patch = json!({"input": "*** Begin Patch\n*** Add File: a\n+a\n*** End Patch"});
+        for (name, input, output, is_error, joins) in [
+            ("read", json!({"path": "a"}), "x", false, true),
             (
-                "slack__slack_search_public",
-                json!({"keywords":["Push","release"],"filters":"after:2026-12-01"}),
-                false,
-            ),
-            (
-                "run_tool",
-                json!({"name":"KnowledgeBase__search","input":{"query":"December release"}}),
-                false,
-            ),
-            (
-                "KnowledgeBase__search",
-                json!({"query":"failed search"}),
+                "read",
+                json!({"path": "a"}),
+                "file not found: a",
+                true,
                 true,
             ),
             (
-                "slack__slack_send_message",
-                json!({"text":"post body"}),
+                "read",
+                json!({"path": "a"}),
+                "permission denied",
+                true,
                 false,
             ),
-            ("custom__search", json!({"query":"unknown lookup"}), false),
+            ("exec_command", json!({"cmd": "ls"}), ok, false, true),
             (
-                "KnowledgeBase__assess_answer",
-                json!({"answer":"full answer"}),
+                "exec_command",
+                json!({"cmd": "ls"}),
+                "Process exited with code 1\nOutput:\n",
+                false,
                 false,
             ),
-        ];
-        let mut live = View::new();
-        let mut history = Vec::new();
-        for (i, (name, input, is_error)) in calls.into_iter().enumerate() {
-            let id = i.to_string();
-            let output = if is_error {
-                "server failed"
-            } else {
-                "{\"result\":\"details\"}"
-            };
-            live.apply(&Event::ActionStarted {
-                turn: "t".into(),
-                call_id: id.clone(),
-                name: name.into(),
-                input: input.clone(),
-            });
-            live.apply(&Event::ActionResult {
-                turn: "t".into(),
-                call_id: id.clone(),
-                name: name.into(),
-                outcome: Ok(crate::ui::tool_result(output, is_error)),
-                sent: crate::ui::tool_result(output, is_error),
-                duration_ms: 0,
-            });
-            history.push(Message::new(
-                Role::Assistant,
-                vec![Content::ToolCall {
-                    id: id.clone(),
-                    name: name.into(),
-                    input,
-                }],
-            ));
-            history.push(Message::new(
-                Role::Tool,
-                vec![Content::ToolResult {
-                    call_id: id,
-                    output: output.into(),
-                    is_error,
-                }],
-            ));
-        }
-        let mut replayed = View::new();
-        replayed.replay(&history);
-        let items = live.take_committed();
-        assert_eq!(items, replayed.take_committed());
-        let [
-            Item::Explored(group),
-            Item::Tool(failure),
-            Item::Tool(write),
-            Item::Tool(unknown),
-            Item::Tool(assessment),
-        ] = items.as_slice()
-        else {
-            panic!("expected two grouped lookups followed by separate calls");
-        };
-        assert_eq!(group.len(), 2);
-        let long = Item::Explored(group.iter().cycle().take(6).cloned().collect());
-        for lines in [long.lines(100), long.open_lines(100)] {
-            assert!(squash(&lines)[1].starts_with("◦ Looked up"));
-        }
-        let collapsed = squash(&items[0].lines(100)).join("\n");
-        assert_eq!(collapsed.trim(), "◦ Looked up 2 calls");
-        let expanded = squash(&items[0].open_lines(100)).join("\n");
-        assert!(expanded.contains("slack · Search Push, release"));
-        assert!(expanded.contains("KnowledgeBase · Search knowledge December release"));
-        assert!(!expanded.contains("filters"));
-        assert!(failure.is_error);
-        assert_eq!(write.name, "slack__slack_send_message");
-        assert_eq!(unknown.name, "custom__search");
-        assert!(assessment.summary.is_empty());
-        assert!(
-            squash(&items[4].lines(100))
-                .join("\n")
-                .contains("Assess answer")
-        );
-
-        let mut verbose = View::new();
-        verbose.verbosity = Verbosity::Verbose;
-        verbose.replay(&history);
-        let verbose = verbose.take_committed();
-        assert_eq!(verbose.len(), 6);
-        assert!(verbose.iter().all(|item| matches!(item, Item::Tool(_))));
-        assert!(
-            squash(&verbose[0].lines(100))
-                .join("\n")
-                .contains("filters")
-        );
-    }
-
-    #[test]
-    fn reads_and_searches_group_until_something_else_comes() {
-        let mut view = View::new();
-        let turn = "t".to_owned();
-        for (id, name, input) in [
-            ("1", "grep", json!({"pattern": "fn main"})),
-            ("2", "read", json!({"path": "src/main.rs"})),
-        ] {
-            view.apply(&Event::ActionStarted {
-                turn: turn.clone(),
-                call_id: id.into(),
-                name: name.into(),
-                input,
-            });
-            view.apply(&Event::ActionResult {
-                turn: turn.clone(),
-                call_id: id.into(),
-                name: name.into(),
-                outcome: Ok(crate::ui::tool_result("a\nb", false)),
-                sent: crate::ui::tool_result("a\nb", false),
-                duration_ms: 0,
-            });
-        }
-        assert!(view.running_lines(60).is_empty());
-        view.apply(&Event::ActionStarted {
-            turn: turn.clone(),
-            call_id: "3".into(),
-            name: "apply_patch".into(),
-            input: json!({"input": "*** Begin Patch\n*** Update File: src/main.rs\n-a\n+b\n+c\n*** End Patch"}),
-        });
-        view.apply(&Event::ActionResult {
-            turn,
-            call_id: "3".into(),
-            name: "apply_patch".into(),
-            outcome: Ok(crate::ui::tool_result("M src/main.rs", false)),
-            sent: crate::ui::tool_result("M src/main.rs", false),
-            duration_ms: 0,
-        });
-        let items = view.take_committed();
-        assert!(matches!(&items[..], [Item::Explored(calls), Item::Tool(_)] if calls.len() == 2));
-        assert_eq!(view.changes().get("src/main.rs"), Some(&(2, 1)));
-    }
-
-    #[test]
-    fn exploration_counts_all_actions_and_opens_in_order() {
-        let call = |name: &str, summary: &str| {
-            Arc::new(ToolOutput {
-                name: name.into(),
-                summary: summary.into(),
-                output: "result".into(),
-                ..Default::default()
-            })
-        };
-        let group = Item::Explored(vec![
-            call("glob", "*.rs"),
-            call("grep", "first"),
-            call("read", "a.rs"),
-            call("read", "b.rs"),
-            call("read", "a.rs"),
-            call("grep", "second"),
-            call("read", "c.rs"),
-            call("grep", "last"),
-        ]);
-        let rows = squash(&group.lines(80));
-        assert_eq!(rows, ["", "◦ Explored 3 files, 1 find, 3 searches"]);
-        let opened = squash(&group.open_lines(80));
-        assert!(opened[2].contains("*.rs"));
-        assert_eq!(opened.iter().filter(|r| *r == "result").count(), 8);
-        assert!(group.lines(18).iter().all(|line| line.width() <= 18));
-    }
-
-    #[test]
-    fn an_explored_block_keeps_the_order_merges_reads_and_quiets_misses() {
-        let mut view = View::new();
-        let turn = "t".to_owned();
-        let missing =
-            "file not found: AGENTS.md. Relative paths resolve against /w; use glob to find files.";
-        for (id, name, input, output, is_error) in [
-            ("1", "read", json!({"path": "AGENTS.md"}), missing, true),
-            ("2", "read", json!({"path": "src/a.rs"}), "x\ny", false),
-            ("3", "read", json!({"path": "src/a.rs"}), "x", false),
             (
-                "4",
-                "grep",
-                json!({"pattern": "^    fn  main", "path": "src", "glob": "*.rs"}),
-                "m",
+                "exec_command",
+                json!({"cmd": "ls"}),
+                "Process running with session ID 1\nOutput:\n",
+                false,
                 false,
             ),
-            ("5", "read", json!({"path": "src/b.rs"}), "z", false),
+            ("slack__send", json!({}), "{}", false, true),
+            ("slack__send", json!({}), "no such channel", true, false),
+            ("apply_patch", patch, "done", false, false),
+            ("update_plan", json!({"plan": []}), "ok", false, false),
+            ("task", json!({"agent": "explore"}), "Found.", false, false),
         ] {
-            view.apply(&Event::ActionStarted {
-                turn: turn.clone(),
-                call_id: id.into(),
-                name: name.into(),
-                input,
-            });
-            view.apply(&Event::ActionResult {
-                turn: turn.clone(),
-                call_id: id.into(),
-                name: name.into(),
-                outcome: Ok(crate::ui::tool_result(output, is_error)),
-                sent: crate::ui::tool_result(output, is_error),
-                duration_ms: 0,
-            });
+            let item = call(name, input, output, is_error);
+            assert_eq!(item.joins(), joins, "{item:?}");
         }
-        // A look still going is the block's last row.
-        view.apply(&Event::ActionStarted {
-            turn: turn.clone(),
-            call_id: "6".into(),
-            name: "glob".into(),
-            input: json!({"pattern": "**/*.md", "path": "docs"}),
-        });
-        assert!(view.running_lines(100).is_empty());
-        assert!(view.running_label().unwrap().contains("**/*.md"));
-        assert!(
-            squash(&view.take_committed()[0].lines(100))
-                .iter()
-                .any(|line| line.contains("file not found"))
-        );
-    }
-
-    #[test]
-    fn reasoning_uses_all_the_available_transcript_rows() {
-        let mut view = View::new();
-        let text = (1..=12)
-            .map(|i| format!("thought {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        view.apply(&Event::ReasoningDelta {
-            turn: "t".into(),
-            text,
-        });
-        assert!(view.live_rows(80, 20).is_empty());
-        view.verbosity = Verbosity::Verbose;
-        assert_eq!(view.live_rows(80, 20).len(), 13);
-        assert_eq!(
-            squash(&view.live_rows(80, 3)),
-            ["▎ thought 0s ⠋", "▎ thought 11", "▎ thought 12"]
-        );
     }
 
     #[test]
@@ -3628,15 +3203,7 @@ mod tests {
     }
 
     #[test]
-    fn normal_is_the_default_and_minimal_is_not_a_setting() {
-        assert_eq!(Verbosity::default(), Verbosity::Normal);
-        assert_eq!(Verbosity::parse("verbose"), Some(Verbosity::Verbose));
-        assert_eq!(Verbosity::parse("minimal"), None);
-        assert!(serde_json::from_value::<Verbosity>(json!("minimal")).is_err());
-    }
-
-    #[test]
-    fn each_verbosity_shows_its_share_of_the_calls() {
+    fn a_background_command_joins_the_work_once_it_ends_well() {
         let call = |id: &str, name: &str, input: Value| {
             Message::new(
                 Role::Assistant,
@@ -3657,22 +3224,10 @@ mod tests {
                 }],
             )
         };
-        let output = "Process exited with code 0\nOutput:\nrunning 3 tests\ntest a ... ok\ntest b ... ok\n\
-                      test c ... ok\ntest result: ok";
-        let messages = [
+        let mut view = View::new();
+        view.replay(&[
             Message::user("run the tests"),
-            Message::new(
-                Role::Assistant,
-                vec![Content::Thinking {
-                    text: "Check the build".into(),
-                    native: None,
-                }],
-            ),
-            call(
-                "c1",
-                "exec_command",
-                serde_json::json!({"cmd": "cargo test"}),
-            ),
+            call("c1", "exec_command", json!({"cmd": "cargo test"})),
             result(
                 "c1",
                 "Process running with session ID 3\nOutput:\nstarting\n",
@@ -3680,49 +3235,20 @@ mod tests {
             Message::system_note(
                 "Background command 3 (`cargo test`) exited with code 0. Call write_stdin with session_id 3 to read the rest of its output.",
             ),
-            call("poll", "write_stdin", json!({"session_id":3})),
-            result("poll", output),
-            call("c2", "grep", serde_json::json!({"pattern": "fn main"})),
+            call("poll", "write_stdin", json!({"session_id": 3})),
+            result("poll", "Process exited with code 0\nOutput:\ntest a ... ok\n"),
+            call("c2", "grep", json!({"pattern": "fn main"})),
             result("c2", "src/main.rs:1:fn main() {}"),
             Message::assistant("All pass."),
-        ];
-        let shown = |verbosity| {
-            let mut view = View::new();
-            view.verbosity = verbosity;
-            view.replay(&messages);
-            view.take_committed()
-                .iter()
-                .flat_map(|item| squash(&item.lines(80)))
-                .collect::<Vec<_>>()
-        };
-        // Normal: a block for each call; successful command output stays behind Enter.
-        let normal = shown(Verbosity::Normal);
-        assert!(!normal.iter().any(|l| l == "test result: ok"), "{normal:?}");
-        assert!(normal.iter().any(|l| l == "◦ Ran cargo test"), "{normal:?}");
-        assert!(!normal.iter().any(|l| l.contains("worked")), "{normal:?}");
+        ]);
+        let items = view.take_committed();
+        assert_eq!(items.len(), 4, "{items:?}");
         assert_eq!(
-            normal.iter().filter(|l| l.contains("cargo test")).count(),
-            1
+            squash(&work::head(&items[1..], 80, true))[1..],
+            ["▾ Searched once · ran cargo test"]
         );
-        assert!(
-            !normal
-                .iter()
-                .any(|l| l.contains("wait for") || l.contains("Check the build"))
-        );
-        // Verbose: each call's output whole, the search's too.
-        let full = shown(Verbosity::Verbose);
-        assert!(full.iter().any(|l| l == "test a ... ok"), "{full:?}");
-        assert!(full.iter().any(|l| l.contains("wait for 3")));
-        assert!(full.iter().any(|l| l.contains("Check the build")));
-        assert!(
-            full.iter().any(|l| l.starts_with("search fn main")),
-            "{full:?}"
-        );
-        assert!(
-            full.iter().any(|l| l == "src/main.rs:1:fn main() {}"),
-            "{full:?}"
-        );
-        assert!(full.iter().any(|l| l.contains("All pass.")), "{full:?}");
+        let step = squash(&work::step(&items[1], 6, 80, true));
+        assert_eq!(step, ["▾ run cargo test", "starting", "test a ... ok"]);
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! Parses command reports for transcript previews and background command updates.
 
-use super::{TAIL_LINES, Verbosity};
+use super::TAIL_LINES;
 
 /// A command's output lines that are not blank, as the terminal last left each.
-fn exec_lines(report: &str) -> Vec<String> {
+pub(super) fn exec_lines(report: &str) -> Vec<String> {
     report
         .split_once("Output:\n")
         .map_or("", |(_, o)| o)
@@ -45,31 +45,12 @@ pub(super) fn exec_exit(report: &str) -> Option<i32> {
     })
 }
 
-/// A command's output size, exit code, or background task ID, and whether it failed.
-pub(super) fn exec_facts(report: &str, verbosity: Verbosity) -> (String, bool) {
-    if verbosity == Verbosity::Normal
-        && let Some(code) = exec_exit(report)
-    {
-        return if code == 0 {
-            (String::new(), false)
-        } else {
-            (format!("exit {code}"), true)
-        };
+/// How a command ended when that was not well, or the background task it is; and whether it failed.
+pub(super) fn exec_facts(report: &str) -> (String, bool) {
+    match (exec_exit(report), exec_session(report)) {
+        (Some(0), _) => (String::new(), false),
+        (Some(code), _) => (format!("exit {code}"), true),
+        (None, Some(id)) => (format!("task {id} · background"), false),
+        (None, None) => (String::new(), false),
     }
-    let size = match exec_lines(report).len() {
-        0 => "no output".to_owned(),
-        n => super::counted(n, "line", "lines"),
-    };
-    for line in exec_header(report).lines() {
-        if let Some(code) = line.strip_prefix("Process exited with code ") {
-            return match code.trim() {
-                "0" => (size, false),
-                code => (format!("exit {code} · {size}"), true),
-            };
-        }
-        if let Some(id) = line.strip_prefix("Process running with session ID ") {
-            return (format!("task {} · background", id.trim()), false);
-        }
-    }
-    (size, false)
 }

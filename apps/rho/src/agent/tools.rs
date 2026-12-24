@@ -8,13 +8,15 @@ use manifatura::tools::exec::Exec;
 use manifatura::{Agent, Tool, ToolCall};
 
 use super::prompt::instructions;
+use crate::tools::command::Changes;
 
 /// The tools every session starts with: reading and searching files, patching them, commands through `exec`, web
 /// pages, and the plan.
-pub(super) fn built_in(exec: &Exec) -> Vec<Tool> {
+pub(super) fn built_in(exec: &Exec, changes: &Changes) -> Vec<Tool> {
     use manifatura::tools::{glob, grep, read};
     let mut tools = vec![read(), grep(), glob(), crate::tools::apply_patch()];
-    tools.extend(exec.tools());
+    // What a command does to the files shows under it, as an edit does.
+    tools.extend(exec.tools().iter().map(|tool| changes.record(tool)));
     tools.push(web_fetch());
     tools.push(crate::tools::update_plan());
     tools

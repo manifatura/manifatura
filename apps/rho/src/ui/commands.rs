@@ -153,12 +153,6 @@ pub(super) const COMMANDS: &[Command] = &[
         "show or hide the sidebar: session, tasks, servers, skills (Ctrl-B)",
         Needs::Nothing,
     ),
-    Command::new(
-        "/verbosity",
-        "[level]",
-        "how much of each call shows: normal or verbose",
-        Needs::Nothing,
-    ),
     Command::new("/exit", "", "quit rho", Needs::Nothing),
     Command::new("/quit", "", "quit rho", Needs::Nothing),
 ];
@@ -256,14 +250,6 @@ pub(super) fn is_command(name: &str) -> bool {
     COMMANDS.iter().any(|command| command.name == name)
 }
 
-/// What `/verbosity` completes to.
-pub(super) fn verbosity_choices() -> Vec<(String, String)> {
-    Verbosity::ALL
-        .iter()
-        .map(|(_, name, about)| ((*name).to_owned(), (*about).to_owned()))
-        .collect()
-}
-
 impl App {
     /// Runs a command line: the command, if what it needs is there, else what it waits for.
     pub(super) async fn command(&mut self, line: &str) {
@@ -291,7 +277,6 @@ impl App {
             "/help" => self.show_help(),
             "/sidebar" => self.sidebar = !self.sidebar,
             "/theme" => self.switch_theme(argument),
-            "/verbosity" => self.set_verbosity(argument).await,
             "/status" => self.show_status(),
             "/connect" => self.open_connect(),
             "/models" | "/effort" => self.choose_model(command, argument).await,

@@ -8,38 +8,90 @@ use serde_json::json;
 use super::*;
 use crate::ui::theme::{self, Themes};
 
-fn conversation() -> Vec<Item> {
-    let call = |name: &str, input: Value, output: &str| {
-        Arc::new(CallCard::new(name, &input, Verbosity::Normal).finish(output, false, vec![], None))
+/// A session that shows each thing the transcript draws its own way.
+fn conversation() -> View {
+    let mut view = View::new();
+    let call = |view: &mut View, name: &str, input: Value, output: &str, is_error: bool| {
+        let card = CallCard::new(name, &input);
+        let id = view.committed.len().to_string();
+        view.finish_tool(&id, card.finish(output, is_error, vec![], None));
     };
-    vec![
-        Item::User("Keep more sessions in the recent list.".into()),
-        Item::reply("I’ll check where the menu limit is set.", true, true),
-        Item::Explored(vec![
-            call("grep", json!({"pattern":"RECENT", "path":"src"}), "match"),
-            call("read", json!({"path":"src/session.rs"}), "line"),
-            call("read", json!({"path":"src/menu.rs"}), "line"),
-        ]),
-        Item::Tool(call(
-            "exec_command",
-            json!({"cmd":"cargo test recent"}),
-            "Process exited with code 1\nOutput:\nexpected 10 sessions, found 5",
-        )),
-        Item::Tool(call(
-            "apply_patch",
-            json!({"input":
-            "*** Begin Patch\n*** Update File: src/menu.rs\n-const RECENT: usize = 5;\n+const RECENT: usize = 10;\n*** End Patch"}),
-            "done",
-        )),
-        Item::Tool(call(
-            "exec_command",
-            json!({"cmd":"cargo test recent"}),
-            "Process exited with code 0\nOutput:\n2 passed, 0 failed",
-        )),
-        Item::answer(
-            "## Recent sessions\n\nThe menu now shows the last `10` sessions.\n\n- Newest first\n- Open `/sessions` to see the full history.",
-        ),
-    ]
+    let ran = "Process exited with code 0\nOutput:\n2 passed, 0 failed";
+    view.push(Item::User("Keep more sessions in the recent list.".into()));
+    view.push(Item::reply(
+        "I’ll check where the menu limit is set.",
+        true,
+        true,
+    ));
+    let v = &mut view;
+    call(
+        v,
+        "grep",
+        json!({"pattern":"RECENT", "path":"src"}),
+        "src/menu.rs:4",
+        false,
+    );
+    call(v, "read", json!({"path":"src/session.rs"}), "line", false);
+    call(v, "read", json!({"path":"src/menu.rs"}), "line", false);
+    call(v, "memento__context", json!({"path":"rho"}), "{}", false);
+    v.push(Item::Reasoning {
+        text: "The limit is one constant; the menu height follows from it.".into(),
+        seconds: Some(4),
+    });
+    call(
+        v,
+        "memento__read",
+        json!({"path":"rho/menu.md"}),
+        r##"{"content":"# Menu\n\nNewest first.","range":{"from":1,"to":3}}"##,
+        false,
+    );
+    call(
+        v,
+        "exec_command",
+        json!({"cmd":"git log --oneline -5"}),
+        ran,
+        false,
+    );
+    call(
+        v,
+        "exec_command",
+        json!({"cmd":"cargo test recent"}),
+        "Process exited with code 1\nOutput:\nexpected 10 sessions, found 5",
+        false,
+    );
+    call(
+        v,
+        "apply_patch",
+        json!({"input":
+            "*** Begin Patch\n*** Update File: src/menu.rs\n // How many sessions the menu lists.\n-const RECENT: usize = 5;\n+const RECENT: usize = 10;\n*** End Patch"}),
+        "done",
+        false,
+    );
+    let sed = json!({"cmd":"sed -i '' 's/last 5/last 10/' README.md"});
+    let mut card = CallCard::new("exec_command", &sed);
+    let record = json!({"call_id":"sed","files":[{"path":"README.md","single_side":false,"hunks":[
+        {"old":31,"new":31,"lines":["-The menu shows the last 5 sessions.","+The menu shows the last 10 sessions."]}
+    ]}]});
+    card.edited(patch::recorded(&record).unwrap().1, false);
+    v.finish_tool("sed", card.finish(ran, false, vec![], None));
+    call(
+        v,
+        "exec_command",
+        json!({"cmd":"cargo test recent"}),
+        ran,
+        false,
+    );
+    call(
+        v,
+        "exec_command",
+        json!({"cmd":"cargo watch -x check"}),
+        "Process running with session ID 3\nOutput:\nFinished in 1.2s",
+        false,
+    );
+    v.push(Item::answer(
+        "## Recent sessions\n\nThe menu now shows the last `10` sessions.\n\n- Newest first\n- Open `/sessions` to see the full history.",
+    ));
+    view
 }
 
 #[test]
@@ -68,12 +120,8 @@ pre { margin:0; padding:14px 16px 28px; overflow:auto; border-radius:10px; font:
             palette.answer
         )
         .unwrap();
-        let items = conversation();
-        for row in items
-            .iter()
-            .enumerate()
-            .flat_map(|(i, item)| item.rows_after(&items[..i], 68))
-        {
+        // The first run of work opened, and one of its results in it.
+        for row in crate::ui::screen::preview(&mut conversation(), 68, &[2, 13]) {
             let area = Rect::new(0, 0, 68, 1);
             let mut buffer = Buffer::empty(area);
             buffer.set_style(area, palette.base());

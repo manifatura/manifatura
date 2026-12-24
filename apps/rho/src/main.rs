@@ -279,7 +279,6 @@ fn chat(cli: Cli, runtime: tokio::runtime::Runtime) -> Result<()> {
         mouse: config.mouse.unwrap_or(true),
         themes,
         sidebar: config.sidebar.unwrap_or(false),
-        verbosity: config.verbosity.unwrap_or_default(),
     };
     let mut mcp: Vec<_> = config.mcp.into_iter().collect();
     if !mcp.is_empty() {

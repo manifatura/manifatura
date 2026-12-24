@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use similar::{Algorithm, ChangeTag, capture_diff_deadline, group_diff_ops};
 
-/// The kind of the custom record a patch's diff is kept in: `{"call_id": "…", "files": [PatchFile]}`.
+/// The kind of the custom record a call's diff is kept in, a patch's or a command's: `{"call_id": "…",
+/// "files": [PatchFile], "more": 0}`, with how many changed files were left out.
 pub(crate) const KIND: &str = "rho.patch";
 
 /// How long one file's diff may take before it settles for a coarser one.
@@ -27,7 +28,8 @@ pub(crate) struct PatchFile {
     pub(crate) moved_to: Option<String>,
     /// Whether only one side exists: an added or deleted file.
     pub(crate) single_side: bool,
-    /// Changes with three lines of context, split where more than six lines are unchanged.
+    /// Changes with three lines of context, split where more than six lines are unchanged. Empty when a command
+    /// changed a file that is not text, or too long to show.
     pub(crate) hunks: Vec<PatchHunk>,
 }
 
@@ -168,7 +170,7 @@ fn cards(
         .collect()
 }
 
-fn hunks(old: &str, new: &str) -> Vec<PatchHunk> {
+pub(super) fn hunks(old: &str, new: &str) -> Vec<PatchHunk> {
     let old: Vec<&str> = old.lines().collect();
     let new: Vec<&str> = new.lines().collect();
     let ops = capture_diff_deadline(

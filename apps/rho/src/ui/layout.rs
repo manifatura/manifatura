@@ -640,10 +640,11 @@ impl App {
         view: &super::View,
         width: usize,
         activity: Line<'static>,
+        tick: usize,
     ) -> Vec<Row> {
         let mut lines = view.live_rows(width, usize::MAX);
         if lines.is_empty() {
-            lines.extend(view.running_lines(width).into_iter().map(Row::from));
+            lines.extend(view.running_lines(width, tick));
         }
         if !activity.spans.is_empty() {
             // A row apart from the reply or the calls above it, as it stands apart from the conversation while
@@ -688,28 +689,40 @@ impl App {
                 Activity::Idle => return Line::default(),
                 Activity::Thinking => "Thinking".into(),
                 Activity::Generating => "Writing".into(),
-                // Commands and background polls already show their details in the transcript.
-                // Keep the activity row in place while those calls run, too.
-                Activity::Running => view.running_label().unwrap_or_else(|| "Working".into()),
+                // What runs shows above it.
+                Activity::Running => "Working".into(),
             }
         };
-        let time = view.since.map_or_else(String::new, |since| {
-            format!(" · {}s", since.elapsed().as_secs())
-        });
-        let marker = if view.activity == Activity::Running
-            && view.verbosity == super::view::Verbosity::Normal
-        {
-            super::block::pulse(self.tick)
-        } else {
-            SPINNER[self.tick % SPINNER.len()]
-        };
+        let mut facts = Vec::new();
+        if let Some(since) = view.since {
+            facts.push(super::tasks::duration(since.elapsed().as_secs()));
+        }
+        if view.written() > 0 {
+            facts.push(format!("↓ {} tokens", super::view::tokens(view.written())));
+        }
+        // Esc first lets go of what else it holds.
+        let stops =
+            self.viewing().is_none() && self.transcript.selected.is_none() && self.strip.is_none();
+        if focused && view.is_busy() && stops {
+            facts.push("Esc stops".into());
+        }
+        // The facts that fit after the label, the time first.
+        let mut tail = String::new();
+        for fact in facts {
+            let more = format!("{tail} · {fact}");
+            if 2 + Line::raw(&label).width() + Line::raw(&more).width() > width && !tail.is_empty()
+            {
+                break;
+            }
+            tail = more;
+        }
         Line::from(vec![
-            Span::styled(format!("{marker} "), accent()),
+            Span::styled(format!("{} ", SPINNER[self.tick % SPINNER.len()]), accent()),
             Span::raw(clip(
                 &label,
-                width.saturating_sub(2 + Line::raw(&time).width()),
+                width.saturating_sub(2 + Line::raw(&tail).width()),
             )),
-            Span::styled(time, dim()),
+            Span::styled(tail, dim()),
         ])
     }
 
@@ -792,7 +805,7 @@ impl App {
         let feedback = self.toast.as_ref().filter(|_| self.asks.is_empty());
         let hint = match feedback {
             Some(toast) => toast.text.as_str(),
-            None => self.footer_hint(viewing.is_some(), tasks, body.width),
+            None => self.footer_hint(viewing.is_some(), tasks),
         };
         // What does not fit beside the hint goes, least needed first: the folder shortened, then gone, then the
         // spend, then the effort, then the context.
@@ -895,7 +908,7 @@ impl App {
     }
 
     /// The keys that matter now, for the footer's right.
-    fn footer_hint(&self, viewing: bool, tasks: bool, width: u16) -> &'static str {
+    fn footer_hint(&self, viewing: bool, tasks: bool) -> &'static str {
         if matches!(self.modal, Some(super::Modal::Confirm(_))) {
             ""
         } else if matches!(self.modal, Some(super::Modal::Connect(_))) || self.mcp_sign.is_some() {
@@ -908,10 +921,9 @@ impl App {
             "← → agents · ↓ list · Esc back to main"
         } else if self.files.active() {
             "↑↓ select · Tab/Enter insert · Esc close"
-        } else if self.view.is_busy() && width < 65 {
-            "Esc interrupt"
         } else if self.view.is_busy() {
-            "Enter steer · Esc interrupt"
+            // The status row says that Esc stops it.
+            "Enter steer"
         } else if !self.completions().is_empty() {
             "↑↓ select · Tab complete · Esc close"
         } else if self.has_agents() {

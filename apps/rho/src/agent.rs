@@ -282,7 +282,10 @@ pub(crate) async fn prepare(
     let sandbox = env.describe();
     // Without a sandbox there is nothing to leave, so the model isn't offered a way out of one.
     let exec = Exec::new().escalation(!options.no_sandbox);
-    let mut tools = tools::built_in(&exec);
+    // rho's own repository, outside the workspace: git writes there unsandboxed, which only rho asks for.
+    let snapshots = Snapshots::new(paths::snapshots_dir(&cwd)).unsandboxed(true);
+    let changes = crate::tools::command::Changes::new(snapshots.clone());
+    let mut tools = tools::built_in(&exec, &changes);
     let (progress, watched) = tokio::sync::mpsc::unbounded_channel();
     let project = paths::project_config(&cwd)?;
     let config_path = paths::config_path();
@@ -371,8 +374,6 @@ pub(crate) async fn prepare(
     problems.extend(problem);
     let instructions = prompt::instructions(&base.text, &tools, &files, &skills, env.as_ref());
 
-    // rho's own repository, outside the workspace: git writes there unsandboxed, which only rho asks for.
-    let snapshots = Snapshots::new(paths::snapshots_dir(&cwd)).unsandboxed(true);
     let durable = Durable::new(
         journal.clone(),
         Some(env!("CARGO_PKG_VERSION").into()),

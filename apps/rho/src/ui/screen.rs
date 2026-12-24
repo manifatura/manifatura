@@ -7,6 +7,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::layout::conversation_area;
 use super::row::{self, Row};
+use super::view::work;
 use super::{App, Item, View};
 
 /// From how many columns a subagent shows beside the session instead of in its place.
@@ -68,7 +69,8 @@ pub(super) struct Transcript {
     drag: Option<Drag>,
     /// The latest press: when, in which row, and how many came one after another there.
     clicks: Option<(std::time::Instant, usize, u8)>,
-    /// The block Alt-↑↓ selected, and the blocks opened in place.
+    /// The block Alt-↑↓ selected, and the blocks opened in place: for a run of work its [`Item::Work`], and each
+    /// call of it that is opened further.
     pub(super) selected: Option<usize>,
     opened: std::collections::BTreeSet<usize>,
 }
@@ -82,24 +84,15 @@ impl Transcript {
         if view.take_cleared() {
             *self = Self::default();
         }
+        // Where items were added or changed, for the runs of work they are part of.
+        let mut touched = Vec::new();
         for item in view.take_committed() {
-            if self
-                .items
-                .last_mut()
-                .is_some_and(|last| last.merge_exploration(&item))
-            {
-                self.redraw(self.items.len() - 1);
-                continue;
-            }
             if let Some(id) = item.command_id()
                 && let Some(at) = self.items.iter().rposition(|i| i.command_id() == Some(id))
             {
                 self.items[at] = item;
-                if at < self.starts.len() {
-                    self.redraw(at);
-                    // A completed command may join the next group of summaries.
-                    self.redraw(at + 1);
-                }
+                self.redraw(at);
+                touched.push(at);
                 continue;
             }
             // A turn keeps one plan block: a later plan replaces it where it is.
@@ -120,6 +113,12 @@ impl Transcript {
                     continue;
                 }
             }
+            // A run may start at any call: a command between two of them can end up on its own.
+            if item.may_join() && !matches!(self.items.last(), Some(Item::Work)) {
+                self.block_owners.push(Some(self.items.len()));
+                self.items.push(Item::Work);
+            }
+            touched.push(self.items.len());
             let owner = match &item {
                 Item::Answer { opens: false, .. } => self
                     .items
@@ -131,6 +130,7 @@ impl Transcript {
             self.block_owners.push(owner);
             self.items.push(item);
         }
+        self.regroup(&touched);
         let mut anchor = None;
         let palette = super::theme::theme();
         if self.width != width || self.palette != Some(palette) {
@@ -170,18 +170,81 @@ impl Transcript {
         }
     }
 
+    /// The [`Item::Work`] of the run of work item `i` is in.
+    fn run_of(&self, i: usize) -> Option<usize> {
+        let calls = self.items[..=i]
+            .iter()
+            .rev()
+            .take_while(|item| item.joins());
+        // Each call has one before it, so a run starts with one.
+        Some(i + 1 - calls.count()).filter(|&start| start <= i)
+    }
+
+    /// Draws the runs of work again that the items at `touched` are in, or are next to.
+    fn regroup(&mut self, touched: &[usize]) {
+        let runs: std::collections::BTreeSet<usize> = touched
+            .iter()
+            .flat_map(|&i| [i.checked_sub(1), Some(i), Some(i + 1)])
+            .flatten()
+            .filter(|&i| i < self.items.len())
+            .filter_map(|i| self.run_of(i))
+            .collect();
+        for run in runs {
+            let len = self.items[run..].iter().take_while(|i| i.joins()).count();
+            // Two runs become one when the command between them ends: open if either was.
+            for i in run + 1..run + len {
+                if matches!(self.items[i], Item::Work) && self.opened.remove(&i) {
+                    self.opened.insert(run);
+                }
+            }
+            if let Some(selected) = self.selected
+                && (run..run + len).contains(&selected)
+                && !self.shows(run, selected)
+            {
+                self.selected = Some(run);
+            }
+            self.redraw_run(run);
+        }
+    }
+
+    /// Whether item `i` of the run at `run` has rows: the first always, the others when it is open.
+    fn shows(&self, run: usize, i: usize) -> bool {
+        i == run
+            || (self.opened.contains(&run)
+                && !matches!(self.items[i], Item::Work)
+                && !work::lone(&self.items[run..]))
+    }
+
+    fn redraw_run(&mut self, run: usize) {
+        let len = self.items[run..].iter().take_while(|i| i.joins()).count();
+        for i in run..run + len {
+            // Those of a closed run have no rows, and mostly had none.
+            if i == run || self.shows(run, i) || self.has_rows(i) {
+                self.redraw(i);
+            }
+        }
+    }
+
+    fn has_rows(&self, i: usize) -> bool {
+        let end = self.starts.get(i + 1).copied().unwrap_or(self.rows.len());
+        self.starts.get(i).is_some_and(|&start| start < end)
+    }
+
     /// Item `i`'s rows: opened or not, and lit when it is the one selected.
     fn render(&self, i: usize, width: usize) -> Vec<Row> {
         let item = &self.items[i];
-        let mut rows = match self.opened.contains(&i) {
-            true => item.open_rows(width),
-            false if item.summary() && i > 0 && self.opened.contains(&(i - 1)) => item.rows(width),
-            false => item.rows_after(&self.items[..i], width),
+        let open = self.opened.contains(&i);
+        let mut rows = match self.run_of(i) {
+            Some(run) if run == i => work::head(&self.items[i..], width, open),
+            Some(run) if self.shows(run, i) => {
+                let labels = work::labels(&self.items[run..]);
+                work::step(item, labels, width, open)
+            }
+            Some(_) => Vec::new(),
+            None if open => item.open_rows(width),
+            None => item.rows_after(&self.items[..i], width),
         };
-        if self.selected.is_some()
-            && self.selected == self.block_owners[i]
-            && (!item.is_patch() || rows.iter().any(|row| row.fold))
-        {
+        if self.selected.is_some() && self.selected == self.block_owners[i] {
             let theme = super::theme::theme();
             for row in &mut rows {
                 super::block::highlight(&mut row.line, theme);
@@ -237,7 +300,7 @@ impl Transcript {
     /// goes back to the composer. The block comes into view.
     pub(super) fn select(&mut self, step: isize) {
         let blocks: Vec<usize> = (0..self.starts.len())
-            .filter(|&i| self.block_owners[i] == Some(i))
+            .filter(|&i| self.block_owners[i] == Some(i) && self.has_rows(i))
             .collect();
         let at = self
             .selected
@@ -311,9 +374,9 @@ impl Transcript {
         if !self.opened.remove(&i) {
             self.opened.insert(i);
         }
-        self.redraw(i);
-        if self.items[i].summary() {
-            self.redraw(i + 1);
+        match self.items[i] {
+            Item::Work => self.redraw_run(i),
+            _ => self.redraw(i),
         }
     }
 
@@ -396,10 +459,7 @@ impl Transcript {
             return;
         };
         // Only what a click opens or closes lights up under the pointer.
-        if self.selected == Some(i)
-            || (self.items[i].is_patch() && self.opened.contains(&i))
-            || !self.folds(i)
-        {
+        if self.selected == Some(i) || !self.folds(i) {
             return;
         }
         for (offset, row) in self.visible.iter().enumerate() {
@@ -474,6 +534,9 @@ impl Transcript {
 
     /// Block `owner`'s source text, and what it is.
     fn source(&self, owner: usize) -> (String, String) {
+        if let Item::Work = self.items[owner] {
+            return (work::copy(&self.items[owner..]), self.items[owner].kind());
+        }
         let text = self
             .block_items(owner)
             .map(|i| self.items[i].copy_text())
@@ -526,9 +589,7 @@ impl Transcript {
             let Some(row) = visible.get_mut(start + 1 - top) else {
                 break;
             };
-            if !self.opened.contains(&i)
-                && let Some(mut head) = self.items[i].timed_command_head(self.width, tick)
-            {
+            if let Some(mut head) = self.items[i].timed_command_head(self.width, tick) {
                 if self.selected == Some(i) {
                     super::block::highlight(&mut head, super::theme::theme());
                 }
@@ -566,6 +627,17 @@ impl Transcript {
     }
 }
 
+/// The rows a session shows at `width`, with the items at `opened` opened.
+#[cfg(test)]
+pub(super) fn preview(view: &mut View, width: usize, opened: &[usize]) -> Vec<Row> {
+    let mut transcript = Transcript {
+        opened: opened.iter().copied().collect(),
+        ..Transcript::default()
+    };
+    transcript.update(view, width);
+    transcript.rows
+}
+
 impl App {
     pub(super) fn draw_screen(&mut self, f: &mut Frame) {
         if self
@@ -599,6 +671,7 @@ impl App {
                     &focused.session,
                     width,
                     activity,
+                    self.tick,
                 );
                 focused.transcript.draw(f, left, self.tick, live);
             }
@@ -617,7 +690,13 @@ impl App {
         let width = usize::from(conversation_area(area).width);
         self.transcript.update(&mut self.view, width);
         let activity = self.activity_line(&self.view, width, true);
-        let live = Self::transcript_preview(&self.transcript.items, &self.view, width, activity);
+        let live = Self::transcript_preview(
+            &self.transcript.items,
+            &self.view,
+            width,
+            activity,
+            self.tick,
+        );
         self.transcript.draw(f, area, self.tick, live);
         self.draw_controls(
             f,
@@ -655,34 +734,53 @@ mod tests {
     use manifatura::{Event, Message};
     use ratatui::{Terminal, backend::TestBackend, text::Line};
 
+    /// A call made and answered.
+    fn finish(view: &mut View, id: &str, name: &str, input: serde_json::Value, output: &str) {
+        view.apply(&Event::ActionStarted {
+            turn: "t".into(),
+            call_id: id.into(),
+            name: name.into(),
+            input,
+        });
+        view.apply(&Event::ActionResult {
+            turn: "t".into(),
+            call_id: id.into(),
+            name: name.into(),
+            outcome: Ok(crate::ui::tool_result(output, false)),
+            sent: crate::ui::tool_result(output, false),
+            duration_ms: 0,
+        });
+    }
+
+    /// A search with output, which shows as one row that opens.
+    fn search(view: &mut View, output: &str) {
+        let input = serde_json::json!({"pattern": "question"});
+        finish(view, "search", "grep", input, output);
+    }
+
+    /// The transcript's rows as text, each run of spaces made one.
+    fn text(transcript: &Transcript) -> Vec<String> {
+        let words = |row: &Row| {
+            let row = row.to_string();
+            row.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        transcript.rows.iter().map(words).collect()
+    }
+
     #[tokio::test]
     async fn patch_colours_survive_hover_and_keyboard_selection() {
         let mut app = super::super::tests::loading_app();
-        app.view.apply(&Event::ActionStarted {
-            turn: "t".into(), call_id: "p".into(), name: "apply_patch".into(),
-            input: serde_json::json!({"input": "*** Begin Patch\n*** Update File: src/lib.rs\n-old\n+new\n*** End Patch"}),
-        });
-        app.view.apply(&Event::ActionResult {
-            turn: "t".into(),
-            call_id: "p".into(),
-            name: "apply_patch".into(),
-            outcome: Ok(crate::ui::tool_result("done", false)),
-            sent: crate::ui::tool_result("done", false),
-            duration_ms: 0,
-        });
+        finish(
+            &mut app.view,
+            "p",
+            "apply_patch",
+            serde_json::json!({"input": "*** Begin Patch\n*** Update File: src/lib.rs\n-old\n+new\n*** End Patch"}),
+            "done",
+        );
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         term.draw(|f| app.draw_screen(f)).unwrap();
-        let patch = app
-            .transcript
-            .items
-            .iter()
-            .position(Item::is_patch)
-            .unwrap();
-        let y = app.transcript.starts[patch] as u16 + 1;
-        assert!(app.transcript.folds(patch));
-        app.transcript.press(2, y);
-        app.transcript.release(2, y);
-        term.draw(|f| app.draw_screen(f)).unwrap();
+        let y = app.transcript.starts[0] as u16 + 1;
+        assert!(!app.transcript.folds(0), "the diff shows whole");
         assert!(term.backend().to_string().contains("+ new"));
         let baseline = term.backend().buffer().clone();
         app.input(Input::Mouse(MouseEvent {
@@ -697,12 +795,14 @@ mod tests {
         app.input(Input::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)))
             .await;
         term.draw(|f| app.draw_screen(f)).unwrap();
-        assert_eq!(app.transcript.selected, Some(patch));
-        for row in y..app.transcript.rows.len() as u16 {
-            for column in 0..80 {
+        assert_eq!(app.transcript.selected, Some(0));
+        let theme = super::super::theme::theme();
+        assert_eq!(term.backend().buffer()[(2, y)].bg, theme.select);
+        for row in [y + 1, y + 2] {
+            for column in 6..70 {
                 assert_eq!(
-                    term.backend().buffer()[(column, row)],
-                    baseline[(column, row)]
+                    term.backend().buffer()[(column, row)].bg,
+                    baseline[(column, row)].bg
                 );
             }
         }
@@ -711,10 +811,7 @@ mod tests {
     #[tokio::test]
     async fn hovering_paints_the_keyboard_colours_without_selecting_the_block() {
         let mut app = super::super::tests::loading_app();
-        app.view.push(Item::Reasoning {
-            text: "first\nthen more".into(),
-            seconds: Some(2),
-        });
+        search(&mut app.view, "first\nthen more");
         app.view.push(Item::answer("second"));
         app.sidebar = true;
         let mut term = Terminal::new(TestBackend::new(80, 18)).unwrap();
@@ -736,7 +833,7 @@ mod tests {
         assert_ne!(hovered[(x, y)].bg, baseline[(x, y)].bg);
         assert!(app.transcript.chosen().is_none());
         // The answer opens to nothing more: it does not light up.
-        let answer = (app.transcript.starts[1] + 1) as u16;
+        let answer = (app.transcript.starts[2] + 1) as u16;
         app.input(hover(x, answer)).await;
         term.draw(|f| app.draw_screen(f)).unwrap();
         assert_eq!(term.backend().buffer(), &baseline);
@@ -748,7 +845,7 @@ mod tests {
                 .await;
         }
         term.draw(|f| app.draw_screen(f)).unwrap();
-        for row in 0..app.transcript.starts[1] as u16 {
+        for row in 0..app.transcript.starts[2] as u16 {
             for column in x..app.sidebar_area.x {
                 assert_eq!(
                     term.backend().buffer()[(column, row)],
@@ -831,10 +928,7 @@ mod tests {
     #[test]
     fn a_click_toggles_the_block_but_a_drag_copies_visible_text() {
         let mut view = View::new();
-        view.push(Item::Reasoning {
-            text: "question\nand what came of it".into(),
-            seconds: Some(2),
-        });
+        search(&mut view, "what came of it");
         let mut transcript = Transcript::default();
         let area = Rect::new(3, 1, 45, 10);
         let body = conversation_area(area);
@@ -948,8 +1042,13 @@ mod tests {
             text: text.into(),
         });
         let (mut transcript, mut term, area) = drawn(vec![], 26, 10);
-        let live =
-            App::transcript_preview(&transcript.items, &view, area.width.into(), Line::default());
+        let live = App::transcript_preview(
+            &transcript.items,
+            &view,
+            area.width.into(),
+            Line::default(),
+            0,
+        );
         let last = live.len() as u16 - 1;
         assert!(last > 1);
         term.draw(|f| transcript.draw(f, f.area(), 0, live))
@@ -1095,7 +1194,7 @@ mod tests {
     }
 
     #[test]
-    fn exploration_merges_across_frames_but_stops_at_commentary() {
+    fn work_runs_on_across_frames_but_stops_at_commentary() {
         use manifatura::{Content, Phase, Role};
         let mut view = View::new();
         let mut live = Transcript::default();
@@ -1150,8 +1249,17 @@ mod tests {
                 }],
             ));
         }
-        assert!(
-            matches!(live.items.as_slice(), [Item::Explored(first), Item::Update { .. }, Item::Explored(last)] if first.len() == 2 && last.len() == 1)
+        assert_eq!(
+            text(&live),
+            [
+                "",
+                "Read 2 files",
+                "",
+                "",
+                "ρ Checking the caller.",
+                "",
+                "Read c.rs"
+            ]
         );
         let mut replay = Transcript::default();
         let mut stored = View::new();
@@ -1162,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    fn five_parallel_reads_leave_the_previous_answer_stationary_until_the_summary() {
+    fn five_parallel_reads_leave_the_answer_above_them_still_until_their_row() {
         let mut app = super::super::tests::loading_app();
         let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
         for i in 0..8 {
@@ -1184,9 +1292,9 @@ mod tests {
                 name: "read".into(),
                 input: serde_json::json!({"path":format!("file{i}.rs")}),
             });
-            assert!(app.view.running_label().unwrap().contains("file0.rs"));
-            assert_eq!(draw(&mut app, &mut term), original);
         }
+        let running = draw(&mut app, &mut term);
+        assert_eq!(running, original, "reads this quick don't show");
         for i in 0..5 {
             app.view.apply(&Event::ActionResult {
                 turn: "t".into(),
@@ -1196,14 +1304,10 @@ mod tests {
                 sent: crate::ui::tool_result("line", false),
                 duration_ms: 0,
             });
-            let position = draw(&mut app, &mut term);
-            if i < 4 {
-                assert_eq!(position, original);
-            } else {
-                assert_eq!(position + 2, original); // separator and summary
-            }
+            assert_eq!(draw(&mut app, &mut term) + 2, running, "one row, {i}");
         }
-        assert_eq!(term.backend().to_string().matches("Explored").count(), 1);
+        let screen = term.backend().to_string();
+        assert_eq!(screen.matches("Read 5 files").count(), 1, "{screen}");
     }
 
     #[test]
@@ -1241,7 +1345,7 @@ mod tests {
                     f,
                     f.area(),
                     0,
-                    App::transcript_preview(&transcript.items, view, width, status),
+                    App::transcript_preview(&transcript.items, view, width, status, 0),
                 );
             })
             .unwrap();
@@ -1274,65 +1378,97 @@ mod tests {
     }
 
     #[test]
-    fn adjacent_running_commands_refresh_their_own_rows() {
+    fn a_background_command_keeps_its_row_and_joins_the_work_around_it_when_it_ends_well() {
         let mut view = View::new();
         let mut transcript = Transcript::default();
-        for id in ["one", "two", "three"] {
-            view.apply(&Event::ActionStarted {
-                turn: "t".into(),
-                call_id: id.into(),
-                name: "exec_command".into(),
-                input: serde_json::json!({"cmd":id}),
-            });
-            transcript.update(&mut view, 60);
-        }
-        let mut term = Terminal::new(TestBackend::new(64, 3)).unwrap();
+        let read = |view: &mut View, id: &str| {
+            let input = serde_json::json!({"path": id});
+            finish(view, id, "read", input, "line");
+        };
+        read(&mut view, "a.rs");
+        finish(
+            &mut view,
+            "server",
+            "exec_command",
+            serde_json::json!({"cmd": "build"}),
+            "Process running with session ID 2\nOutput:\ncompiling\n",
+        );
+        read(&mut view, "b.rs");
+        transcript.update(&mut view, 60);
+        assert_eq!(
+            text(&transcript),
+            [
+                "",
+                "Read a.rs",
+                "",
+                "• Running · task 2 · 0s",
+                "└ $ build",
+                "compiling",
+                "",
+                "Read b.rs"
+            ]
+        );
+        let mut term = Terminal::new(TestBackend::new(64, 12)).unwrap();
         term.draw(|f| transcript.draw(f, f.area(), 4, vec![]))
             .unwrap();
-        assert_eq!(transcript.starts, [0, 2, 4]);
-        assert_eq!(transcript.visible.len(), 3);
-        assert_eq!(transcript.visible[1], Row::default());
-        for (row, cmd) in transcript.visible.iter().step_by(2).zip(["two", "three"]) {
-            assert!(row.to_string().starts_with(&format!("  ● Running {cmd}")));
-        }
+        let row = transcript.visible[3].to_string();
+        assert!(row.starts_with("● Running"), "it pulses: {row}");
+
+        // What was opened after it stays open, in the run they now all are part of.
+        let after = transcript.starts.len() - 2;
+        transcript.toggle_block(after);
+        transcript.selected = Some(after);
+        assert!(view.command_exit(2, 0, Vec::new()));
+        transcript.update(&mut view, 60);
+        assert_eq!(
+            text(&transcript),
+            [
+                "",
+                "▾ Read 2 files · ran build",
+                "read a.rs 1 line",
+                "run build",
+                "read b.rs 1 line"
+            ]
+        );
+        assert_eq!(transcript.selected, Some(0));
+        // Each opens further, and closing the run closes them with it.
+        transcript.select(1);
+        transcript.select(1);
+        transcript.toggle();
+        assert!(text(&transcript).contains(&"compiling".to_owned()));
+        transcript.toggle_block(0);
+        assert_eq!(text(&transcript), ["", "Read 2 files · ran build"]);
+        assert_eq!(transcript.source(0).0, "a.rs\nbuild\nb.rs");
     }
 
     #[test]
-    fn switching_verbosity_preserves_the_gap_before_the_next_running_command() {
+    fn opening_a_lone_call_shows_its_result_and_work_that_follows_makes_it_a_list() {
         let mut view = View::new();
         let mut transcript = Transcript::default();
-        for id in ["one", "two"] {
-            view.apply(&Event::ActionStarted {
-                turn: "t".into(),
-                call_id: id.into(),
-                name: "exec_command".into(),
-                input: serde_json::json!({"cmd":id}),
-            });
-        }
+        search(&mut view, "a.rs:1: question");
         transcript.update(&mut view, 60);
-        assert_eq!(transcript.starts, [0, 2]);
-        view.verbosity = crate::paths::Verbosity::Verbose;
-        let report = "Process exited with code 0\nOutput:\nok";
-        view.apply(&Event::ActionResult {
-            turn: "t".into(),
-            call_id: "one".into(),
-            name: "exec_command".into(),
-            outcome: Ok(crate::ui::tool_result(report, false)),
-            sent: crate::ui::tool_result(report, false),
-            duration_ms: 0,
-        });
+        assert_eq!(text(&transcript), ["", "Searched for question"]);
+        transcript.toggle_block(0);
+        assert_eq!(
+            text(&transcript),
+            ["", "▾ Searched for question", "a.rs:1: question"]
+        );
+        let input = serde_json::json!({"path": "a.rs"});
+        finish(&mut view, "r", "read", input, "line");
         transcript.update(&mut view, 60);
-        let next = transcript.starts[1];
-        assert_eq!(transcript.rows[next], Row::default());
-        assert!(
-            transcript.rows[next + 1]
-                .to_string()
-                .contains("Running two")
+        assert_eq!(
+            text(&transcript),
+            [
+                "",
+                "▾ Read 1 file · searched once",
+                "search question 1 match",
+                "read a.rs 1 line"
+            ]
         );
     }
 
     #[test]
-    fn foreground_command_finishes_in_its_start_row() {
+    fn a_command_rho_waits_on_shows_live_and_then_what_came_of_it() {
         let mut view = View::new();
         let mut transcript = Transcript::default();
         view.apply(&Event::ActionStarted {
@@ -1342,17 +1478,7 @@ mod tests {
             input: serde_json::json!({"cmd":"check"}),
         });
         transcript.update(&mut view, 60);
-        assert!(view.running_label().is_none());
-        let mut term = Terminal::new(TestBackend::new(64, 8)).unwrap();
-        for (tick, dot) in [(0, "•"), (4, "●")] {
-            term.draw(|f| transcript.draw(f, f.area(), tick, vec![]))
-                .unwrap();
-            let line = transcript.visible[1].to_string();
-            assert!(
-                line.starts_with(&format!("  {dot} Running check")),
-                "{line}"
-            );
-        }
+        assert!(transcript.items.is_empty());
         view.apply(&Event::ActionResult {
             turn: "t".into(),
             call_id: "c".into(),
@@ -1365,9 +1491,7 @@ mod tests {
             duration_ms: 0,
         });
         transcript.update(&mut view, 60);
-        assert_eq!(transcript.items.len(), 1);
-        assert!(transcript.rows[1].to_string().contains("exit 1"));
-        assert!(transcript.rows[2].to_string().contains("problem"));
+        assert_eq!(text(&transcript), ["", "✗ Ran check exit 1", "problem"]);
     }
 
     #[test]
@@ -1418,8 +1542,8 @@ mod tests {
                 report,
             );
             transcript.update(&mut view, 60);
-            assert_eq!(transcript.items.len(), 2);
-            assert_eq!(transcript.items[1], Item::answer("Meanwhile."));
+            assert_eq!(transcript.items.len(), 3);
+            assert_eq!(transcript.items[2], Item::answer("Meanwhile."));
             assert!(transcript.rows[1].to_string().contains("exit 1"));
         }
         let lines: Vec<_> = transcript
@@ -1475,28 +1599,16 @@ mod tests {
         });
         view.push(Item::answer("Done."));
         transcript.update(&mut view, 80);
-        let text: Vec<_> = transcript
-            .rows
-            .iter()
-            .map(|l| {
-                l.to_string()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .collect();
         assert_eq!(
-            text,
+            text(&transcript),
             [
                 "",
-                "◦ Ran one",
-                "◦ Ran two",
+                "Ran 2 commands",
                 "",
                 "✗ Ran three exit 1",
                 "log",
                 "",
-                "◦ Ran four",
-                "◦ Explored 1 search",
+                "Searched once · ran four",
                 "",
                 "",
                 "ρ Done."
@@ -1504,25 +1616,22 @@ mod tests {
         );
         let theme = crate::ui::theme::theme();
         assert!(transcript.rows[1].fold);
-        assert!(
-            transcript.items[0]
-                .open_lines(80)
-                .iter()
-                .any(|line| line.to_string().contains("log"))
-        );
-        let preview = &transcript.rows[5];
+        let preview = &transcript.rows[4];
         assert_eq!(row::copy([(preview, preview.text.clone())]), "log");
-        assert_eq!(transcript.rows[4].line.spans[0].style.fg, Some(theme.error));
-        assert_eq!(transcript.rows[5].line.spans[2].style.fg, Some(theme.text));
+        assert_eq!(transcript.rows[3].line.spans[0].style.fg, Some(theme.error));
+        assert_eq!(transcript.rows[4].line.spans[2].style.fg, Some(theme.text));
         let compact = transcript.rows.clone();
         transcript.toggle_block(0);
-        assert_eq!(transcript.rows[transcript.starts[1]], Row::default());
+        assert_eq!(
+            text(&transcript)[1..4],
+            ["▾ Ran 2 commands", "run one", "run two"]
+        );
         transcript.toggle_block(0);
         assert_eq!(transcript.rows, compact);
-        transcript.selected = Some(1);
-        transcript.redraw(1);
+        transcript.selected = Some(0);
+        transcript.redraw(0);
         assert_eq!(
-            transcript.rows[2].line.spans[0].style.bg,
+            transcript.rows[1].line.spans[0].style.bg,
             Some(theme.select)
         );
     }
@@ -1543,7 +1652,7 @@ mod tests {
             turn: "t".into(),
             text: "Done.".into(),
         });
-        let live = App::transcript_preview(&history, &view, 32, Line::default());
+        let live = App::transcript_preview(&history, &view, 32, Line::default(), 0);
         let answer = Item::answer("Done.");
         assert_eq!(live, answer.rows_after(&history, 32));
         assert!(live[1].text.is_empty());
@@ -1656,10 +1765,7 @@ mod tests {
             let mut view = View::new();
             let mut transcript = Transcript::default();
             view.push(Item::answer("Earlier reply"));
-            view.push(Item::Reasoning {
-                text: "details\n".repeat(20),
-                seconds: None,
-            });
+            search(&mut view, &"details\n".repeat(20));
             if !following {
                 view.push(Item::answer("Later reply"));
             }
@@ -1733,13 +1839,7 @@ mod tests {
     #[test]
     fn a_block_above_the_view_that_changes_height_leaves_the_text_in_place() {
         let mut view = View::new();
-        view.push(Item::Reasoning {
-            text: (0..30)
-                .map(|n| format!("thought {n}"))
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-            seconds: Some(3),
-        });
+        search(&mut view, &"found\n".repeat(30));
         for n in 0..30 {
             view.push(Item::User(format!("message {n:02}")));
         }
@@ -1748,17 +1848,12 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(80, 10)).unwrap();
         transcript.update(&mut view, conversation_area(area).width.into());
         term.draw(|f| transcript.draw(f, area, 0, vec![])).unwrap();
-        let reasoning = transcript
-            .items
-            .iter()
-            .position(|i| matches!(i, Item::Reasoning { .. }))
-            .unwrap();
-        let top = transcript.starts[reasoning + 1] + 4;
+        let top = transcript.starts[2] + 4;
         transcript.top = Some(top);
         term.draw(|f| transcript.draw(f, area, 0, vec![])).unwrap();
         let before = transcript.visible[0].to_string();
         for _ in 0..2 {
-            transcript.toggle_block(reasoning);
+            transcript.toggle_block(0);
             term.draw(|f| transcript.draw(f, area, 0, vec![])).unwrap();
             assert_eq!(transcript.visible[0].to_string(), before);
         }

@@ -11,7 +11,7 @@ use manifatura::skills::Skill;
 use crate::connect::Action as ConnectAction;
 use crate::provider::{Access, Connections, Kind};
 
-use super::commands::{Completion, completions, verbosity_choices};
+use super::commands::{Completion, completions};
 use super::confirm::{self, Confirm};
 use super::rewind::{Outcome, Restore};
 use super::screen::Transcript;
@@ -633,7 +633,6 @@ impl App {
                     &[
                         ("/effort", self.effort_choices()),
                         ("/theme", self.theme_choices()),
-                        ("/verbosity", verbosity_choices()),
                     ],
                 )
             }

@@ -29,7 +29,7 @@ mod text;
 pub(crate) mod theme;
 mod view;
 
-pub(crate) use view::{Verbosity, clip};
+pub(crate) use view::clip;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -96,8 +96,6 @@ pub(crate) struct UiOptions {
     /// Your themes, to switch between with `/theme`, and whether the sidebar starts open.
     pub(crate) themes: theme::Themes,
     pub(crate) sidebar: bool,
-    /// How much of each call the scrollback shows.
-    pub(crate) verbosity: Verbosity,
 }
 
 /// Everything the screen needs to start; the agent is set up once it is up.
@@ -573,8 +571,7 @@ fn composer() -> TextArea<'static> {
 impl App {
     fn new(cwd: PathBuf, options: &ChatOptions, ui: &UiOptions) -> Self {
         let place = crate::paths::tilde(&cwd);
-        let mut view = View::new();
-        view.verbosity = ui.verbosity;
+        let view = View::new();
         Self {
             modal: None,
             transcript: Transcript::default(),
@@ -1792,42 +1789,6 @@ impl App {
         self.themes.choices()
     }
 
-    /// `/verbosity`: lists the levels, or switches to one, saves it as yours, and draws the conversation again at
-    /// it.
-    async fn set_verbosity(&mut self, name: &str) {
-        let current = self.main_view_ref().verbosity;
-        if name.is_empty() {
-            for (level, name, about) in Verbosity::ALL {
-                let mark = if level == current { "● " } else { "  " };
-                self.view
-                    .notice(Level::Info, format!("{mark}{name:<10}{about}"));
-            }
-            return;
-        }
-        let Some(level) = Verbosity::parse(name) else {
-            self.view.notice(
-                Level::Warn,
-                format!("no verbosity {name}: normal or verbose"),
-            );
-            return;
-        };
-        self.main_view().verbosity = level;
-        let saved = self
-            .ready
-            .as_ref()
-            .map(|ready| crate::paths::save_verbosity(&ready.config_path, level.name()));
-        // A turn under way is left as it is drawn; what comes next shows at the new level.
-        if self.startup_complete() && self.viewing().is_none() && !self.view.is_busy() {
-            self.redraw().await;
-        }
-        if let Some(Err(error)) = saved {
-            self.view.notice(
-                Level::Warn,
-                format!("could not save it to your config: {error:#}"),
-            );
-        }
-    }
-
     /// After the screen fell behind the session's events and missed some: the conversation read again from the
     /// session, and a turn still running followed from where it is.
     pub(super) async fn resync_events(&mut self) {
@@ -1852,7 +1813,6 @@ impl App {
             None => &mut self.view,
         };
         let mut view = View::new();
-        view.verbosity = shown.verbosity;
         view.clear();
         restore_view(&mut view, ready, &ready.id, entries, &history).await;
         if running {
