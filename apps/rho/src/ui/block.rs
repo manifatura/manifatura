@@ -99,10 +99,7 @@ impl Block {
     /// Routine actions use the gutter for status, leaving the right side for facts.
     pub(super) fn activity(mut self, verb: &str) -> Self {
         self.activity = true;
-        self.head[0] = Span::styled(
-            verb.to_owned(),
-            super::theme::bright().add_modifier(Modifier::BOLD),
-        );
+        self.head[0] = Span::styled(verb.to_owned(), dim().add_modifier(Modifier::BOLD));
         self
     }
 
@@ -267,6 +264,15 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
+    }
+
+    #[test]
+    fn activity_verbs_are_bold_secondary_text() {
+        let action = Block::new("run", theme().text, vec![Span::raw("cargo test")])
+            .quiet()
+            .activity("Ran");
+        assert_eq!(action.head[0].style, dim().add_modifier(Modifier::BOLD));
+        assert_eq!(action.head[2].style, Style::default());
     }
 
     #[test]

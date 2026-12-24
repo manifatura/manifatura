@@ -205,7 +205,7 @@ impl ToolOutput {
                     tool
                 };
                 vec![
-                    Span::styled(label.to_owned(), bright()),
+                    Span::styled(label.to_owned(), text()),
                     Span::raw(format!(" {}", self.summary)),
                 ]
             }
@@ -320,7 +320,7 @@ impl ToolOutput {
                 } else if self.quiet_command()
                     && let Some(last) = exec_tail(&self.output).last()
                 {
-                    body.push(Line::styled(clip(last, inner - 2), text()));
+                    body.push(Line::styled(clip(last, inner - 2), dim()));
                 }
                 more = self.full(inner).len().saturating_sub(body.len());
             }
@@ -583,7 +583,7 @@ fn explored(
     };
     let label = |name: &str| {
         if compact {
-            Span::styled(ToolKind::of(name).title().unwrap_or("Lookup"), text())
+            Span::styled(ToolKind::of(name).title().unwrap_or("Lookup"), dim())
         } else {
             Span::styled(kind(name, false).to_owned(), text())
         }
@@ -607,7 +607,7 @@ fn explored(
             servers.insert(server);
             lookups += 1;
             let label = format!("{server} · {}", mcp_label(&first.name));
-            let mut row = vec![Span::styled(label, text())];
+            let mut row = vec![Span::styled(label, dim())];
             if !first.summary.is_empty() {
                 row.push(Span::raw(format!("  {}", first.summary)));
             }
