@@ -15,7 +15,7 @@ Core has no defaults, no fixed caps and no retries. A limit is a decision, so it
 
 ## Core speaks to no one
 
-Core writes no text the model reads, no text a person reads, and no wire format. Hooks word things for the model, apps word them for people, and `manifatura-wire` carries sessions between processes. Core's events describe the loop in its own terms, and a client maps them to its own.
+Core writes no text the model reads, no text a person reads, and no wire format. Hooks word things for the model, and apps word them for people. Core's events describe the loop in its own terms, and a client maps them to its own.
 
 ## Events go to hooks, strategies are traits
 
