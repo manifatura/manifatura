@@ -8,8 +8,8 @@ A sandboxed env for [manifatura](https://crates.io/crates/manifatura): `Sandbox`
 Most programs depend on [`manifatura`](https://crates.io/crates/manifatura) instead, which re-exports this crate as `manifatura::sandbox` (`sandbox` feature, off by default).
 
 - [API reference](https://docs.rs/manifatura-sandbox)
-- Guide: [Tools](https://github.com/onatm/manifatura/blob/main/docs/tools.md#a-sandbox)
-- [manifatura's README](https://github.com/onatm/manifatura#readme)
+- Guide: [Tools](https://github.com/manifatura/manifatura/blob/main/docs/tools.md#a-sandbox)
+- [manifatura's README](https://github.com/manifatura/manifatura#readme)
 
 ## Licence
 

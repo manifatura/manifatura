@@ -13,8 +13,8 @@ Most programs depend on [`manifatura`](https://crates.io/crates/manifatura) inst
 - **`testing::StorageChecks`** (feature `testing`): the `Storage` contract, to run against another backend.
 
 - [API reference](https://docs.rs/manifatura-durable)
-- Guide: [Durable execution](https://github.com/onatm/manifatura/blob/main/docs/durable.md)
-- [manifatura's README](https://github.com/onatm/manifatura#readme)
+- Guide: [Durable execution](https://github.com/manifatura/manifatura/blob/main/docs/durable.md)
+- [manifatura's README](https://github.com/manifatura/manifatura#readme)
 
 ## Licence
 

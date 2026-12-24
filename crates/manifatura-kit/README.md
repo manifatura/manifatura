@@ -8,8 +8,8 @@ Hook bundles for [manifatura](https://crates.io/crates/manifatura): approvals wi
 Most programs depend on [`manifatura`](https://crates.io/crates/manifatura) instead, which re-exports this crate as `manifatura::kit` (`kit` feature, on by default).
 
 - [API reference](https://docs.rs/manifatura-kit)
-- Guides: [Hooks](https://github.com/onatm/manifatura/blob/main/docs/hooks.md), [Agents that start agents](https://github.com/onatm/manifatura/blob/main/docs/child-agents.md)
-- [manifatura's README](https://github.com/onatm/manifatura#readme)
+- Guides: [Hooks](https://github.com/manifatura/manifatura/blob/main/docs/hooks.md), [Agents that start agents](https://github.com/manifatura/manifatura/blob/main/docs/child-agents.md)
+- [manifatura's README](https://github.com/manifatura/manifatura#readme)
 
 ## Licence
 

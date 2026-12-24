@@ -30,13 +30,13 @@ let agent = Agent::new("…").on(move |e: hook::TurnEnd, cx| {
 });
 ```
 
-The turn waits while the child runs, every child is stored, and its events go to its own subscribers. The guide, [Agents that start agents](https://github.com/onatm/manifatura/blob/main/docs/child-agents.md), says what to keep in mind.
+The turn waits while the child runs, every child is stored, and its events go to its own subscribers. The guide, [Agents that start agents](https://github.com/manifatura/manifatura/blob/main/docs/child-agents.md), says what to keep in mind.
 
 Most programs depend on [`manifatura`](https://crates.io/crates/manifatura) instead, which re-exports this crate at its root.
 
 - [API reference](https://docs.rs/manifatura-core)
-- Guide: [Agents and sessions](https://github.com/onatm/manifatura/blob/main/docs/sessions.md)
-- [manifatura's README](https://github.com/onatm/manifatura#readme)
+- Guide: [Agents and sessions](https://github.com/manifatura/manifatura/blob/main/docs/sessions.md)
+- [manifatura's README](https://github.com/manifatura/manifatura#readme)
 
 ## Licence
 

@@ -8,8 +8,8 @@ Workspace snapshots for [manifatura](https://crates.io/crates/manifatura): a hoo
 Most programs depend on [`manifatura`](https://crates.io/crates/manifatura) instead, which re-exports this crate as `manifatura::snapshots` (`snapshots` feature, off by default).
 
 - [API reference](https://docs.rs/manifatura-snapshots)
-- Guide: [Agents and sessions](https://github.com/onatm/manifatura/blob/main/docs/sessions.md#going-back)
-- [manifatura's README](https://github.com/onatm/manifatura#readme)
+- Guide: [Agents and sessions](https://github.com/manifatura/manifatura/blob/main/docs/sessions.md#going-back)
+- [manifatura's README](https://github.com/manifatura/manifatura#readme)
 
 ## Licence
 

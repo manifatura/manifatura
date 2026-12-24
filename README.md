@@ -1,6 +1,6 @@
 # manifatura
 
-[![CI](https://github.com/onatm/manifatura/actions/workflows/ci.yml/badge.svg)](https://github.com/onatm/manifatura/actions/workflows/ci.yml)
+[![CI](https://github.com/manifatura/manifatura/actions/workflows/ci.yml/badge.svg)](https://github.com/manifatura/manifatura/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/manifatura.svg)](https://crates.io/crates/manifatura)
 [![docs.rs](https://img.shields.io/docsrs/manifatura)](https://docs.rs/manifatura)
 
