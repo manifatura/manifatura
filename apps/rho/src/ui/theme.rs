@@ -130,20 +130,22 @@ fn terminal() -> Theme {
     let background = std::env::var("COLORFGBG").unwrap_or_default();
     let light = matches!(background.rsplit(';').next(), Some("7" | "15"));
     let surface = if light { Color::Gray } else { Color::Black };
-    let dim = (!light).then_some(Color::DarkGray);
+    // ANSI dark grey can disappear on dark terminals. Let the terminal choose
+    // the text colour and keep secondary information readable without faint mode.
+    let accent = if light { Color::Blue } else { Color::Cyan };
     Theme {
         text: Color::Reset,
         bright: Color::Reset,
-        dim,
-        accent: Color::Yellow,
+        dim: None,
+        accent,
         ok: Color::Green,
         warn: Color::Yellow,
         error: Color::Red,
-        info: Color::Blue,
+        info: accent,
         agent: Color::Magenta,
-        code: Color::Cyan,
+        code: accent,
         band: Color::Reset,
-        select: Color::DarkGray,
+        select: if light { Color::Gray } else { Color::DarkGray },
         added: surface,
         removed: surface,
         rule: Color::DarkGray,
@@ -157,7 +159,7 @@ fn terminal() -> Theme {
             ty: Color::Yellow,
             function: Color::Cyan,
             support: Color::Cyan,
-            comment: dim.unwrap_or(Color::Reset),
+            comment: Color::Reset,
         }),
     }
 }
