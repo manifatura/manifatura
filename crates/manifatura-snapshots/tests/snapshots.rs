@@ -130,6 +130,20 @@ async fn a_restore_undoes_changes_additions_and_deletions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_file_reads_as_the_snapshot_has_it() {
+    let ws = Ws::new("read");
+    let bytes = b"caf\xe9\0\n";
+    std::fs::write(ws.dir.join("it's.bin"), bytes).unwrap();
+    let env: &dyn Env = ws.env.as_ref();
+    let tree = ws.snapshots.take(env).await.unwrap();
+    ws.write("it's.bin", "changed\n");
+    ws.write("later.txt", "new\n");
+    let read = ws.snapshots.read(env, &tree, "it's.bin").await.unwrap();
+    assert_eq!(read, bytes);
+    assert!(ws.snapshots.read(env, &tree, "later.txt").await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn each_turn_records_the_files_it_started_from() {
     let ws = Ws::new("hook");
     ws.write("notes.md", "first\n");

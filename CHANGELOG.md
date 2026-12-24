@@ -421,6 +421,7 @@ New: the test helpers, moved out of `manifatura-core`.
 
 ### manifatura-snapshots
 
+- `Snapshots::read(env, tree, path)` gives a file as a snapshot has it, to show a change's text.
 - Snapshots taken at once in one checkout no longer fail on git's `index.lock`: `take` waits for the other, up to a few seconds, and `restore` uses an index of its own.
 
 ### manifatura-store

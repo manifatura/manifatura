@@ -193,6 +193,13 @@ impl Snapshots {
         Ok(changes)
     }
 
+    /// The file at `path` as the snapshot `tree` has it, with `path` as [`diff`](Self::diff) gives it: the text
+    /// before a change, say, to show what the change did. An error when the snapshot has no such file.
+    pub async fn read(&self, env: &dyn Env, tree: &str, path: &str) -> io::Result<Vec<u8>> {
+        let blob = format!("{tree}:{path}");
+        self.git_in(env, None, &["cat-file", "blob", &blob]).await
+    }
+
     async fn init(&self, env: &dyn Env) -> io::Result<()> {
         if env.stat(&self.dir.join("HEAD")).await?.is_some() {
             return Ok(());
@@ -229,7 +236,9 @@ impl Snapshots {
                         self.dir.join("index.lock").display()
                     )));
                 }
-                done => return done,
+                done => {
+                    return done.map(|out| String::from_utf8_lossy(&out).into_owned());
+                }
             }
         }
     }
@@ -240,7 +249,7 @@ impl Snapshots {
         env: &dyn Env,
         index: Option<&Path>,
         args: &[&str],
-    ) -> io::Result<String> {
+    ) -> io::Result<Vec<u8>> {
         let dir = self.dir.to_string_lossy().into_owned();
         let work = env.cwd().to_string_lossy().into_owned();
         let mut argv: Vec<String> = [
@@ -280,7 +289,7 @@ impl Snapshots {
         argv: Vec<String>,
         mut vars: Vec<(String, String)>,
         command: &str,
-    ) -> io::Result<String> {
+    ) -> io::Result<Vec<u8>> {
         vars.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
         let id = manifatura_core::new_id();
         let (out, err) = (
@@ -298,8 +307,7 @@ impl Snapshots {
             })
             .await?;
         let code = p.wait().await?;
-        let stdout =
-            String::from_utf8_lossy(&env.read(&out).await.unwrap_or_default()).into_owned();
+        let stdout = env.read(&out).await.unwrap_or_default();
         let stderr =
             String::from_utf8_lossy(&env.read(&err).await.unwrap_or_default()).into_owned();
         let _ = env.remove(&out, false).await;
