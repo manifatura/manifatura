@@ -4,7 +4,7 @@
 //!
 //! Everything in a turn is a block ([`super::block`]): you, each call under its kind (`read`, `search`, `edit`,
 //! `run`, a subagent's name, an MCP server's), and the answer. Reads, searches and finds made back to back
-//! merge into one block, a row per call. Updates between calls are a line led by `rho`, outside any block.
+//! merge into one block, a row per call. Updates between calls are a line led by `ρ`, outside any block.
 
 mod exec;
 mod patch;
@@ -36,7 +36,7 @@ use super::theme::{bright, text, theme};
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Item {
     User(String),
-    /// A paragraph of an update rho gives while it works, a line led by `rho` outside any block. `opens` marks a
+    /// A paragraph of an update rho gives while it works, a line led by `ρ` outside any block. `opens` marks a
     /// message's first.
     Update {
         text: String,
@@ -785,21 +785,20 @@ fn tool_details(name: &str, input: &Value) -> Details {
 /// Label each assistant message once. The label and continuation indent stay outside copied text.
 fn reply_rows(text: &str, opens: bool, width: usize) -> Vec<Row> {
     let theme = theme();
-    let room = block::inner(width).saturating_sub(5).max(1);
+    let room = block::inner(width);
     (!opens)
         .then(Text::default)
         .into_iter()
         .chain(markdown_text(text, room))
         .enumerate()
         .map(|(i, mut text)| {
-            let label = if opens && i == 0 { "rho  " } else { "     " };
+            let marker = if opens && i == 0 {
+                Span::styled("ρ", accent())
+            } else {
+                Span::raw(" ")
+            };
             text.line.style = Style::new().fg(theme.text).patch(text.line.style);
-            Row::edged(
-                None,
-                theme.answer,
-                text.led(Span::styled(label, accent())),
-                width,
-            )
+            Row::marked(marker, theme.answer, text, width)
         })
         .collect()
 }
@@ -930,25 +929,18 @@ impl Item {
         let mut out = vec![Row::default()];
         match self {
             Item::User(text) => {
-                let padding = Row::edged(Some(theme.accent), theme.band, Text::default(), width);
-                out.push(padding.clone());
                 let body = text.trim_end_matches(['\r', '\n']);
-                let mut rows =
-                    plain_text(body, inner.saturating_sub(5).max(8), user_message_style())
-                        .into_iter();
-                let first = rows.next().unwrap_or_default();
-                let rest = rows.map(|row| row.led(Span::raw("     "))).collect();
-                let mut you = Block::new("you", theme.accent, first.line.spans)
-                    .fill(theme.band)
-                    .text(rest)
-                    .rows(width);
-                // The head's text is what you wrote, after `you  `.
-                if let Some(head) = you.first_mut() {
-                    head.text.start = (head.text.start + 5).min(head.text.end);
-                    head.ends = first.ends;
+                for (i, row) in plain_text(body, inner, user_message_style())
+                    .into_iter()
+                    .enumerate()
+                {
+                    let marker = if i == 0 {
+                        Span::styled("›", accent())
+                    } else {
+                        Span::raw(" ")
+                    };
+                    out.push(Row::marked(marker, theme.band, row, width));
                 }
-                out.extend(you);
-                out.push(padding);
             }
             Item::Update { text, opens } | Item::Answer { text, opens } => {
                 if !opens {
@@ -2943,7 +2935,7 @@ mod tests {
             text: "Let me look.".into(),
         });
         assert_eq!(view.activity, Activity::Generating);
-        assert_eq!(squash(&view.live_rows(40, 10)), ["rho Let me look."]);
+        assert_eq!(squash(&view.live_rows(40, 10)), ["ρ Let me look."]);
         view.apply(&Event::MessageAppended {
             entry: "e".into(),
             turn: turn.clone(),
@@ -3030,10 +3022,10 @@ mod tests {
             Line::default(),
         ));
         assert_eq!(rows, Item::answer(&parts.concat()).rows(18));
-        assert_eq!(rows[1].line.spans[0].content, " ");
+        assert_eq!(rows[1].line.spans[0].content, "ρ");
         assert_eq!(rows[1].line.spans[0].style.bg, Some(theme().answer));
-        assert_eq!(rows[1].line.spans[3].style.fg, Some(theme().text));
-        assert_eq!(rows[3].line.spans[3].style.fg, Some(theme().bright));
+        assert_eq!(rows[1].line.spans[2].style.fg, Some(theme().text));
+        assert_eq!(rows[3].line.spans[2].style.fg, Some(theme().bright));
     }
 
     #[test]
@@ -3046,7 +3038,7 @@ mod tests {
         let mut rows = view.take_committed()[0].rows(40);
         rows.extend(view.live_rows(40, usize::MAX));
         assert_eq!(rows, Item::answer("First.\n\nSecond.").rows(40));
-        assert_eq!(squash(&rows), ["", "rho First.", "", "Second."]);
+        assert_eq!(squash(&rows), ["", "ρ First.", "", "Second."]);
     }
 
     #[test]
@@ -3085,14 +3077,7 @@ mod tests {
         let replayed = rows(&mut replay);
         assert_eq!(
             squash(&replayed),
-            [
-                "",
-                "rho Looking.",
-                "",
-                "rho Still looking.",
-                "",
-                "rho Done."
-            ]
+            ["", "ρ Looking.", "", "ρ Still looking.", "", "ρ Done."]
         );
 
         let mut streamed = View::new();
@@ -3223,17 +3208,14 @@ mod tests {
         });
         let items = view.take_committed();
         let lines = |item: &Item| squash(&item.lines(40));
-        assert_eq!(
-            lines(&items[0])[1..],
-            ["rho Looking.", "", "Still looking."]
-        );
+        assert_eq!(lines(&items[0])[1..], ["ρ Looking.", "", "Still looking."]);
         for item in &items {
             let rows = item.rows(40);
-            assert_eq!(rows[1].line.spans[2].style, accent().bg(theme().answer));
-            assert_eq!(rows[1].text.start, 7);
+            assert_eq!(rows[1].line.spans[0].style, accent().bg(theme().answer));
+            assert_eq!(rows[1].text.start, 2);
         }
         assert_eq!(items[1], Item::answer("Done."));
-        assert_eq!(lines(&items[1])[1..], ["rho Done."]);
+        assert_eq!(lines(&items[1])[1..], ["ρ Done."]);
     }
 
     #[test]

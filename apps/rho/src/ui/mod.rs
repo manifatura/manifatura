@@ -3657,24 +3657,13 @@ mod tests {
     }
 
     #[test]
-    fn a_sent_message_is_a_you_block_its_lines_under_the_first() {
-        let rows = Item::User("short\n12345678901".into()).lines(15);
+    fn sent_messages_align_with_the_composer() {
+        let rows = Item::User("short\n123456789012345".into()).lines(15);
         let text: Vec<String> = rows
             .iter()
             .map(|r| r.to_string().trim_end().to_owned())
             .collect();
-        assert_eq!(
-            text,
-            [
-                "",
-                "▎",
-                "▎ you  short",
-                "▎      12345678",
-                "▎      901",
-                "▎"
-            ]
-        );
-        // The edge is rho's colour, and the fill runs to the right edge.
+        assert_eq!(text, ["", "› short", "  123456789012", "  345"]);
         assert_eq!(rows[1].spans[0].style.fg, Some(theme::theme().accent));
         for row in &rows[1..] {
             assert_eq!(row.width(), 15);

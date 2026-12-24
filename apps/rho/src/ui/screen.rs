@@ -910,7 +910,7 @@ mod tests {
                 .contains(Modifier::REVERSED)
         );
         assert!(
-            buffer[(body.x + 7, first)]
+            buffer[(body.x + 2, first)]
                 .modifier
                 .contains(Modifier::REVERSED)
         );
@@ -939,12 +939,12 @@ mod tests {
         transcript.wheel(body.x + 1, body.y + 1, true);
         term.draw(|f| transcript.draw(f, transcript.area, 0, Vec::new()))
             .unwrap();
-        let earlier = body.y + row_of(&transcript, "message 28");
-        transcript.motion(body.x + 7, earlier);
-        let copied = transcript.release(body.x + 7, earlier).unwrap().0;
-        assert!(copied.starts_with("message 28"), "{copied}");
+        let earlier = body.y + row_of(&transcript, "message 27");
+        transcript.motion(body.x + 2, earlier);
+        let copied = transcript.release(body.x + 2, earlier).unwrap().0;
+        assert!(copied.starts_with("message 27"), "{copied}");
         assert!(copied.ends_with("message 29"), "{copied}");
-        assert!(!copied.contains('▎'), "{copied}");
+        assert!(!copied.contains('›'), "{copied}");
     }
 
     #[test]
@@ -1424,7 +1424,7 @@ mod tests {
                 "• Explored 1 search",
                 "└ Search needle 1 match",
                 "",
-                "rho Done."
+                "ρ Done."
             ]
         );
         let theme = crate::ui::theme::theme();
@@ -1599,7 +1599,7 @@ mod tests {
             .iter()
             .map(|row| row.to_string().trim_end().to_owned())
             .collect();
-        assert_eq!(text, ["", "  rho  other conversation"]);
+        assert_eq!(text, ["", "ρ other conversation"]);
     }
 
     #[test]
