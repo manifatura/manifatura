@@ -68,16 +68,11 @@ pre { margin:0; padding:14px 16px 28px; overflow:auto; border-radius:10px; font:
             palette.answer
         )
         .unwrap();
-        let items = conversation();
-        for row in items
-            .iter()
-            .enumerate()
-            .flat_map(|(i, item)| item.transcript_rows(items[..i].last(), 68, false))
-        {
+        for line in conversation().iter().flat_map(|item| item.lines(68)) {
             let area = Rect::new(0, 0, 68, 1);
             let mut buffer = Buffer::empty(area);
             buffer.set_style(area, palette.base());
-            row.line.render(area, &mut buffer);
+            line.render(area, &mut buffer);
             for run in buffer.content.chunk_by(|a, b| a.style() == b.style()) {
                 let cell = &run[0];
                 let bold = if cell.modifier.contains(Modifier::BOLD) {

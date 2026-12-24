@@ -267,10 +267,10 @@ the full width. Both verbosity levels show every hunk. Older sessions show the c
 without guessing line numbers. Use `/theme charcoal` for syntax-colored code on charcoal surfaces with muted red and
 green change bands, or `/theme terminal` to keep your terminal's sixteen colors.
 
-In `verbose`, running calls show their details under the transcript. In `normal`, consecutive tools sit together
-with a blank row before the next message. A command stays in place from start to exit. A pulsing dot marks
-running tools. A muted dot marks completed exploration, successful commands and edits. Successful commands
-preview the last nonblank output line received so far. Edits keep
+In `verbose`, running calls show their details under the transcript. In `normal`, one blank row separates
+messages and tool blocks. Each tool's output sits directly under its heading. A command stays in place
+from start to exit. A pulsing dot marks running tools. A muted dot marks completed exploration, successful
+commands and edits. Successful commands preview the last nonblank output line received so far. Edits keep
 their diffs. Failures have a red edge with diagnostics in the body text colour. Counts and time appear on the
 right.
 
