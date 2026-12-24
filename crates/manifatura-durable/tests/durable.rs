@@ -9,7 +9,7 @@ use manifatura_core::{
 };
 use manifatura_durable::{
     BatchKey, CallEntry, CallRecord, Durable, DurableApprovals, FileStorage, MemoryStorage, Resume,
-    Resuming, Storage,
+    Resuming, Storage, WaitDecision,
 };
 use manifatura_testing::ScriptedProvider;
 use serde_json::{Value, json};
@@ -677,4 +677,51 @@ async fn each_start_of_a_call_is_counted_across_processes() {
     s.resume().await.unwrap().wait().await.unwrap();
     assert_eq!(*seen.lock().unwrap(), [1, 2]);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+/// Two processes on one directory answering two waits of one session at once: each answer is
+/// kept. With a lock only inside each process, one of the two rewrites lost the other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_file_storages_answering_at_once_lose_nothing() {
+    let tmp = TempDir::new("two-processes");
+    let (a, b) = (
+        FileStorage::open(&tmp.0).unwrap(),
+        FileStorage::open(&tmp.0).unwrap(),
+    );
+    let session = SessionId::from("job-two");
+    for round in 0..100 {
+        let key = BatchKey::new(session.clone(), format!("m{round}"));
+        for call_id in ["c1", "c2"] {
+            let call = ToolCall {
+                id: call_id.to_string(),
+                name: "exec".to_string(),
+                input: json!({}),
+            };
+            let waiting = CallRecord::Waiting {
+                token: format!("{call_id}-{round}"),
+                kind: "approval".to_string(),
+                data: json!({}),
+            };
+            a.record_call(&key, call_id, CallEntry::new(&call, waiting, None, 0))
+                .await
+                .unwrap();
+        }
+        let (t1, t2) = (format!("c1-{round}"), format!("c2-{round}"));
+        let (one, two) = tokio::join!(
+            a.answer_wait(&t1, WaitDecision::Allow),
+            b.answer_wait(&t2, WaitDecision::Allow),
+        );
+        one.unwrap();
+        two.unwrap();
+        let left = a.list_waiting(Some(&session)).await.unwrap();
+        assert!(
+            left.is_empty(),
+            "round {round}: an answer was lost: {left:?}"
+        );
+    }
+    // Clearing the session takes its lock file with it.
+    let lock = tmp.0.join(".job-two.lock");
+    assert!(lock.exists());
+    b.clear_session(&session).await.unwrap();
+    assert!(!lock.exists());
 }
