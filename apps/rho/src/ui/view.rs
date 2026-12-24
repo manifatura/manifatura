@@ -751,28 +751,16 @@ fn update(text: &str, opens: bool, width: usize) -> Vec<Row> {
 /// Render the reply directly in the answer block, with no heading.
 fn answer(text: &str, opens: bool, width: usize) -> Vec<Row> {
     let theme = theme();
-    let edge = Some(theme.bright);
-    let padding = Row::edged(
-        edge,
-        theme.answer,
-        Line::default().style(bright()).into(),
-        width,
-    );
-    let mut rows = Vec::new();
-    if opens {
-        rows.push(padding.clone());
-    }
-    rows.extend(
-        markdown_text(text, block::inner(width))
-            .into_iter()
-            .map(|mut text| {
-                text.line.style = bright().patch(text.line.style);
-                Row::edged(edge, theme.answer, text, width)
-            }),
-    );
-    // If another paragraph arrives, this row becomes its paragraph break.
-    rows.push(padding);
-    rows
+    // The transcript already separates messages. Only paragraphs need an inset blank row.
+    (!opens)
+        .then(Text::default)
+        .into_iter()
+        .chain(markdown_text(text, block::inner(width)))
+        .map(|mut text| {
+            text.line.style = Style::new().fg(theme.text).patch(text.line.style);
+            Row::edged(Some(theme.rule), theme.answer, text, width)
+        })
+        .collect()
 }
 
 /// The grey of facts and hints, as a colour.
@@ -919,7 +907,7 @@ impl Item {
             Item::Update { text, opens } => out.extend(update(text.trim_end(), *opens, width)),
             Item::Answer { text, opens } => {
                 if !opens {
-                    // The previous paragraph already ends with a padded row.
+                    // The answer supplies its own paragraph break.
                     out.clear();
                 }
                 out.extend(answer(text.trim_end(), *opens, width));
@@ -2156,6 +2144,11 @@ impl View {
         }
     }
 
+    /// A continuing answer already includes its paragraph separator in the live rows.
+    pub(super) fn continues_answer(&self) -> bool {
+        self.opened && !self.update && !self.streaming[self.streamed..].trim().is_empty()
+    }
+
     /// The live part: what is being written and not yet in the scrollback (the reasoning's latest lines, the
     /// answer's unfinished paragraph), limited to its last `max` lines.
     pub(crate) fn live_lines(&self, width: usize, max: usize) -> Vec<Line<'static>> {
@@ -2910,10 +2903,7 @@ mod tests {
             text: "Let me look.".into(),
         });
         assert_eq!(view.activity, Activity::Generating);
-        assert_eq!(
-            squash(&view.live_lines(40, 10)),
-            ["▎", "▎ Let me look.", "▎"]
-        );
+        assert_eq!(squash(&view.live_lines(40, 10)), ["▎ Let me look."]);
         view.apply(&Event::MessageAppended {
             entry: "e".into(),
             turn: turn.clone(),
@@ -2966,6 +2956,37 @@ mod tests {
     }
 
     #[test]
+    fn streamed_sections_match_replay_at_narrow_widths() {
+        let mut view = View::new();
+        let mut rows = Vec::new();
+        let parts = [
+            "Intro.\n\n",
+            "## Checks\n\n",
+            "- One long item that wraps\n- Two",
+        ];
+        for part in parts {
+            view.apply(&Event::TextDelta {
+                turn: "t".into(),
+                text: part.into(),
+            });
+            rows.extend(
+                view.take_committed()
+                    .into_iter()
+                    .flat_map(|item| item.lines(18)),
+            );
+        }
+        rows.extend(super::super::App::transcript_preview(
+            &view,
+            18,
+            Line::default(),
+        ));
+        assert_eq!(rows, Item::answer(&parts.concat()).lines(18));
+        assert_eq!(rows[1].spans[0].style.fg, Some(theme().rule));
+        assert_eq!(rows[1].spans[2].style.fg, Some(theme().text));
+        assert_eq!(rows[3].spans[2].style.fg, Some(theme().bright));
+    }
+
+    #[test]
     fn streamed_paragraphs_share_the_same_padding_as_a_replayed_reply() {
         let mut view = View::new();
         view.apply(&Event::TextDelta {
@@ -2975,7 +2996,7 @@ mod tests {
         let mut rows = view.take_committed()[0].lines(40);
         rows.extend(view.live_lines(40, usize::MAX));
         assert_eq!(rows, Item::answer("First.\n\nSecond.").lines(40));
-        assert_eq!(squash(&rows), ["", "▎", "▎ First.", "▎", "▎ Second.", "▎"]);
+        assert_eq!(squash(&rows), ["", "▎ First.", "▎", "▎ Second."]);
     }
 
     #[test]
@@ -3014,16 +3035,7 @@ mod tests {
         let replayed = rows(&mut replay);
         assert_eq!(
             squash(&replayed),
-            [
-                "",
-                "rho Looking.",
-                "",
-                "rho Still looking.",
-                "",
-                "▎",
-                "▎ Done.",
-                "▎"
-            ]
+            ["", "rho Looking.", "", "rho Still looking.", "", "▎ Done."]
         );
 
         let mut streamed = View::new();
@@ -3161,7 +3173,7 @@ mod tests {
         );
         assert_eq!(items[0].lines(40)[1].spans[1].style.fg, None);
         assert_eq!(items[1], Item::answer("Done."));
-        assert_eq!(lines(&items[1])[1..], ["▎", "▎ Done.", "▎"]);
+        assert_eq!(lines(&items[1])[1..], ["▎ Done."]);
     }
 
     #[test]

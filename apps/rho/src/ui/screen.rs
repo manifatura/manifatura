@@ -1265,9 +1265,7 @@ mod tests {
                 "",
                 "explored 1 search ✓",
                 "",
-                "▎",
-                "▎ Done.",
-                "▎"
+                "▎ Done."
             ]
         );
         let theme = crate::ui::theme::theme();
@@ -1404,10 +1402,10 @@ mod tests {
             view.push(Item::answer(&format!("item {n} {}", "detail ".repeat(24))));
         }
         transcript.update(&mut view, 90);
-        // The first text row follows the separator and the answer's top padding.
-        transcript.top = Some(transcript.starts[8] + 2);
+        // The first text row follows the separator.
+        transcript.top = Some(transcript.starts[8] + 1);
         transcript.update(&mut view, 36);
-        assert_eq!(transcript.top, Some(transcript.starts[8] + 2));
+        assert_eq!(transcript.top, Some(transcript.starts[8] + 1));
         assert!(
             transcript.rows[transcript.top.unwrap()]
                 .to_string()
@@ -1423,7 +1421,7 @@ mod tests {
             .iter()
             .map(|row| row.to_string().trim_end().to_owned())
             .collect();
-        assert_eq!(text, ["", "▎", "▎ other conversation", "▎"]);
+        assert_eq!(text, ["", "▎ other conversation"]);
     }
 
     #[test]

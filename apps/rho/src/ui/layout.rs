@@ -646,7 +646,7 @@ impl App {
             }
             lines.push(activity);
         }
-        if !lines.is_empty() {
+        if !lines.is_empty() && !view.continues_answer() {
             lines.insert(0, Line::default());
         }
         lines
