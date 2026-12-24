@@ -329,6 +329,60 @@ pub(crate) fn agent() -> Style {
 mod tests {
     use super::*;
 
+    // Relative luminance of an sRGB colour. Terminal ANSI values depend on the user's emulator.
+    fn luminance(color: Color) -> f64 {
+        let Color::Rgb(r, g, b) = color else {
+            panic!("expected an RGB theme colour, got {color}");
+        };
+        let linear = |channel: u8| {
+            let c = f64::from(channel) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    #[test]
+    fn bundled_text_and_diff_colours_have_readable_contrast() {
+        for (name, file) in Themes::default().0 {
+            let t = file.theme;
+            let check = |ink, background| {
+                let a = luminance(ink);
+                let b = luminance(background);
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(
+                    ratio >= 4.5,
+                    "{name} {ink} on {background} has contrast {ratio:.2}"
+                );
+            };
+            let secondary = t.dim.unwrap_or(t.text);
+            for surface in [t.answer, t.band, t.block, t.select, t.waiting] {
+                for ink in [
+                    t.text, t.bright, secondary, t.accent, t.code, t.info, t.agent, t.warn,
+                    t.error, t.ok,
+                ] {
+                    check(ink, surface);
+                }
+            }
+            let SyntaxPalette::Tokens(s) = t.syntax else {
+                panic!("check preset syntax colours for {name}");
+            };
+            for surface in [t.band, t.added, t.removed] {
+                for ink in [
+                    t.text, secondary, s.keyword, s.string, s.literal, s.ty, s.function, s.support,
+                    s.comment,
+                ] {
+                    check(ink, surface);
+                }
+            }
+            check(t.ok, t.added);
+            check(t.error, t.removed);
+        }
+    }
+
     #[test]
     fn personal_files_join_the_registry_without_overriding_shipped_themes() {
         let dir = std::env::temp_dir().join(format!("rho-themes-{}", manifatura::new_id()));
