@@ -7,6 +7,7 @@ use tui_markdown::{Options, StyleSheet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::row::{Break, Text};
+use super::theme;
 
 /// Wraps spans to `width` columns, breaking at spaces and splitting words longer than a line. `indent` starts
 /// each continuation line.
@@ -131,8 +132,21 @@ pub(crate) fn plain_text(text: &str, width: usize, style: Style) -> Vec<Text> {
 struct ChatMarkdown;
 
 impl StyleSheet for ChatMarkdown {
-    fn heading(&self, _level: u8) -> Style {
-        Style::new().add_modifier(Modifier::BOLD)
+    fn heading(&self, level: u8) -> Style {
+        let heading = theme::bright().add_modifier(Modifier::BOLD);
+        match level {
+            1 => heading.add_modifier(Modifier::UNDERLINED),
+            2 => heading,
+            _ => heading.add_modifier(Modifier::ITALIC),
+        }
+    }
+
+    fn list_marker(&self) -> Style {
+        theme::accent()
+    }
+
+    fn link(&self) -> Style {
+        theme::info().add_modifier(Modifier::UNDERLINED)
     }
 
     fn heading_marker(&self, _level: u8) -> &str {
@@ -140,7 +154,7 @@ impl StyleSheet for ChatMarkdown {
     }
 
     fn code(&self) -> Style {
-        super::theme::fg(super::theme::theme().code)
+        theme::fg(theme::theme().code)
     }
 
     fn code_block_fence(&self) -> &str {
@@ -148,7 +162,7 @@ impl StyleSheet for ChatMarkdown {
     }
 
     fn blockquote(&self) -> Style {
-        super::view::dim()
+        theme::dim()
     }
 }
 
@@ -173,7 +187,7 @@ pub(crate) fn markdown_text(text: &str, width: usize) -> Vec<Text> {
         // The renderer styles the whole line for a block, and just the span for inline code.
         if line.style == ChatMarkdown.code() && width >= 3 {
             for row in wrap_text(spans, width - 2, "") {
-                out.push(row.led(Span::styled("│ ", super::view::dim())));
+                out.push(row.led(Span::styled("│ ", theme::dim())));
             }
             continue;
         }
@@ -203,6 +217,19 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
+    }
+
+    #[test]
+    fn headings_and_inline_details_use_the_palette() {
+        let rows = markdown("# Title\n\n## Section\n\n### Detail\n\n10. `file`", 40);
+        let mut lines = rows.iter().filter(|line| line.width() > 0);
+        for extra in [Modifier::UNDERLINED, Modifier::empty(), Modifier::ITALIC] {
+            let style = lines.next().unwrap().spans[0].style;
+            assert_eq!(style, theme::bright().add_modifier(Modifier::BOLD | extra));
+        }
+        let item = lines.next().unwrap();
+        assert_eq!(item.spans[0].style, theme::accent());
+        assert_eq!(item.spans[1].style.fg, Some(theme::theme().code));
     }
 
     #[test]
