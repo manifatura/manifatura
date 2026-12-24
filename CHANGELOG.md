@@ -5,7 +5,7 @@ All notable changes are recorded here. The project follows [Semantic Versioning]
 Each release lists its changes by crate, with breaking changes first under **Breaking**. New entries start from [`.github/release-notes.md`](.github/release-notes.md).
 
 
-## Unreleased
+## 0.13.0
 
 ### manifatura
 
