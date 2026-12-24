@@ -9,6 +9,8 @@
 mod exec;
 mod patch;
 pub(crate) mod plan;
+#[cfg(test)]
+mod preview;
 mod tool;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

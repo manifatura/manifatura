@@ -308,6 +308,9 @@ MCP server and skill. Set `sidebar = true` to start with it open.
 background, including the space between messages.
 
 `terminal` uses your terminal's own colours and is the default. The other presets ship as [standalone TOML files](themes/).
+To compare the four bundled palettes on one sample conversation, run
+`cargo test -p rho preview_bundled_themes -- --ignored --nocapture`. It prints the path to a local HTML preview.
+
 To make a personal theme, copy [dracula.toml](themes/dracula.toml) to `$XDG_CONFIG_HOME/rho/themes/mine.toml`
 (or `~/.config/rho/themes/mine.toml`), edit its colours, restart rho, and run `/theme mine`. Each file defines the
 whole theme, including syntax colours. Use a distinct filename; rho reports invalid or duplicate themes at startup.
