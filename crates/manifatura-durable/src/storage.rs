@@ -423,25 +423,26 @@ impl Storage for MemoryStorage {
 ///
 /// Each session with a batch in flight has one `<session_id>.durable.json` file in `dir`.
 /// Session ids must satisfy [`SessionId::is_path_safe`].
+///
+/// Every change to a session's file holds an OS lock on `.<session_id>.lock` beside it, so
+/// writers in other processes, or other `FileStorage`s on the same directory, wait their turn
+/// and never lose each other's changes. Reads take no lock: a file is only ever replaced whole.
 #[derive(Clone, Debug)]
 pub struct FileStorage {
     dir: PathBuf,
-    /// Serializes writes within one process so concurrent tool completions never race on the same
-    /// session file.
-    lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 const SUFFIX: &str = ".durable.json";
+
+/// A session's lock, held until dropped.
+struct SessionLock(#[allow(dead_code)] File);
 
 impl FileStorage {
     /// Opens (or creates) file storage in `dir`.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let dir = dir.into();
         fs::create_dir_all(&dir).map_err(|e| StorageError::Io(e.to_string()))?;
-        Ok(Self {
-            dir,
-            lock: Arc::new(tokio::sync::Mutex::new(())),
-        })
+        Ok(Self { dir })
     }
 
     /// The directory holding the files.
@@ -457,6 +458,30 @@ impl FileStorage {
             )));
         }
         Ok(dir.join(format!("{}{SUFFIX}", session.as_str())))
+    }
+
+    fn lock_path(dir: &Path, session: &SessionId) -> Result<PathBuf, StorageError> {
+        Self::path_for(dir, session)?;
+        Ok(dir.join(format!(".{}.lock", session.as_str())))
+    }
+
+    /// Waits for the session's lock: other processes hold it for one read-modify-write.
+    fn lock(dir: &Path, session: &SessionId) -> Result<SessionLock, StorageError> {
+        let path = Self::lock_path(dir, session)?;
+        let io = |e: std::io::Error| StorageError::Io(e.to_string());
+        loop {
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .map_err(io)?;
+            file.lock().map_err(io)?;
+            // The holder before removed the file as it let go: lock the one at `path` now.
+            if is_at(&file, &path) {
+                return Ok(SessionLock(file));
+            }
+        }
     }
 
     fn read_file(path: &Path) -> Result<Option<SessionData>, StorageError> {
@@ -524,6 +549,22 @@ impl FileStorage {
     }
 }
 
+/// Whether `file` is still the file at `path`, and not one removed from under it.
+#[cfg(unix)]
+fn is_at(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), fs::metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Elsewhere a file open here cannot be removed, so it is the one at `path`.
+#[cfg(not(unix))]
+fn is_at(_: &File, _: &Path) -> bool {
+    true
+}
+
 fn sync_dir(dir: &Path) {
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
@@ -536,7 +577,6 @@ impl Storage for FileStorage {
         &self,
         key: &BatchKey,
     ) -> Result<BTreeMap<String, CallEntry>, StorageError> {
-        let _guard = self.lock.lock().await;
         let dir = self.dir.clone();
         let key = key.clone();
         tokio::task::spawn_blocking(move || {
@@ -555,12 +595,12 @@ impl Storage for FileStorage {
         call_id: &str,
         entry: CallEntry,
     ) -> Result<(), StorageError> {
-        let _guard = self.lock.lock().await;
         let dir = self.dir.clone();
         let key = key.clone();
         let call_id = call_id.to_string();
         tokio::task::spawn_blocking(move || {
             let path = Self::path_for(&dir, &key.session)?;
+            let _lock = Self::lock(&dir, &key.session)?;
             // Data this version can't read is replaced by the new batch's.
             let old = Self::read_file(&path).ok().flatten();
             let data = SessionData::record(old, &key, &call_id, entry);
@@ -575,11 +615,11 @@ impl Storage for FileStorage {
         token: &str,
         decision: WaitDecision,
     ) -> Result<PendingWait, StorageError> {
-        let _guard = self.lock.lock().await;
         let dir = self.dir.clone();
         let token = token.to_string();
         tokio::task::spawn_blocking(move || {
             for (session_id, path) in Self::list_session_files(&dir)? {
+                let _lock = Self::lock(&dir, &session_id)?;
                 let Some(mut data) = Self::read_file(&path)? else {
                     continue;
                 };
@@ -608,7 +648,6 @@ impl Storage for FileStorage {
         &self,
         session: Option<&SessionId>,
     ) -> Result<Vec<PendingWait>, StorageError> {
-        let _guard = self.lock.lock().await;
         let dir = self.dir.clone();
         let session = session.cloned();
         tokio::task::spawn_blocking(move || {
@@ -630,19 +669,24 @@ impl Storage for FileStorage {
     }
 
     async fn clear_session(&self, session: &SessionId) -> Result<(), StorageError> {
-        let _guard = self.lock.lock().await;
         let dir = self.dir.clone();
         let session = session.clone();
         tokio::task::spawn_blocking(move || {
             let path = Self::path_for(&dir, &session)?;
-            match fs::remove_file(&path) {
+            let lock = Self::lock(&dir, &session)?;
+            let removed = match fs::remove_file(&path) {
                 Ok(()) => {
                     sync_dir(&dir);
                     Ok(())
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(StorageError::Io(e.to_string())),
-            }
+            };
+            // Removed while held, so the lock files don't pile up; a writer waiting on it
+            // finds it gone and locks a new one. Where an open file can't be removed, it stays.
+            let _ = fs::remove_file(Self::lock_path(&dir, &session)?);
+            drop(lock);
+            removed
         })
         .await
         .map_err(|e| StorageError::Io(e.to_string()))?
