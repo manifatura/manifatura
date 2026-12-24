@@ -544,6 +544,14 @@ impl Transcript {
         let top = self.top.unwrap_or(self.bottom);
         for (offset, row) in self.visible.iter().enumerate() {
             let y = area.y + offset as u16;
+            if row.full_width
+                && let Some(fill) = row.line.spans.first().and_then(|s| s.style.bg)
+            {
+                f.buffer_mut().set_style(
+                    Rect::new(self.area.x, y, self.area.width, 1),
+                    Style::new().bg(fill),
+                );
+            }
             f.render_widget(&row.line, Rect::new(area.x, y, area.width, 1));
             if let Some(drag) = self.drag {
                 let columns = drag.columns(top + offset, row.text.clone());
@@ -893,6 +901,39 @@ mod tests {
             .iter()
             .position(|row| row.to_string().contains(text))
             .unwrap() as u16
+    }
+
+    #[test]
+    fn sent_prompt_matches_the_editor_across_the_entire_pane() {
+        for (width, sidebar) in [(35, false), (82, false), (120, true)] {
+            let mut app = super::super::tests::loading_app();
+            app.sidebar = sidebar;
+            let prompt = "First line with several words before the wrap 古.\n  Second line";
+            app.input.insert_str(prompt);
+            app.view.push(Item::User(prompt.into()));
+            let mut term = Terminal::new(TestBackend::new(width, 26)).unwrap();
+            term.draw(|f| app.draw_screen(f)).unwrap();
+            let buf = term.backend().buffer();
+            let area = app.transcript.area;
+            let x = conversation_area(area).x;
+            let markers: Vec<_> = (0..26).filter(|&y| buf[(x, y)].symbol() == "›").collect();
+            let [sent, draft] = markers[..] else {
+                panic!("{markers:?}")
+            };
+            let height = app.transcript.rows.len() as u16 - 1;
+            for dy in 0..height {
+                for col in area.x..area.right() {
+                    let a = &buf[(col, sent - 1 + dy)];
+                    let b = &buf[(col, draft - 1 + dy)];
+                    assert_eq!((a.symbol(), a.bg), (b.symbol(), b.bg), "{width} {col} {dy}");
+                    if a.symbol() != " " {
+                        assert_eq!(a.style(), b.style(), "{width} {col} {dy}");
+                    }
+                }
+            }
+            let body = &app.transcript.rows[2..app.transcript.rows.len() - 1];
+            assert_eq!(row::copy(body.iter().map(|r| (r, r.text.clone()))), prompt);
+        }
     }
 
     #[test]

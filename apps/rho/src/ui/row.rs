@@ -68,6 +68,8 @@ pub(crate) struct Row {
     pub(crate) text: Range<usize>,
     pub(crate) ends: Break,
     pub(crate) fold: bool,
+    /// Extend the background through the conversation margins.
+    pub(crate) full_width: bool,
 }
 
 impl std::fmt::Display for Row {
@@ -85,6 +87,7 @@ impl From<Text> for Row {
             ends: text.ends,
             line: text.line,
             fold: false,
+            full_width: false,
         }
     }
 }
@@ -129,6 +132,7 @@ impl Row {
             text: inset + text.lead.min(content)..used,
             ends: text.ends,
             fold: false,
+            full_width: false,
         }
     }
 }
@@ -162,7 +166,12 @@ pub(crate) fn copy<'a>(rows: impl IntoIterator<Item = (&'a Row, Range<usize>)>) 
     let mut joint = "";
     for (row, columns) in rows {
         out.push_str(joint);
-        out.push_str(cells(&row.line, columns).trim_end_matches(' '));
+        let selected = cells(&row.line, columns);
+        if row.ends == Break::Word {
+            out.push_str(&selected);
+        } else {
+            out.push_str(selected.trim_end_matches(' '));
+        }
         joint = row.ends.joint();
     }
     out

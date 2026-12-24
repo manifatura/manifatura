@@ -564,6 +564,7 @@ async fn next<T: Clone>(
 fn composer() -> TextArea<'static> {
     let mut input = TextArea::default();
     input.set_wrap_mode(WrapMode::Glyph);
+    input.set_tab_length(view::PROMPT_TAB as u8);
     input.set_cursor_line_style(Style::new());
     input.set_placeholder_style(dim());
     input
@@ -3663,8 +3664,8 @@ mod tests {
             .iter()
             .map(|r| r.to_string().trim_end().to_owned())
             .collect();
-        assert_eq!(text, ["", "› short", "  123456789012", "  345"]);
-        assert_eq!(rows[1].spans[0].style.fg, Some(theme::theme().accent));
+        assert_eq!(text, ["", "", "› short", "  123456789012", "  345", ""]);
+        assert_eq!(rows[2].spans[0].style.fg, Some(theme::theme().accent));
         for row in &rows[1..] {
             assert_eq!(row.width(), 15);
             assert!(

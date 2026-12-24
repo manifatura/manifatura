@@ -26,7 +26,7 @@ use unicode_width::UnicodeWidthStr;
 use self::exec::{exec_exit, exec_facts, exec_session, exec_tail};
 pub(crate) use self::tool::ToolKind;
 use super::block::{self, Block, Status};
-use super::row::{Fold, Row, Text};
+use super::row::{Break, Fold, Row, Text};
 use super::tasks::duration;
 use super::text::{markdown, markdown_text, plain, plain_text};
 pub(crate) use super::theme::{accent, dim};
@@ -122,9 +122,61 @@ pub(super) fn user_message_style() -> Style {
     Style::new().fg(theme.text).bg(theme.band)
 }
 
+pub(super) const PROMPT_PADDING: u16 = 1;
+pub(super) const PROMPT_TAB: usize = 4;
+
+pub(super) fn prompt_marker() -> Span<'static> {
+    Span::styled("›", accent())
+}
+
 /// Leave two cells for the chevron and one at the right edge.
 pub(super) fn prompt_text_width(width: usize) -> usize {
-    width.saturating_sub(3).max(1)
+    width.saturating_sub(block::INSET + 1).max(1)
+}
+
+/// Match the editor's WrapMode::Glyph, including wide characters and tab stops.
+/// Stop at the visible limit when only measuring the dock.
+pub(super) fn prompt_rows(line: &str, columns: usize, limit: usize) -> Vec<Text> {
+    use ratatui::buffer::CellWidth;
+    let mut rows = Vec::new();
+    let mut part = String::new();
+    let mut used = 0;
+    let span = Span::raw(line);
+    for glyph in span.styled_graphemes(Style::default()) {
+        let tab = glyph.symbol == "\t";
+        let mut cells = if tab {
+            PROMPT_TAB - used % PROMPT_TAB
+        } else {
+            glyph
+                .symbol
+                .chars()
+                .filter(|c| !c.is_control())
+                .map(|c| usize::from(c.encode_utf8(&mut [0; 4]).cell_width()))
+                .sum()
+        };
+        if !part.is_empty() && used + cells > columns {
+            rows.push(Text {
+                line: Line::raw(std::mem::take(&mut part)),
+                ends: Break::Word,
+                lead: 0,
+            });
+            if rows.len() == limit {
+                return rows;
+            }
+            used = 0;
+            if tab {
+                cells = PROMPT_TAB;
+            }
+        }
+        if tab {
+            part.extend(std::iter::repeat_n(' ', cells));
+        } else {
+            part.push_str(glyph.symbol);
+        }
+        used += cells;
+    }
+    rows.push(Line::raw(part).into());
+    rows
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -990,17 +1042,21 @@ impl Item {
         let mut out = vec![Row::default()];
         match self {
             Item::User(text) => {
-                let body = text.trim_end_matches(['\r', '\n']);
-                for (i, row) in plain_text(body, inner, user_message_style())
-                    .into_iter()
-                    .enumerate()
-                {
-                    let marker = if i == 0 {
-                        Span::styled("›", accent())
+                let columns = prompt_text_width(width);
+                let padding = std::iter::repeat_n(Text::default(), PROMPT_PADDING.into());
+                let body = text
+                    .split('\n')
+                    .flat_map(|line| prompt_rows(line.trim_end_matches('\r'), columns, usize::MAX));
+                for (i, mut text) in padding.clone().chain(body).chain(padding).enumerate() {
+                    let marker = if i == usize::from(PROMPT_PADDING) {
+                        prompt_marker()
                     } else {
                         Span::raw(" ")
                     };
-                    out.push(Row::marked(marker, theme.band, row, width));
+                    text.line.style = user_message_style();
+                    let mut row = Row::marked(marker, theme.band, text, width);
+                    row.full_width = true;
+                    out.push(row);
                 }
             }
             Item::Update { text, opens } | Item::Answer { text, opens } => {

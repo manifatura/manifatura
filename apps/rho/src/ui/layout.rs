@@ -13,7 +13,10 @@ use super::palette;
 use super::row::Row;
 use super::sidebar::meter;
 use super::theme::{bright, error, info, ok, theme, warn};
-use super::view::{accent, clip, dim, prompt_text_width, tokens, user_message_style};
+use super::view::{
+    PROMPT_PADDING, accent, clip, dim, prompt_marker, prompt_rows, prompt_text_width, tokens,
+    user_message_style,
+};
 use super::{Activity, App, LOG_BUTTON, LOG_PANEL, PromptReadiness, SPINNER, ago};
 
 pub(super) fn conversation_area(area: Rect) -> Rect {
@@ -117,12 +120,12 @@ impl App {
         let columns = prompt_text_width(width.into());
         let mut rows = 0;
         for line in self.input.lines() {
-            rows += line.width().div_ceil(columns).max(1);
+            rows += prompt_rows(line, columns, 6 - rows).len();
             if rows >= 6 {
-                return 8;
+                break;
             }
         }
-        rows as u16 + 2
+        rows as u16 + 2 * PROMPT_PADDING
     }
 
     #[cfg(test)]
@@ -585,11 +588,13 @@ impl App {
     fn draw_composer(&mut self, f: &mut Frame, content: Rect, band: Rect) {
         let block = Block::new()
             .style(user_message_style())
-            .padding(Padding::vertical(u16::from(content.height >= 3)));
+            .padding(Padding::vertical(
+                PROMPT_PADDING.min(content.height.saturating_sub(1) / 2),
+            ));
         let inner = block.inner(content);
         f.render_widget(block, band);
-        let gutter = inner.width.min(2);
-        f.render_widget(Span::styled("›", accent()), inner);
+        let gutter = inner.width.min(super::block::INSET as u16);
+        f.render_widget(prompt_marker(), inner);
         let width = (prompt_text_width(inner.width.into()) as u16).min(inner.width - gutter);
         if width == 0 {
             return;
