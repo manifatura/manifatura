@@ -908,7 +908,7 @@ mod tests {
         for (width, sidebar) in [(35, false), (82, false), (120, true)] {
             let mut app = super::super::tests::loading_app();
             app.sidebar = sidebar;
-            let prompt = "First line with several words before the wrap 古.\n  Second line";
+            let prompt = "First line with several words before the wrap 古.\nA\tSecond line";
             app.input.insert_str(prompt);
             app.view.push(Item::User(prompt.into()));
             let mut term = Terminal::new(TestBackend::new(width, 26)).unwrap();
@@ -932,7 +932,10 @@ mod tests {
                 }
             }
             let body = &app.transcript.rows[2..app.transcript.rows.len() - 1];
-            assert_eq!(row::copy(body.iter().map(|r| (r, r.text.clone()))), prompt);
+            assert_eq!(
+                row::copy(body.iter().map(|r| (r, r.text.clone()))),
+                prompt.replace('\t', "   ")
+            );
         }
     }
 

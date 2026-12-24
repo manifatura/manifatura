@@ -141,39 +141,42 @@ pub(super) fn prompt_rows(line: &str, columns: usize, limit: usize) -> Vec<Text>
     let mut rows = Vec::new();
     let mut part = String::new();
     let mut used = 0;
-    let span = Span::raw(line);
-    for glyph in span.styled_graphemes(Style::default()) {
-        let tab = glyph.symbol == "\t";
-        let mut cells = if tab {
-            PROMPT_TAB - used % PROMPT_TAB
-        } else {
-            glyph
-                .symbol
-                .chars()
-                .filter(|c| !c.is_control())
-                .map(|c| usize::from(c.encode_utf8(&mut [0; 4]).cell_width()))
-                .sum()
-        };
-        if !part.is_empty() && used + cells > columns {
-            rows.push(Text {
-                line: Line::raw(std::mem::take(&mut part)),
-                ends: Break::Word,
-                lead: 0,
-            });
-            if rows.len() == limit {
-                return rows;
+    // Ratatui filters control characters out of styled graphemes. Keep tabs
+    // explicit so their stops are measured from the start of each visual row.
+    for chunk in line.split_inclusive('\t') {
+        let span = Span::raw(chunk.trim_end_matches('\t'));
+        let symbols = span.styled_graphemes(Style::default()).map(|g| g.symbol);
+        for symbol in symbols.chain(chunk.ends_with('\t').then_some("\t")) {
+            let tab = symbol == "\t";
+            let mut cells = if tab {
+                PROMPT_TAB - used % PROMPT_TAB
+            } else {
+                symbol
+                    .chars()
+                    .map(|c| usize::from(c.encode_utf8(&mut [0; 4]).cell_width()))
+                    .sum()
+            };
+            if !part.is_empty() && used + cells > columns {
+                rows.push(Text {
+                    line: Line::raw(std::mem::take(&mut part)),
+                    ends: Break::Word,
+                    lead: 0,
+                });
+                if rows.len() == limit {
+                    return rows;
+                }
+                used = 0;
+                if tab {
+                    cells = PROMPT_TAB;
+                }
             }
-            used = 0;
             if tab {
-                cells = PROMPT_TAB;
+                part.extend(std::iter::repeat_n(' ', cells));
+            } else {
+                part.push_str(symbol);
             }
+            used += cells;
         }
-        if tab {
-            part.extend(std::iter::repeat_n(' ', cells));
-        } else {
-            part.push_str(glyph.symbol);
-        }
-        used += cells;
     }
     rows.push(Line::raw(part).into());
     rows
