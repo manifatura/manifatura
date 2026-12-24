@@ -209,6 +209,7 @@ let agent = Agent::new("You help.").hooks(hooks.hooks());
 - **Every limit is the app's.** `Limits` (timeout, output bytes) and `OnFailure` are required: manifatura has no default for either. Nothing bounds how often a `Stop` program keeps a turn going; `kit::max_steps` does. `continuation_active` tells it the turn is already going on from a `continue`.
 - **Where they run.** Each program starts through an env (`Env::spawn`): the session's (`HookEnv::Session`), with its sandbox, or one the app gives (`HookEnv::Given`), such as a sandbox set up for hooks alone.
 - **Several on one event** run at once, and what they say doesn't depend on the order they finish in: any `deny` refuses, contexts are added in the order the hooks were given, `continue` reasons are joined. Context reaches the model as a note.
+- **When `SessionStart` runs.** Once per new session, a fork included: not on a resume, and not in a session another one started, such as a subagent's. What it adds is kept in the session's state and added again after each compaction, without running the program.
 - **What it can't do.** A program can't change a tool's input or result; a closure can.
 - **Trust is the app's.** `CommandHook::digest` hashes a hook's definition and the files its argv names, for an app keeping which hooks a person trusts. Each run is kept as a custom record (`command_hook`): its event, argv, what it said or why it failed, how long it took.
 

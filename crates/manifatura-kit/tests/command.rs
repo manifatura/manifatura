@@ -13,6 +13,7 @@ use manifatura_core::*;
 use manifatura_kit::command::{
     CommandHook, CommandHooks, HookEnv, HookPoint, InvalidHook, Limits, OnFailure, RECORD_KIND,
 };
+use manifatura_kit::task::{Subagent, TASK_TOOL, Task};
 use manifatura_testing::{MemoryEnv, ScriptedProvider};
 use manifatura_tools::Local;
 use serde_json::{Value, json};
@@ -365,4 +366,221 @@ fn the_digest_changes_with_the_script_it_runs() {
         OnFailure::Ignore,
     );
     assert_ne!(h.digest(), longer.digest());
+}
+
+/// Compacts everything but the last message into "the summary".
+struct Fixed;
+
+#[async_trait::async_trait]
+impl Compactor for Fixed {
+    fn keep_recent_tokens(&self, _: u64) -> u64 {
+        0
+    }
+    async fn summarize(&self, _: &CompactPlan, _: &CompactCx) -> Result<String, CompactionError> {
+        Ok("the summary".into())
+    }
+}
+
+/// A `SessionStart` hook that adds `context` and logs what it was given to `name`.log.
+fn starting(dir: &Dir, name: &str, context: &str) -> CommandHook {
+    let log = dir.0.join(format!("{name}.log")).display().to_string();
+    let script = dir.script(
+        name,
+        &format!(
+            "/bin/cat >> '{log}'; echo >> '{log}'\necho '{{\"additional_context\":\"{context}\"}}'"
+        ),
+    );
+    hook(HookPoint::SessionStart, script, OnFailure::Ignore)
+}
+
+/// What each run of the hook `name` was given.
+fn runs(dir: &Dir, name: &str) -> Vec<Value> {
+    std::fs::read_to_string(dir.0.join(format!("{name}.log")))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn runtime(p: &ScriptedProvider, store: &Arc<dyn Store>) -> Runtime {
+    Runtime::builder()
+        .provider(p.clone())
+        .store(store.clone())
+        .runner(Actions::new(MemoryJournal::new()))
+        .build()
+}
+
+async fn say(s: &Session, text: &str) {
+    s.prompt(text).await.unwrap().wait().await.unwrap();
+}
+
+/// Where `text` is in what the model read in request `n`, which has it once.
+fn once(p: &ScriptedProvider, n: usize, text: &str) -> usize {
+    let read = read(p, n);
+    assert_eq!(read.matches(text).count(), 1, "{text:?} in {read}");
+    read.find(text).unwrap()
+}
+
+#[tokio::test]
+async fn session_start_context_outlives_each_compaction_without_running_again() {
+    let dir = Dir::new("compact");
+    let hooks = commands([starting(&dir, "start", "the rules")]);
+    let p = ScriptedProvider::new()
+        .text("one")
+        .text("two")
+        .text("three")
+        .text("four");
+    let (s, _store) = session(&p, &dir.0, vec![], &hooks);
+    say(&s, "a").await;
+    say(&s, "b").await;
+    for (n, text) in [(2, "c"), (3, "d")] {
+        assert!(s.compact(Arc::new(Fixed), None).await.unwrap().summarized);
+        say(&s, text).await;
+        assert!(once(&p, n, "the summary") < once(&p, n, "the rules"));
+    }
+    let given = runs(&dir, "start");
+    assert_eq!(
+        given,
+        [json!({
+            "hook_event_name": "SessionStart",
+            "session_id": s.id().to_string(),
+            "cwd": dir.0.display().to_string(),
+        })]
+    );
+}
+
+#[tokio::test]
+async fn session_start_context_is_in_the_request_after_a_compaction_within_a_turn() {
+    let dir = Dir::new("overflow");
+    let hooks = commands([starting(&dir, "start", "the rules")]);
+    let p = ScriptedProvider::new()
+        .text("one")
+        .text("two")
+        .respond(Response::error(ErrorKind::ContextOverflow, "too long"))
+        .text("three");
+    let agent = Agent::new("x")
+        .env(Local::new(&dir.0).unwrap())
+        .hooks(hooks.hooks())
+        .hooks(manifatura_kit::compaction::on_overflow(Arc::new(Fixed)));
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let s = runtime(&p, &store).session(&agent, SessionId::new());
+    for text in ["a", "b", "c"] {
+        say(&s, text).await;
+    }
+    assert!(once(&p, 3, "the summary") < once(&p, 3, "the rules"));
+    assert_eq!(runs(&dir, "start").len(), 1);
+}
+
+#[tokio::test]
+async fn session_start_runs_once_per_new_session_a_fork_included_and_not_on_a_resume() {
+    let dir = Dir::new("resume");
+    let hooks = commands([starting(&dir, "start", "the rules")]);
+    let agent = Agent::new("x")
+        .env(Local::new(&dir.0).unwrap())
+        .hooks(hooks.hooks());
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let id = SessionId::new();
+    let p = ScriptedProvider::new().text("one").text("two");
+    {
+        let rt = runtime(&p, &store);
+        let s = rt.session(&agent, id.clone());
+        say(&s, "a").await;
+        say(&s, "b").await;
+    }
+
+    let p = ScriptedProvider::new()
+        .text("three")
+        .text("four")
+        .text("five");
+    let rt = runtime(&p, &store);
+    let s = rt.session(&agent, id.clone());
+    say(&s, "c").await;
+    once(&p, 0, "the rules");
+    s.compact(Arc::new(Fixed), None).await.unwrap();
+    say(&s, "d").await;
+    once(&p, 1, "the rules");
+    assert_eq!(runs(&dir, "start").len(), 1);
+
+    let message = store
+        .load(&id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| matches!(&e.record, Record::Message { message } if message.text() == "b"))
+        .unwrap()
+        .id;
+    let fork = s.fork(message, SessionId::new()).await.unwrap();
+    say(&fork, "another way").await;
+    let ids: Vec<Value> = runs(&dir, "start")
+        .into_iter()
+        .map(|v| v["session_id"].clone())
+        .collect();
+    assert_eq!(ids, [json!(id.to_string()), json!(fork.id().to_string())]);
+}
+
+#[tokio::test]
+async fn session_start_does_not_run_in_a_subagent() {
+    let dir = Dir::new("subagent");
+    let hooks = commands([starting(&dir, "start", "the rules")]);
+    let p = ScriptedProvider::new()
+        .call(
+            TASK_TOOL,
+            json!({"agent": "explore", "description": "look", "prompt": "Look."}),
+        )
+        .text("found it")
+        .text("ok");
+    let explore = Subagent::new("explore", "Reads code.");
+    let (s, _store) = session(&p, &dir.0, vec![Task::new([explore]).tool()], &hooks);
+    say(&s, "go").await;
+    assert_eq!(p.requests().len(), 3);
+    once(&p, 0, "the rules");
+    assert!(!read(&p, 1).contains("the rules"), "{}", read(&p, 1));
+    let given = runs(&dir, "start");
+    assert_eq!(given.len(), 1);
+    assert_eq!(given[0]["session_id"], s.id().to_string());
+}
+
+#[tokio::test]
+async fn each_bundle_keeps_its_own_session_start_context() {
+    let dir = Dir::new("bundles");
+    let one = commands([starting(&dir, "one", "first rules")]);
+    let two = commands([starting(&dir, "two", "second rules")]);
+    let agent = Agent::new("x")
+        .env(Local::new(&dir.0).unwrap())
+        .hooks(one.hooks())
+        .hooks(two.hooks());
+    let p = ScriptedProvider::new().text("1").text("2").text("3");
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let s = runtime(&p, &store).session(&agent, SessionId::new());
+    say(&s, "a").await;
+    say(&s, "b").await;
+    s.compact(Arc::new(Fixed), None).await.unwrap();
+    say(&s, "c").await;
+    once(&p, 2, "first rules");
+    once(&p, 2, "second rules");
+}
+
+#[tokio::test]
+async fn a_session_start_that_failed_is_not_run_again() {
+    let dir = Dir::new("failed-start");
+    let log = dir.0.join("ran").display().to_string();
+    let start = dir.script("start", &format!("echo ran >> '{log}'\nexit 1"));
+    let hooks = commands([hook(HookPoint::SessionStart, start, OnFailure::Ignore)]);
+    let agent = Agent::new("x")
+        .env(Local::new(&dir.0).unwrap())
+        .hooks(hooks.hooks());
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let id = SessionId::new();
+    let p = ScriptedProvider::new().text("1").text("2").text("3");
+    for texts in [&["a", "b"][..], &["c"]] {
+        let rt = runtime(&p, &store);
+        let s = rt.session(&agent, id.clone());
+        for text in texts {
+            say(&s, text).await;
+        }
+        s.compact(Arc::new(Fixed), None).await.unwrap();
+    }
+    assert_eq!(p.requests().len(), 3);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "ran\n");
 }

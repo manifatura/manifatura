@@ -22,6 +22,10 @@
 //! Context reaches the model as a note ([`HookCx::note`]). A command can't change a tool's
 //! input or result; a closure can.
 //!
+//! `SessionStart` commands run once per new session, a fork included: not when a session is
+//! resumed, and not in a session another one started, such as a subagent's. What they add is
+//! kept in the session's state and added again after each compaction, without running them.
+//!
 //! The commands of one [`CommandHooks`] that match an event run at once, and their answers
 //! don't depend on the order they finish in: any `deny` refuses, contexts are added in the
 //! order the hooks were given, and `continue` reasons are joined. Each run is kept as a custom
@@ -60,6 +64,7 @@ use futures_util::future::{join_all, try_join};
 use manifatura_actions::{Action, Authorization, Authorize, tool_alias};
 use manifatura_core::hook::{InputKind, Next};
 use manifatura_core::{Env, HookCx, Hooks, SessionId, SpawnSpec, Spawned, hook};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -72,7 +77,7 @@ pub const RECORD_KIND: &str = "command_hook";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum HookPoint {
-    /// The session was opened in this process.
+    /// A new session began. Not a resumed one, nor one another session started.
     SessionStart,
     /// A person's prompt or steer, before it is recorded.
     UserPromptSubmit,
@@ -385,12 +390,39 @@ impl CommandHooks {
         let mut hooks = Hooks::new();
         if has(HookPoint::SessionStart) {
             let this = self.clone();
-            hooks.add(move |_: hook::SessionStart, cx: HookCx| {
-                let this = this.clone();
+            let key = self.started_key();
+            let kept = key.clone();
+            hooks.add(move |e: hook::SessionStart, cx: HookCx| {
+                let (this, key) = (this.clone(), key.clone());
                 async move {
+                    // A fork has entries, and its parent's state, but an id of its own.
+                    let new = !e.resumed
+                        || cx
+                            .state::<Started>(&key)
+                            .is_some_and(|s| s.session != *cx.session_id());
+                    if !new || cx.lineage().is_some() {
+                        return;
+                    }
                     let base = this.payload(HookPoint::SessionStart, &cx);
-                    this.run(HookPoint::SessionStart, None, base, &cx).await;
+                    let answer = this.run(HookPoint::SessionStart, None, base, &cx).await;
+                    cx.set_state(
+                        key,
+                        Started {
+                            session: cx.session_id().clone(),
+                            contexts: answer.contexts,
+                        },
+                    );
                 }
+            });
+            hooks.add(move |_: hook::Compacted, cx: HookCx| {
+                if cx.lineage().is_none()
+                    && let Some(started) = cx.state::<Started>(&kept)
+                {
+                    for text in started.contexts {
+                        cx.note(text);
+                    }
+                }
+                async {}
             });
         }
         if has(HookPoint::UserPromptSubmit) || has(HookPoint::Stop) {
@@ -485,6 +517,27 @@ impl CommandHooks {
         hooks
     }
 
+    /// The state key of what this bundle's `SessionStart` commands added: its own, since an
+    /// app can have several bundles.
+    fn started_key(&self) -> String {
+        let mut h = Sha256::new();
+        let mut part = |bytes: &[u8]| {
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        };
+        part(format!("{:?}", self.env).as_bytes());
+        for c in self.commands.iter() {
+            if c.event == HookPoint::SessionStart {
+                part(&(c.argv.len() as u64).to_le_bytes());
+                for a in &c.argv {
+                    part(a.as_bytes());
+                }
+            }
+        }
+        let hash: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        format!("{RECORD_KIND}.started.{hash}")
+    }
+
     fn env(&self, cx: &HookCx) -> Arc<dyn Env> {
         match &self.env {
             HookEnv::Session => cx.env().clone(),
@@ -565,7 +618,8 @@ impl CommandHooks {
             match said {
                 Ok(s) => {
                     if let Some(text) = s.context.filter(|t| !t.is_empty()) {
-                        cx.note(text);
+                        cx.note(text.clone());
+                        merged.contexts.push(text);
                     }
                     match s.decision {
                         Some(Decision::Deny) => {
@@ -598,6 +652,15 @@ struct Merged {
     denied: bool,
     reasons: Vec<String>,
     continues: Vec<String>,
+    contexts: Vec<String>,
+}
+
+/// What a bundle's `SessionStart` commands added, in the session's state.
+#[derive(Serialize, Deserialize)]
+struct Started {
+    /// The session they ran for: a fork's state has its parent's.
+    session: SessionId,
+    contexts: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
