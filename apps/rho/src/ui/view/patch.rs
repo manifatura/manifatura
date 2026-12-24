@@ -366,8 +366,9 @@ mod tests {
                             && s.style.fg == Some(ratatui::style::Color::Rgb(0xff, 0x79, 0xc6))));
                     }
                     if name == "charcoal" {
+                        // The function declaration has a keyword, function name, plain text and line number.
                         assert!(
-                            rows[2]
+                            rows[4]
                                 .spans
                                 .iter()
                                 .filter_map(|s| s.style.fg)
