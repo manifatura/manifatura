@@ -179,7 +179,7 @@ pub(crate) fn markdown_text(text: &str, width: usize) -> Vec<Text> {
     let rendered = tui_markdown::from_str_with_options(text, &options);
     let mut out = Vec::new();
     for line in rendered.lines {
-        let spans: Vec<Span<'static>> = line
+        let mut spans: Vec<Span<'static>> = line
             .spans
             .into_iter()
             .map(|span| Span::styled(span.content.into_owned(), line.style.patch(span.style)))
@@ -191,16 +191,19 @@ pub(crate) fn markdown_text(text: &str, width: usize) -> Vec<Text> {
             }
             continue;
         }
-        // Continuation lines of a list item or quote keep its indent.
-        let indent: String = spans.first().map_or(String::new(), |s| {
-            // tui-markdown emits the entire ordered marker, including its trailing space.
-            if s.style == ChatMarkdown.list_marker() && s.content.ends_with(". ") {
+        // tui-markdown emits a separate, unstyled span for unordered markers, including
+        // nesting spaces and any checkbox. Only change that span, never the item's words.
+        let indent = spans.first_mut().map_or(String::new(), |s| {
+            let marker = s.content.trim_start_matches(' ');
+            if s.style == Style::default() && matches!(marker, "- " | "- [ ] " | "- [x] ") {
+                s.content = s.content.replacen('-', "•", 1).into();
+                s.style = theme::dim();
                 return " ".repeat(s.width());
             }
-            let lead = s.content.len()
-                - s.content
-                    .trim_start_matches([' ', '>', '-', '*', '•'])
-                    .len();
+            if s.style == ChatMarkdown.list_marker() && marker.ends_with(". ") {
+                return " ".repeat(s.width());
+            }
+            let lead = s.content.len() - s.content.trim_start_matches([' ', '>', '•']).len();
             " ".repeat(s.content[..lead].width())
         });
         out.extend(wrap_text(spans, width, &indent));
@@ -217,6 +220,26 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
+    }
+
+    #[test]
+    fn bullets_keep_nested_and_task_continuations_aligned() {
+        let rows = markdown_text("- Parent\n  - **Child** wraps\n- [x] Task wraps", 12);
+        assert_eq!(rows[0].line.spans[0].style, theme::dim());
+        assert_eq!(rows[2].lead, 6);
+        assert_eq!(rows[4].lead, 6);
+        assert_eq!(
+            text(&lines(rows)),
+            [
+                "• Parent",
+                "    • Child",
+                "      wraps",
+                "• [x] Task",
+                "      wraps"
+            ]
+        );
+        assert_eq!(text(&markdown("~~~\n- literal\n~~~", 20)), ["│ - literal"]);
+        assert_eq!(text(&markdown("-42 degrees", 7)), ["-42", "degrees"]);
     }
 
     #[test]
