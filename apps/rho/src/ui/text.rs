@@ -3,7 +3,7 @@
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use tui_markdown::{Options, StyleSheet};
+use tui_markdown::{AlertKind, Options, StyleSheet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::row::{Break, Text};
@@ -147,6 +147,54 @@ impl StyleSheet for ChatMarkdown {
 
     fn link(&self) -> Style {
         theme::fg(theme::theme().accent).add_modifier(Modifier::UNDERLINED)
+    }
+
+    fn table_header(&self) -> Style {
+        theme::bright().add_modifier(Modifier::BOLD)
+    }
+
+    fn table_border(&self) -> Style {
+        theme::dim()
+    }
+
+    fn alert(&self, kind: AlertKind) -> Style {
+        match kind {
+            AlertKind::Caution => theme::error(),
+            AlertKind::Warning => theme::warn(),
+            _ => theme::info(),
+        }
+    }
+
+    fn math_inline(&self) -> Style {
+        theme::text().add_modifier(Modifier::ITALIC)
+    }
+
+    fn math_display(&self) -> Style {
+        theme::text()
+    }
+
+    fn metadata_block(&self) -> Style {
+        theme::dim()
+    }
+
+    fn heading_meta(&self) -> Style {
+        theme::dim()
+    }
+
+    fn html(&self) -> Style {
+        theme::dim()
+    }
+
+    fn footnote_ref(&self) -> Style {
+        theme::dim().add_modifier(Modifier::ITALIC)
+    }
+
+    fn footnote_def(&self) -> Style {
+        theme::dim()
+    }
+
+    fn image_alt(&self) -> Style {
+        theme::dim().add_modifier(Modifier::ITALIC)
     }
 
     fn heading_marker(&self, _level: u8) -> &str {
@@ -310,6 +358,18 @@ mod tests {
             rows.iter()
                 .any(|row| row.contains(&long) && row.trim_end().ends_with('│'))
         );
+    }
+
+    #[test]
+    fn table_headers_and_borders_follow_the_theme() {
+        let table = markdown("| File |\n| --- |\n| main.rs |", 30);
+        assert_eq!(table[0].spans[0].style, theme::dim());
+        let header = table[1]
+            .spans
+            .iter()
+            .find(|s| s.content.contains("File"))
+            .unwrap();
+        assert_eq!(header.style, theme::bright().add_modifier(Modifier::BOLD));
     }
 
     #[test]
