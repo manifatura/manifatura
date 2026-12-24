@@ -219,15 +219,17 @@ println!("{} → {} tokens", report.tokens_before, report.tokens_after);
 
 The summary goes in front of the model as the compactor wrote it; `kit::Summarizer` starts its summaries with a line that says what they are (`kit::compaction::SUMMARY_PREFIX`). The cut never separates a tool result from its call, and the previous summary is handed to the next one. Where it falls, and the report's token counts, follow the agent's estimator; without one, everything but the last message is summarised. The session keeps every message; the summary only changes what the model sees.
 
+A compactor can use `CompactCx::custom` to record diagnostics outside the conversation. The session saves these records and emits `Custom` events even when the compactor returns an error.
+
 Hooks in `kit::compaction` decide when, if you would rather not, or keep the requests small without summarising:
 
 | Hook | What it does |
 | --- | --- |
 | `on_overflow(compactor)` | When the provider reports a context overflow, compacts once and retries the call. |
-| `auto(threshold, compactor)` | Compacts before the next call once the context passes `threshold` of the window (e.g. `0.8`). |
+| `auto(threshold, compactor)` | Compacts before the next call when the context passes `threshold` of the window (e.g. `0.8`). A finished answer waits until another request, even across a resume. |
 | `drop_old_results()` | Leaves the results of turns before the previous one out of what is sent, as a one-line stub, without touching the session. Short results, errors and tools that keep their results go whole. A turn past 70% of the window drops its own oldest results down to 50%, in one batch, so the start of each request stays the same and the prompt cache keeps working. `DropResults` sets the turns kept, the size kept and the shares. |
 | `trim_results(keep_recent, max_chars)` | Shortens old, long tool results in what is sent, without touching the session. |
 
-Used together, `drop_old_results` goes first and a summary is the fallback: keep its ceiling under `auto`'s threshold, so results are dropped before a summary is asked for, and `auto` measures the requests as sent, after the drops.
+Keep the ceiling of `drop_old_results` below the threshold of `auto` so ordinary requests can shed old results first. The `Step` hook checks the last reported usage plus new messages before `Context` trims the next request. A large new message can therefore cross both thresholds at once. Before compaction, `drop_old_results` also replaces large successful outputs in the prefix being summarised with a short marker. Calls, short results, errors and results of tools marked `keep_results` or absent from the agent’s tool list remain available to the summariser. The recent suffix stays intact.
 
-`Summarizer::small()` keeps 6k recent tokens, for small context windows. A summary may run to `max_tokens` (4,096 by default), and a reasoning model's reasoning counts against it: one that reaches the limit fails the compaction, with the reason, rather than standing in cut off. A `BeforeCompact` hook can change the plan, supply its own summary or cancel.
+`Summarizer::small()` keeps 6k recent tokens, for small context windows. A summary may run to `max_tokens` (4,096 by default), and a reasoning model's reasoning counts against it: one that reaches the limit fails the compaction, with the reason, rather than standing in cut off. Set `retry_max_tokens` to allow one retry after a cutoff if the model permits a larger budget. Use `record_attempts(kind)` to save size, timing, usage and stop reason for each attempt without the transcript or reply. A `BeforeCompact` hook can change the plan, supply its own summary or cancel.

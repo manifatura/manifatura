@@ -89,6 +89,98 @@ async fn summarizer_sends_a_transcript_with_the_focus() {
 }
 
 #[tokio::test]
+async fn summary_retries_only_a_cutoff_once_with_room_to_grow() {
+    for (cap, first, second, attempts, succeeds) in [
+        (12_000, StopReason::Length, StopReason::Stop, 2, true),
+        (32_000, StopReason::Length, StopReason::Length, 2, false),
+        (8_000, StopReason::Length, StopReason::Stop, 1, false),
+        (32_000, StopReason::Aborted, StopReason::Stop, 1, false),
+    ] {
+        let p = ScriptedProvider::new()
+            .model(ModelInfo::new("other").max_output(cap))
+            .text("1")
+            .text("2")
+            .with(move |_| reply(vec![Content::text("partial")], first.clone()))
+            .with(move |_| reply(vec![Content::text("complete")], second.clone()));
+        let rt = runtime(&p);
+        let s = rt.session(&Agent::new("x"), SessionId::new());
+        for input in ["a", "b"] {
+            s.prompt(input).await.unwrap().wait().await.unwrap();
+        }
+        let c = kit::Summarizer::default()
+            .model("other")
+            .keep_recent(1)
+            .max_tokens(8_192)
+            .retry_max_tokens(16_384)
+            .record_attempts("summary.attempt");
+        let result = s.compact(Arc::new(c), None).await;
+        assert_eq!(result.is_ok(), succeeds);
+        let requests = p.requests();
+        assert_eq!(requests.len(), 2 + attempts);
+        assert_eq!(requests[2].max_tokens, Some(8_192.min(cap)));
+        if attempts == 2 {
+            assert_eq!(requests[3], requests[2].clone().max_tokens(16_384.min(cap)));
+        }
+        let entries = s.entries().await.unwrap();
+        let records: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match &e.record {
+                Record::Custom { kind, data } if kind == "summary.attempt" => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(records.len(), attempts);
+        for (record, request) in records.iter().zip(&requests[2..]) {
+            assert_eq!(record["max_tokens"], request.max_tokens.unwrap());
+            assert!(record["duration_ms"].is_number());
+            assert!(record["input_bytes"].is_number());
+            assert!(record["usage"]["output"].is_number());
+            assert_eq!(record["has_text"], true);
+            assert!(!record.to_string().contains("partial"));
+        }
+        if attempts == 2 {
+            assert_eq!(records[0]["stop"], "length");
+            assert_eq!(records[1]["stop"], if succeeds { "stop" } else { "length" });
+        }
+        let head = s.history().await.unwrap()[0].text();
+        if succeeds {
+            assert!(head.ends_with("complete"));
+        } else {
+            assert_eq!(head, "a");
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_attempts_record_the_cause_without_provider_text() {
+    let p = ScriptedProvider::new()
+        .text("one")
+        .text("two")
+        .with(|_| Response::error(ErrorKind::Server, "private error detail"))
+        .ends_after("private partial text");
+    let rt = runtime(&p);
+    let s = rt.session(&Agent::new("x"), SessionId::new());
+    for input in ["a", "b"] {
+        s.prompt(input).await.unwrap().wait().await.unwrap();
+    }
+    let c = Arc::new(
+        kit::Summarizer::default()
+            .retry_max_tokens(8192)
+            .record_attempts("attempt"),
+    );
+    for stop in [json!({"error": "server"}), json!("stream_ended")] {
+        assert!(s.compact(c.clone(), None).await.is_err());
+        let entries = s.entries().await.unwrap();
+        let Record::Custom { data, .. } = &entries.last().unwrap().record else {
+            panic!("missing attempt");
+        };
+        assert_eq!(data["stop"], stop);
+        assert!(!data.to_string().contains("private"));
+    }
+    assert_eq!(p.requests().len(), 4);
+}
+
+#[tokio::test]
 async fn a_summary_that_fails_says_why() {
     let thought = Content::Thinking {
         text: "hmm".into(),
@@ -207,6 +299,47 @@ async fn drop_old_results_keeps_short_results_errors_and_tools_that_keep_theirs(
         dropped(p.requests().last().unwrap()),
         [false, false, false, true]
     );
+}
+
+#[tokio::test]
+async fn summaries_skip_large_old_outputs_but_keep_errors_and_protected_results() {
+    let p = ScriptedProvider::new()
+        .calls(&[
+            ("short", json!({})),
+            ("big", json!({"fail": true})),
+            ("plan", json!({})),
+            ("dynamic", json!({})),
+            ("big", json!({})),
+        ])
+        .text("one")
+        .text("two")
+        .with(|req| {
+            let transcript = req.messages[0].text();
+            assert!(transcript.contains("[short result]\nzzz"));
+            assert!(transcript.contains("[big error]\nzzz"));
+            assert!(transcript.contains("[plan result]\nzzz"));
+            assert!(transcript.contains("[dynamic result]\nzzz"));
+            assert!(!transcript.contains("[big result]\nzzz"));
+            assert!(transcript.contains("[assistant called big]"));
+            text("summary")
+        });
+    let rt = runtime(&p);
+    let agent = Agent::new("x")
+        .tool(sized("short", 900, false))
+        .tool(sized("big", 3_000, false))
+        .tool(sized("plan", 3_000, true))
+        .hooks(
+            Hooks::new()
+                .on(|step: hook::Step, _| async move { step.tool(sized("dynamic", 3_000, true)) }),
+        )
+        .hooks(compaction::drop_old_results());
+    let s = rt.session(&agent, SessionId::new());
+    for prompt in ["a", "b"] {
+        s.prompt(prompt).await.unwrap().wait().await.unwrap();
+    }
+    s.compact(Arc::new(kit::Summarizer::default().keep_recent(1)), None)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -332,6 +465,44 @@ async fn on_overflow_compacts_once_per_turn() {
         "{r:?}"
     );
     assert_eq!(p.requests().len(), 8);
+}
+
+#[tokio::test]
+async fn auto_waits_for_the_next_request_even_after_reopening() {
+    let p = ScriptedProvider::new()
+        .text("started")
+        .with(|_| {
+            let mut answer = text("finished");
+            answer.usage.input = 228_477;
+            answer.usage.output = 6_751;
+            answer
+        })
+        .with(|req| {
+            assert!(is_summary_request(req));
+            text("prior work")
+        })
+        .with(|req| {
+            assert!(req.messages[0].text().ends_with("prior work"));
+            assert_eq!(req.messages.last().unwrap().text(), "continue");
+            text("done")
+        });
+    let rt = runtime(&p);
+    let agent = Agent::new("x")
+        .context_window(272_000)
+        .estimator(kit::tokens::Chars)
+        .hooks(compaction::auto(
+            0.85,
+            Arc::new(kit::Summarizer::default().keep_recent(1)),
+        ));
+    let id = SessionId::new();
+    let s = rt.session(&agent, id.clone());
+    s.prompt("start").await.unwrap().wait().await.unwrap();
+    s.prompt("finish").await.unwrap().wait().await.unwrap();
+    assert_eq!(p.requests().len(), 2);
+    drop(s);
+    let s = rt.session(&agent, id);
+    s.prompt("continue").await.unwrap().wait().await.unwrap();
+    assert_eq!(p.requests().len(), 4);
 }
 
 /// Opt-in automatic compaction (the M3 exit test): 200 tool-using turns against a 16k window

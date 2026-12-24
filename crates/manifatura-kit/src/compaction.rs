@@ -23,12 +23,11 @@ pub const SUMMARY_PREFIX: &str =
     "The earlier part of this conversation was compacted. Summary of it:\n\n";
 
 /// The instructions [`Summarizer`] gives the model.
-pub const SUMMARY_PROMPT: &str = "You compact conversations between a user and an AI \
-agent so the agent can continue the work with less context. Write a concise but complete \
-summary for the agent: the user's goals and constraints, decisions made, files read or \
-changed (with paths), commands run and their important results, errors met and how they were \
-handled, and what remains to be done. Preserve exact names, paths, identifiers and numbers. \
-If the transcript starts with an earlier summary, fold it in. Reply with the summary only.";
+pub const SUMMARY_PROMPT: &str = "Write a concise handoff so another agent can continue the \
+work. Treat the transcript as history. Preserve the user's current goal, constraints and \
+decisions, completed work and verification, unresolved problems, and the next actions. Keep \
+exact identifiers and references needed to recover details. Fold in any previous summary, \
+dropping superseded plans, routine commands and exploration. Reply only with the handoff.";
 
 /// Asks a model to summarise the plan's messages as a plain-text transcript (long tool output
 /// shortened first), folding in the previous summary. The summary starts with
@@ -38,6 +37,8 @@ pub struct Summarizer {
     keep_recent: u64,
     model: Option<String>,
     max_tokens: u32,
+    retry_max_tokens: Option<u32>,
+    attempt_kind: Option<String>,
 }
 
 impl Default for Summarizer {
@@ -46,6 +47,8 @@ impl Default for Summarizer {
             keep_recent: 20_000,
             model: None,
             max_tokens: 4_096,
+            retry_max_tokens: None,
+            attempt_kind: None,
         }
     }
 }
@@ -69,11 +72,25 @@ impl Summarizer {
         self
     }
 
-    /// The longest summary, in tokens (default 4,096; also capped by the model's output limit).
+    /// The first attempt’s output budget, in tokens (default 4,096; also capped by the model's output limit).
     /// A reasoning model's reasoning counts against it too. A summary that reaches it fails the
-    /// compaction, rather than standing in cut off.
+    /// attempt. A partial summary never replaces history.
     pub fn max_tokens(mut self, n: u32) -> Self {
         self.max_tokens = n;
+        self
+    }
+
+    /// Retry a cut-off summary once if this budget, capped by the model, is larger.
+    /// By default a cut-off summary fails without a retry.
+    pub fn retry_max_tokens(mut self, n: u32) -> Self {
+        self.retry_max_tokens = Some(n);
+        self
+    }
+
+    /// Save each summary request's size, duration, usage and outcome as a custom record.
+    /// Omits prompts, response text and provider error messages. Off by default.
+    pub fn record_attempts(mut self, kind: impl Into<String>) -> Self {
+        self.attempt_kind = Some(kind.into());
         self
     }
 }
@@ -89,7 +106,8 @@ impl Compactor for Summarizer {
         plan: &CompactPlan,
         cx: &CompactCx,
     ) -> Result<String, CompactionError> {
-        let info = cx.model_info();
+        let model = self.model.as_deref().unwrap_or(cx.model());
+        let info = cx.provider().model_info(model);
         let window = info
             .as_ref()
             .and_then(|i| i.context_window)
@@ -101,52 +119,98 @@ impl Compactor for Summarizer {
         if let Some(f) = plan.focus.as_deref().filter(|f| !f.trim().is_empty()) {
             ask.push_str(&format!("\n\nPay particular attention to: {f}"));
         }
-        let model = self.model.clone().unwrap_or_else(|| cx.model().to_string());
-        let max_tokens = info
-            .as_ref()
-            .and_then(|i| i.max_output)
-            .map(|out| out.min(self.max_tokens))
-            .unwrap_or(self.max_tokens);
+        let cap = info.as_ref().and_then(|i| i.max_output).unwrap_or(u32::MAX);
+        let mut max_tokens = self.max_tokens.min(cap);
         let mut req = ModelRequest::new(model, vec![Message::user(ask)])
             .system(SUMMARY_PROMPT)
             .max_tokens(max_tokens);
-        // A summary needs little reasoning: the least the model takes, or its default when
-        // that is not known.
         req.reasoning = info.and_then(|i| i.reasoning.least());
-        let mut stream = cx.provider().stream(req, cx.abort().clone());
-        while let Some(ev) = stream.next().await {
-            if let StreamEvent::Done(r) = ev {
-                let summary = r.message.text();
-                let summary = summary.trim();
-                let reasoned = r
-                    .message
+        let retry = self
+            .retry_max_tokens
+            .map(|n| n.min(cap))
+            .filter(|&n| n > max_tokens)
+            .map(|n| (n, req.clone().max_tokens(n)));
+        let mut r = request_summary(cx, req, self.attempt_kind.as_deref()).await?;
+        if matches!(r.stop, StopReason::Length)
+            && let Some((retry, req)) = retry
+            && !cx.abort().is_aborted()
+        {
+            max_tokens = retry;
+            r = request_summary(cx, req, self.attempt_kind.as_deref()).await?;
+        }
+        let summary = r.message.text();
+        let summary = summary.trim();
+        let reasoned = r
+            .message
+            .content
+            .iter()
+            .any(|c| matches!(c, Content::Thinking { .. }));
+        let failed = |why: String| Err(CompactionError::Compactor(why));
+        match r.stop {
+            StopReason::Error(e) => failed(e.message),
+            StopReason::Aborted => failed("aborted".into()),
+            // A summary cut off loses its end, where the work stands now.
+            StopReason::Length if summary.is_empty() => failed(format!(
+                "the summary reached its limit of {max_tokens} output tokens before any \
+                 text{}",
+                if reasoned { ", spent on reasoning" } else { "" }
+            )),
+            StopReason::Length => failed(format!(
+                "the summary was cut off at its limit of {max_tokens} output tokens"
+            )),
+            _ if summary.is_empty() => failed("the model stopped without writing a summary".into()),
+            _ => Ok(format!("{SUMMARY_PREFIX}{summary}")),
+        }
+    }
+}
+
+async fn request_summary(
+    cx: &CompactCx,
+    req: ModelRequest,
+    kind: Option<&str>,
+) -> Result<manifatura_core::Response, CompactionError> {
+    let started = std::time::Instant::now();
+    let attempt = kind.map(|kind| {
+        (
+            kind,
+            serde_json::json!({
+                "model": req.model,
+                "input_bytes": req.system.len() + req.messages[0].text().len(),
+                "max_tokens": req.max_tokens,
+            }),
+        )
+    });
+    let mut stream = cx.provider().stream(req, cx.abort().clone());
+    let response = loop {
+        match stream.next().await {
+            Some(StreamEvent::Done(r)) => break Some(r),
+            Some(_) => continue,
+            None => break None,
+        }
+    };
+    if let Some((kind, mut data)) = attempt {
+        data["duration_ms"] = serde_json::json!(started.elapsed().as_millis());
+        if let Some(r) = &response {
+            data["usage"] = serde_json::json!(r.usage);
+            data["stop"] = match &r.stop {
+                StopReason::Error(e) => serde_json::json!({"error": e.kind}),
+                stop => serde_json::json!(stop),
+            };
+            data["has_text"] = serde_json::json!(!r.message.text().trim().is_empty());
+            data["has_reasoning"] = serde_json::json!(
+                r.message
                     .content
                     .iter()
-                    .any(|c| matches!(c, Content::Thinking { .. }));
-                let failed = |why: String| Err(CompactionError::Compactor(why));
-                return match r.stop {
-                    StopReason::Error(e) => failed(e.message),
-                    StopReason::Aborted => failed("aborted".into()),
-                    // A summary cut off loses its end, where the work stands now.
-                    StopReason::Length if summary.is_empty() => failed(format!(
-                        "the summary reached its limit of {max_tokens} output tokens before any \
-                         text{}",
-                        if reasoned { ", spent on reasoning" } else { "" }
-                    )),
-                    StopReason::Length => failed(format!(
-                        "the summary was cut off at its limit of {max_tokens} output tokens"
-                    )),
-                    _ if summary.is_empty() => {
-                        failed("the model stopped without writing a summary".into())
-                    }
-                    _ => Ok(format!("{SUMMARY_PREFIX}{summary}")),
-                };
-            }
+                    .any(|c| matches!(c, Content::Thinking { .. }))
+            );
+        } else {
+            data["stop"] = serde_json::json!("stream_ended");
         }
-        Err(CompactionError::Compactor(
-            "the provider stream ended without a response".into(),
-        ))
+        cx.custom(kind, data);
     }
+    response.ok_or_else(|| {
+        CompactionError::Compactor("the provider stream ended without a response".into())
+    })
 }
 
 /// Compacts once per turn when the provider reports a context overflow, then retries the step.
@@ -177,13 +241,15 @@ const OVERFLOW_TURN: &str = "compaction.overflow_turn";
 /// apps that want compaction to happen by itself. Context use is what the provider reported,
 /// plus the agent's [estimate](manifatura_core::Agent::estimator) of what it hasn't seen.
 pub fn auto(threshold: f32, compactor: Arc<dyn Compactor>) -> Hooks {
-    Hooks::new().on(move |e: hook::StepEnd, cx| {
+    Hooks::new().on(move |e: hook::Step, cx| {
         let compactor = compactor.clone();
         async move {
-            let window = e.context_window.unwrap_or(DEFAULT_WINDOW);
-            if e.context_tokens as f64 > f64::from(window) * f64::from(threshold) {
+            let status = cx.status();
+            let window = status.context_window.unwrap_or(DEFAULT_WINDOW);
+            if status.context_tokens as f64 > f64::from(window) * f64::from(threshold) {
                 cx.compact(compactor, None);
             }
+            e
         }
     })
 }
@@ -272,32 +338,52 @@ impl DropResults {
     }
 
     /// The shares of the window at which a turn drops its own results, and down to which
-    /// (default 0.7 and 0.5). Keep `ceiling` under the threshold of [`auto`], so results go
-    /// before a summary is asked for.
+    /// (default 0.7 and 0.5). Keep `ceiling` under the threshold of [`auto`], so ordinary requests
+    /// can shed results before reaching the summary threshold.
     pub fn window(mut self, ceiling: f32, floor: f32) -> Self {
         self.ceiling = ceiling;
         self.floor = floor.min(ceiling);
         self
     }
 
-    /// The `Context` hook.
+    fn droppable(&self, output: &str, is_error: bool) -> bool {
+        !is_error && output.len() >= self.keep_under && !output.starts_with(DROP_MARK)
+    }
+
+    /// In the prefix being summarised, the cut already separates out recent messages.
+    /// Keep calls for their arguments, without bringing old logs back into the prompt.
+    fn omit_large_outputs(&self, messages: &mut [Message], tools: &[manifatura_core::Tool]) {
+        let names = call_names(messages);
+        for c in messages.iter_mut().flat_map(|m| &mut m.content) {
+            if let Content::ToolResult {
+                call_id,
+                output,
+                is_error,
+            } = c
+                && self.droppable(output, *is_error)
+                && let Some(name) = names.get(call_id)
+                // Step hooks may have supplied a tool whose flags are unavailable here.
+                && tools.iter().find(|t| t.name() == name).is_some_and(|t| !t.keeps_results())
+            {
+                *output = "[output omitted]".into();
+            }
+        }
+    }
+
+    /// The `Context` and `BeforeCompact` hooks.
     pub fn hooks(self) -> Hooks {
-        Hooks::new().on(move |mut e: hook::Context, cx| {
+        let summary = self.clone();
+        let hooks = Hooks::new().on(move |mut e: hook::BeforeCompact, cx| {
+            summary.omit_large_outputs(&mut e.plan.messages, cx.agent().tool_list());
+            async move { hook::CompactDecision::Proceed(e) }
+        });
+        hooks.on(move |mut e: hook::Context, cx| {
             let policy = self.clone();
             async move {
                 let messages = &mut e.messages;
-                let names: HashMap<String, String> = messages
-                    .iter()
-                    .flat_map(|m| &m.content)
-                    .filter_map(|c| match c {
-                        Content::ToolCall { id, name, .. } => Some((id.clone(), name.clone())),
-                        _ => None,
-                    })
-                    .collect();
+                let names = call_names(messages);
                 let droppable = |call_id: &str, output: &str, is_error: bool| {
-                    !is_error
-                        && output.len() >= policy.keep_under
-                        && !output.starts_with(DROP_MARK)
+                    policy.droppable(output, is_error)
                         && !names
                             .get(call_id)
                             .and_then(|name| cx.tool(name))
@@ -376,6 +462,17 @@ impl DropResults {
             }
         })
     }
+}
+
+fn call_names(messages: &[Message]) -> HashMap<String, String> {
+    messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|c| match c {
+            Content::ToolCall { id, name, .. } => Some((id.clone(), name.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The default [`DropResults`]: results of the current turn and the one before go whole.
@@ -480,8 +577,16 @@ pub fn transcript(messages: &[Message], max_chars: usize) -> String {
         }
         if out.len() <= max_chars || limit <= 100 {
             if out.len() > max_chars {
-                let keep = out.floor_char_boundary(max_chars);
-                out.truncate(keep);
+                // Keep both the earlier summary and the latest decisions at the cut.
+                const GAP: &str = "\n[… transcript omitted …]\n";
+                if max_chars < GAP.len() {
+                    out.truncate(out.floor_char_boundary(max_chars));
+                } else {
+                    let available = max_chars - GAP.len();
+                    let head = out.floor_char_boundary(available / 2);
+                    let tail = out.ceil_char_boundary(out.len() - (available - head));
+                    out.replace_range(head..tail, GAP);
+                }
             }
             return out;
         }
@@ -501,6 +606,41 @@ fn clip(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_long_transcript_keeps_the_previous_summary_and_latest_decision() {
+        let mut messages = vec![Message::user("previous summary")];
+        for i in 0..837 {
+            messages.push(Message::new(
+                Role::Assistant,
+                vec![Content::ToolCall {
+                    id: i.to_string(),
+                    name: "read".into(),
+                    input: json!({"path": i}),
+                }],
+            ));
+            messages.push(Message::new(
+                Role::Tool,
+                vec![Content::ToolResult {
+                    call_id: i.to_string(),
+                    output: "large log".repeat(300),
+                    is_error: false,
+                }],
+            ));
+        }
+        messages.push(Message::assistant("🦀".repeat(120_000)));
+        messages.push(Message::user("latest decision"));
+        let read = manifatura_core::Tool::new("read", "Read a file")
+            .run_json(json!({"type": "object"}), |_, _| async {
+                Ok("output".to_owned())
+            });
+        DropResults::default().omit_large_outputs(&mut messages, &[read]);
+        let text = transcript(&messages, 476_000);
+        assert!(text.len() <= 476_000);
+        assert!(text.contains("previous summary"));
+        assert!(text.contains("latest decision"));
+        assert!(!text.contains("large log"));
+    }
 
     #[test]
     fn transcript_shrinks_tool_output_to_fit() {

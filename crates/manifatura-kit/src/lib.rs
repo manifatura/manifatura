@@ -4,10 +4,10 @@
 //! | Item | What it is |
 //! | --- | --- |
 //! | [`Summarizer`] | A [`Compactor`](manifatura_core::Compactor) that asks a model for a summary |
-//! | [`compaction::drop_old_results`] | A `Context` hook: leaves the results of older turns out of what is sent |
+//! | [`compaction::drop_old_results`] | `Context` and `BeforeCompact` hooks: leave the results of older turns out of what is sent, and large ones out of what is summarised |
 //! | [`compaction::trim_results`] | A `Context` hook: stubs old, long tool results in what is sent |
 //! | [`compaction::on_overflow`] | A `ModelError` hook: compacts once and retries |
-//! | [`compaction::auto`] | A `StepEnd` hook: compacts past a share of the window |
+//! | [`compaction::auto`] | A `Step` hook: compacts past a share of the window |
 //! | [`context`] | `AGENTS.md` files from the repository root down, a system prompt around them, and [`ContextFiles::nested`](context::ContextFiles::nested): those in directories reached later, as notes |
 //! | [`command`] | Programs as hooks, in the Agent Plugins portable hooks contract: a user's own hooks |
 //! | [`catalog`], [`CatalogProvider`] | Deferred tools behind `find_tools` and `run_tool` |

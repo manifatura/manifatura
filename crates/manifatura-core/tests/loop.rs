@@ -2117,6 +2117,47 @@ async fn manual_compact_plans_with_pi_cut_rules_and_focus() {
 }
 
 #[tokio::test]
+async fn failed_compaction_keeps_custom_records_outside_history() {
+    struct Failed;
+    #[async_trait]
+    impl Compactor for Failed {
+        fn keep_recent_tokens(&self, _: u64) -> u64 {
+            0
+        }
+        async fn summarize(
+            &self,
+            _: &CompactPlan,
+            cx: &CompactCx,
+        ) -> Result<String, CompactionError> {
+            cx.custom("attempt", 1);
+            cx.custom("attempt", 2);
+            Err(CompactionError::Compactor("cut off".into()))
+        }
+    }
+    let p = ScriptedProvider::new().text("one").text("two");
+    let rt = runtime(&p, mem());
+    let s = rt.session(&Agent::new("x"), SessionId::new());
+    for input in ["a", "b"] {
+        s.prompt(input).await.unwrap().wait().await.unwrap();
+    }
+    let before = s.history().await.unwrap();
+    assert!(matches!(
+        s.compact(Arc::new(Failed), None).await,
+        Err(Error::Compaction(_))
+    ));
+    let entries = s.entries().await.unwrap();
+    let attempts: Vec<_> = entries
+        .iter()
+        .filter_map(|e| match &e.record {
+            Record::Custom { kind, data } if kind == "attempt" => Some(data.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attempts, [json!(1), json!(2)]);
+    assert_eq!(s.history().await.unwrap(), before);
+}
+
+#[tokio::test]
 async fn before_compact_can_cancel_or_supply_the_summary() {
     let cancel = Arc::new(AtomicBool::new(true));
     let c2 = cancel.clone();

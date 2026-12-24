@@ -3,7 +3,7 @@
 //! [`Session::compact`](crate::Session::compact), or [`HookCx::compact`](crate::HookCx::compact)
 //! from a hook.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
@@ -35,6 +35,7 @@ pub struct CompactCx {
     pub(crate) provider: Arc<dyn Provider>,
     pub(crate) model: String,
     pub(crate) abort: Abort,
+    pub(crate) custom: Mutex<Vec<(String, serde_json::Value)>>,
 }
 
 impl std::fmt::Debug for CompactCx {
@@ -59,6 +60,14 @@ impl CompactCx {
     /// Context window and output limit of the session's model, if the provider knows them.
     pub fn model_info(&self) -> Option<ModelInfo> {
         self.provider.model_info(&self.model)
+    }
+
+    /// Records data outside the model context when the compactor returns, even on failure.
+    pub fn custom(&self, kind: impl Into<String>, data: impl serde::Serialize) {
+        let kind = kind.into();
+        let v = serde_json::to_value(data)
+            .unwrap_or_else(|e| panic!("custom record `{kind}` failed to serialize to JSON: {e}"));
+        self.custom.lock().unwrap().push((kind, v));
     }
 
     /// Fires when the compaction is cancelled; a compactor waiting on a model should stop.
