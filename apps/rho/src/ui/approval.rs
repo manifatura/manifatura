@@ -13,7 +13,7 @@ use ratatui::widgets::Paragraph;
 use super::block;
 use super::text::plain;
 use super::theme::{bright, text, theme};
-use super::view::{accent, clip, dim};
+use super::view::{clip, dim};
 
 /// One choice: its label, a shorter one for narrow terminals, its key and its answer.
 struct Choice {
@@ -213,7 +213,10 @@ impl Ask {
         let spare = room - target_rows;
         let mut rows: Vec<Line<'static>> = Vec::new();
         if title_rows > 0 {
-            rows.push(Line::styled(clip(&self.title(), inner), accent()));
+            rows.push(Line::styled(
+                clip(&self.title(), inner),
+                Style::new().fg(theme.warn).add_modifier(Modifier::BOLD),
+            ));
         }
         let truncated = target.len() > target_rows;
         for (i, mut line) in target.into_iter().take(target_rows).enumerate() {
@@ -238,7 +241,7 @@ impl Ask {
                 Span::styled(
                     format!("{} {} ", if chosen { "›" } else { " " }, choice.key),
                     Style::new()
-                        .fg(if chosen { theme.accent } else { theme.bright })
+                        .fg(if chosen { theme.warn } else { theme.bright })
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
@@ -256,7 +259,7 @@ impl Ask {
         }
         let mut out: Vec<Line<'static>> = rows
             .into_iter()
-            .map(|line| block::row(theme.accent, theme.waiting, line, width))
+            .map(|line| block::row(theme.warn, theme.waiting, line, width))
             .collect();
         if hint_rows > 0 {
             let keys = self

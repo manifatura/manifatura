@@ -1,9 +1,5 @@
 //! The tools the transcript knows by name, and how it names each: one table, instead of a match per place.
 
-use ratatui::style::Color;
-
-use super::super::theme::Theme;
-
 /// A tool the transcript shows its own way; any other is [`Other`](ToolKind::Other).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToolKind {
@@ -81,15 +77,8 @@ impl ToolKind {
         matches!(self, Self::Exec | Self::Stdin)
     }
 
-    /// Its block's word, `read`, `search`, `run`, and colour; `None` for a tool without one of its own.
-    pub(crate) fn word(self, theme: &Theme) -> Option<(&'static str, Color)> {
-        let colour = match self {
-            Self::Exec | Self::Stdin => theme.ok,
-            Self::Patch => theme.accent,
-            Self::Plan => theme.agent,
-            _ => theme.info,
-        };
-        self.names().map(|n| (n.word, colour))
+    pub(crate) fn word(self) -> Option<&'static str> {
+        self.names().map(|n| n.word)
     }
 
     /// How it is named in a line, `Search`.

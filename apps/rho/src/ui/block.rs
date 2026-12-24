@@ -8,7 +8,7 @@ use unicode_width::UnicodeWidthStr;
 
 pub(crate) use super::row::INSET;
 use super::row::{Row, Text};
-use super::theme::{Theme, dim, error, ok, theme};
+use super::theme::{Theme, accent, dim, error, theme};
 
 /// Where a block's status sits: the last thing on its first row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,9 +23,9 @@ impl Status {
     fn span(self) -> Option<Span<'static>> {
         match self {
             Status::None => None,
-            Status::Done => Some(Span::styled("✓", ok())),
+            Status::Done => Some(Span::styled("✓", dim())),
             Status::Failed => Some(Span::styled("✗", error())),
-            Status::Running => Some(Span::styled("⠋", ok())),
+            Status::Running => Some(Span::styled("⠋", accent())),
         }
     }
 }

@@ -523,7 +523,7 @@ impl App {
         let list: Vec<Task> = found.iter().map(|(t, _)| t.clone()).collect();
         let selected = self.tasks_open().map_or(0, |t| t.selected_in(&list));
         let query = self.tasks_open().map_or("", |t| t.search.query.as_str());
-        let running = super::theme::ok();
+        let running = accent();
         let rows: Vec<super::palette::Row> = found
             .iter()
             .map(|(task, hits)| {
@@ -539,7 +539,7 @@ impl App {
                     Task::Command(p) => {
                         let mark = match p.exit {
                             None => Span::styled("⠋", running),
-                            Some(0) => Span::styled("✓", running),
+                            Some(0) => Span::styled("✓", dim()),
                             Some(_) => Span::styled("✗", super::theme::error()),
                         };
                         super::palette::Row {
@@ -565,7 +565,7 @@ impl App {
                         let child = &self.children[*i];
                         let mark = match child.finished {
                             None => Span::styled("⠋", running),
-                            Some((_, Ended::Completed)) => Span::styled("✓", running),
+                            Some((_, Ended::Completed)) => Span::styled("✓", dim()),
                             Some((_, Ended::Aborted)) => Span::styled("○", dim()),
                             Some(_) => Span::styled("✗", super::theme::error()),
                         };
@@ -763,8 +763,8 @@ impl App {
                 Some(c) => {
                     let child = &self.children[*c];
                     let mark = match child.finished {
-                        None => Span::styled("⠋", super::theme::ok()),
-                        Some((_, Ended::Completed)) => Span::styled("✓", super::theme::ok()),
+                        None => Span::styled("⠋", accent()),
+                        Some((_, Ended::Completed)) => Span::styled("✓", dim()),
                         Some((_, Ended::Aborted)) => Span::styled("○", dim()),
                         Some(_) => Span::styled("✗", super::theme::error()),
                     };

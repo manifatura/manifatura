@@ -28,7 +28,7 @@ use super::row::{Fold, Row, Text};
 use super::tasks::duration;
 use super::text::{markdown, markdown_text, plain, plain_text};
 pub(crate) use super::theme::{accent, dim};
-use super::theme::{bright, info, text, theme};
+use super::theme::{bright, text, theme};
 
 /// A finished piece of the transcript.
 #[derive(Clone, Debug, PartialEq)]
@@ -102,7 +102,7 @@ pub(crate) enum Level {
 
 pub(super) fn user_message_style() -> Style {
     let theme = theme();
-    Style::new().fg(theme.bright).bg(theme.band)
+    Style::new().fg(theme.text).bg(theme.band)
 }
 
 /// Leave two cells for the chevron and one at the right edge.
@@ -254,7 +254,7 @@ impl ToolOutput {
     /// of it the block leaves out, which opening it shows.
     fn block(&self, width: usize) -> (Block, usize) {
         let inner = block::inner(width);
-        let (word, colour) = kind(&self.name, self.subagent);
+        let word = kind(&self.name, self.subagent);
         let (facts, failed) = self.facts();
         let status = match (
             self.is_error || failed,
@@ -330,7 +330,7 @@ impl ToolOutput {
             _ if verbose => body = self.full(inner),
             _ => more = self.full(inner).len(),
         }
-        let block = Block::new(&word, colour, self.target())
+        let block = Block::new(word, theme().text, self.target())
             .facts(facts)
             .status(status)
             .body(body);
@@ -433,19 +433,14 @@ impl ToolOutput {
 /// How many lines of a subagent's report show in its block, unless verbose.
 const REPORT_LINES: usize = 3;
 
-/// The word a call is shown under, and its colour: an MCP tool under its server, a task under its subagent.
-fn kind(name: &str, subagent: bool) -> (String, Color) {
-    let theme = theme();
+/// The word a call is shown under: an MCP tool under its server, a task under its subagent.
+fn kind(name: &str, subagent: bool) -> &str {
     if subagent {
-        return (name.to_owned(), theme.agent);
+        return name;
     }
-    if let Some((word, colour)) = ToolKind::of(name).word(&theme) {
-        return (word.to_owned(), colour);
-    }
-    match mcp_name(name) {
-        Some((server, _)) => (server.to_owned(), theme.info),
-        None => (name.to_owned(), theme.info),
-    }
+    ToolKind::of(name)
+        .word()
+        .unwrap_or_else(|| mcp_name(name).map_or(name, |(server, _)| server))
 }
 
 /// A thought's block: about `target`, and how long it went on when that is known.
@@ -584,9 +579,9 @@ fn explored(
     };
     let label = |name: &str| {
         if compact {
-            Span::styled(ToolKind::of(name).title().unwrap_or("Lookup"), info())
+            Span::styled(ToolKind::of(name).title().unwrap_or("Lookup"), text())
         } else {
-            Span::styled(kind(name, false).0, info())
+            Span::styled(kind(name, false).to_owned(), text())
         }
     };
     let lines_of = |c: &ToolOutput| c.output.lines().filter(|l| !l.trim().is_empty()).count();
@@ -608,7 +603,7 @@ fn explored(
             servers.insert(server);
             lookups += 1;
             let label = format!("{server} · {}", mcp_label(&first.name));
-            let mut row = vec![Span::styled(label, info())];
+            let mut row = vec![Span::styled(label, text())];
             if !first.summary.is_empty() {
                 row.push(Span::raw(format!("  {}", first.summary)));
             }
@@ -710,7 +705,7 @@ fn explored(
         .then(|| Span::raw(servers))
         .into_iter()
         .collect();
-    let block = Block::new(word, theme.info, target)
+    let block = Block::new(word, theme.text, target)
         .facts(facts.join(" · "))
         .status(status)
         .body(body);
@@ -919,7 +914,7 @@ impl Item {
             Item::User(_) => "your message".into(),
             Item::Answer { .. } => "the answer".into(),
             Item::Reasoning { .. } => "the thought".into(),
-            Item::Tool(tool) => format!("the {} block", kind(&tool.name, tool.subagent).0),
+            Item::Tool(tool) => format!("the {} block", kind(&tool.name, tool.subagent)),
             Item::Explored(_) => "the explored block".into(),
             _ => "it".into(),
         }
@@ -942,7 +937,8 @@ impl Item {
                 out.push(padding.clone());
                 let body = text.trim_end_matches(['\r', '\n']);
                 let mut rows =
-                    plain_text(body, inner.saturating_sub(5).max(8), bright()).into_iter();
+                    plain_text(body, inner.saturating_sub(5).max(8), user_message_style())
+                        .into_iter();
                 let first = rows.next().unwrap_or_default();
                 let rest = rows.map(|row| row.led(Span::raw("     "))).collect();
                 let mut you = Block::new("you", theme.accent, first.line.spans)
@@ -1824,7 +1820,7 @@ impl View {
             if !out.is_empty() {
                 out.push(Line::default());
             }
-            let (word, colour) = kind(&call.card.name, call.card.subagent);
+            let word = kind(&call.card.name, call.card.subagent);
             let shown = call.children.len().saturating_sub(LIVE_CHILDREN);
             let body = call.children[shown..]
                 .iter()
@@ -1838,11 +1834,15 @@ impl View {
                 );
             }
             out.extend(
-                Block::new(&word, colour, vec![Span::raw(call.card.summary.clone())])
-                    .facts(facts)
-                    .status(Status::Running)
-                    .body(body)
-                    .lines(width),
+                Block::new(
+                    word,
+                    theme().text,
+                    vec![Span::raw(call.card.summary.clone())],
+                )
+                .facts(facts)
+                .status(Status::Running)
+                .body(body)
+                .lines(width),
             );
         }
         out

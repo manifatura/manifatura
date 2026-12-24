@@ -7,8 +7,8 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
 use super::App;
-use super::tasks::Task;
-use super::theme::{agent, dim, error, ok, warn};
+use super::tasks::{Ended, Task};
+use super::theme::{accent, dim, error, ok, warn};
 use super::view::tokens;
 
 const WIDTH: u16 = 36;
@@ -138,7 +138,7 @@ impl App {
                 let line = match task {
                     Task::Command(p) => {
                         let (mark, style) = match p.exit {
-                            None => ("● ", ok()),
+                            None => ("● ", accent()),
                             Some(0) => ("○ ", dim()),
                             Some(_) => ("✗ ", error()),
                         };
@@ -151,13 +151,14 @@ impl App {
                     Task::Earlier(_) => continue,
                     Task::Subagent(i) => {
                         let child = &self.children[*i];
-                        let mark = if child.finished.is_none() {
-                            "↳ "
-                        } else {
-                            "✓ "
+                        let (mark, style) = match child.finished {
+                            None => ("↳ ", accent()),
+                            Some((_, Ended::Completed)) => ("✓ ", dim()),
+                            Some((_, Ended::Aborted)) => ("○ ", dim()),
+                            Some((_, Ended::Failed)) => ("✗ ", error()),
                         };
                         Line::from(vec![
-                            Span::styled(mark, agent()),
+                            Span::styled(mark, style),
                             Span::raw(child.agent.clone()),
                             Span::styled(format!(" · {}", child.state()), dim()),
                         ])

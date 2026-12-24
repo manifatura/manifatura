@@ -142,11 +142,11 @@ impl StyleSheet for ChatMarkdown {
     }
 
     fn list_marker(&self) -> Style {
-        theme::accent()
+        theme::dim()
     }
 
     fn link(&self) -> Style {
-        theme::info().add_modifier(Modifier::UNDERLINED)
+        theme::fg(theme::theme().accent).add_modifier(Modifier::UNDERLINED)
     }
 
     fn heading_marker(&self, _level: u8) -> &str {
@@ -251,7 +251,7 @@ mod tests {
             assert_eq!(style, theme::bright().add_modifier(Modifier::BOLD | extra));
         }
         let item = lines.next().unwrap();
-        assert_eq!(item.spans[0].style, theme::accent());
+        assert_eq!(item.spans[0].style, theme::dim());
         assert_eq!(item.spans[1].style.fg, Some(theme::theme().code));
     }
 
