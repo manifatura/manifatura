@@ -240,7 +240,9 @@ impl ToolOutput {
                 out.push(Row::default());
             }
             let mut block = file.block(width, theme(), self.is_error);
-            if files.len() == 1 && !self.is_error {
+            if !self.is_error && self.verbosity == Verbosity::Normal {
+                block = block.activity("Edited");
+            } else if files.len() == 1 && !self.is_error {
                 block.status = Status::Done;
             }
             out.extend(block.rows(width));
@@ -309,6 +311,10 @@ impl ToolOutput {
                     for line in tail {
                         body.push(Line::styled(clip(&line, inner), text()));
                     }
+                } else if self.quiet_command()
+                    && let Some(last) = exec_tail(&self.output).last()
+                {
+                    body.push(Line::styled(clip(last, inner - 2), text()));
                 }
                 more = self.full(inner).len().saturating_sub(body.len());
             }
@@ -324,9 +330,20 @@ impl ToolOutput {
             .facts(facts)
             .status(status)
             .body(body);
-        let block = match self.quiet_command() {
-            true => block.quiet(),
-            false => block,
+        let block = if self.quiet_command() {
+            let block = block.quiet();
+            if verbose {
+                block
+            } else {
+                let verb = if self.name == "exec_command" {
+                    "Ran"
+                } else {
+                    "Input"
+                };
+                block.activity(verb).connected()
+            }
+        } else {
+            block
         };
         (block, more)
     }
@@ -501,7 +518,7 @@ fn path_list(paths: &[&str], crossed: bool, room: usize) -> Vec<Span<'static>> {
 /// A search's pattern, its runs of spaces made one, then where it looked.
 fn pattern_spans(pattern: &str, scope: &str) -> Vec<Span<'static>> {
     let pattern = pattern.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out = vec![Span::styled(pattern, Style::new().fg(theme().code))];
+    let mut out = vec![Span::styled(pattern, text())];
     if !scope.is_empty() {
         out.push(Span::styled(format!("  in {scope}"), dim()));
     }
@@ -534,7 +551,7 @@ fn look_row(
         spans.push(Span::raw(" ".repeat(gap)));
         spans.push(Span::styled(facts.to_owned(), dim()));
     }
-    Line::from(spans)
+    Line::from(block::clip_spans(spans, inner))
 }
 
 /// Reads, searches and finds made back to back: one block, a row for each call in the order made. Reads in a
@@ -552,7 +569,15 @@ fn explored(
     let verbose = calls
         .first()
         .is_some_and(|c| c.verbosity == Verbosity::Verbose);
-    let label = |name: &str| Span::styled(kind(name, false).0, info());
+    let compact = !verbose && !live;
+    let inner = if compact { inner - 2 } else { inner };
+    let label = |name: &str| {
+        if compact {
+            Span::styled(ToolKind::of(name).title().unwrap_or("Lookup"), info())
+        } else {
+            Span::styled(kind(name, false).0, info())
+        }
+    };
     let lines_of = |c: &ToolOutput| c.output.lines().filter(|l| !l.trim().is_empty()).count();
 
     let mut body = Vec::new();
@@ -678,9 +703,13 @@ fn explored(
         .facts(facts.join(" · "))
         .status(status)
         .body(body);
-    let block = match status == Status::Done {
-        true => block.quiet(),
-        false => block,
+    let block = if compact {
+        let verb = if only_mcp { "Looked up" } else { "Explored" };
+        block.quiet().activity(verb).connected()
+    } else if status == Status::Done {
+        block.quiet()
+    } else {
+        block
     };
     Fold {
         shown: block.rows(width),
@@ -2526,12 +2555,12 @@ mod tests {
             lines,
             [
                 "",
-                "▎ Patched src/a.rs +1 −1",
+                "• Edited src/a.rs +1 −1",
                 "▎",
                 "▎ - old();",
                 "▎ + new();",
                 "",
-                "▎ Patched b.md +1 −0",
+                "• Edited b.md +1 −0",
                 "▎",
                 "▎ + # B",
             ]
@@ -2805,7 +2834,7 @@ mod tests {
         assert_eq!(
             squash(&rows),
             [
-                "▎ Patched a +5 −2",
+                "• Edited a +5 −2",
                 "▎",
                 "▎ - 古 + new",
                 "▎ + extra",
@@ -2816,7 +2845,7 @@ mod tests {
                 "▎ + two",
                 "▎ + three",
                 "",
-                "▎ Patched b +1 −0",
+                "• Edited b +1 −0",
                 "▎",
                 "▎ + last",
             ]
@@ -2827,8 +2856,15 @@ mod tests {
             verbosity: Verbosity::Verbose,
             ..tool
         };
-        assert_eq!(verbose.lines(159), rows);
-        assert_eq!(verbose.lines(158), narrow);
+        for (width, normal) in [(159, &rows), (158, &narrow)] {
+            let full = verbose.lines(width);
+            assert_eq!(full.len(), normal.len());
+            for (a, b) in full.iter().zip(normal) {
+                if !b.to_string().contains("Edited") {
+                    assert_eq!(a, b);
+                }
+            }
+        }
         let narrow = squash(&narrow);
         assert!(narrow.iter().any(|s| s == "▎ + three"));
         assert!(
@@ -2959,14 +2995,14 @@ mod tests {
         assert!(!view.is_busy());
         assert_eq!(
             squash(&items[1].lines(60)),
-            ["", "explored 1 search ✓", "search fn main 2 matches"]
+            ["", "• Explored 1 search", "└ Search fn main 2 matches"]
         );
         assert_eq!(
             squash(&items[1].open_lines(60)),
             [
                 "",
-                "explored 1 search ✓",
-                "search fn main 2 matches",
+                "• Explored 1 search",
+                "└ Search fn main 2 matches",
                 "src/main.rs:1: fn main() {",
                 "src/bin.rs:3: fn main() {"
             ]
@@ -3280,7 +3316,7 @@ mod tests {
         };
         assert_eq!(group.len(), 2);
         let collapsed = squash(&items[0].lines(100)).join("\n");
-        assert!(collapsed.contains("looked up") && collapsed.contains("2 calls"));
+        assert!(collapsed.contains("Looked up") && collapsed.contains("2 calls"));
         assert!(collapsed.contains("slack") && collapsed.contains("KnowledgeBase"));
         assert!(collapsed.contains("slack · Search Push, release"));
         assert!(collapsed.contains("KnowledgeBase · Search knowledge December release"));
@@ -3375,8 +3411,8 @@ mod tests {
             call("grep", "last"),
         ]);
         let rows = squash(&group.lines(80));
-        assert_eq!(rows[2], "⋯ 1 earlier");
-        assert_eq!(rows[4], "read a.rs · b.rs 3 lines");
+        assert_eq!(rows[2], "└ ⋯ 1 earlier");
+        assert_eq!(rows[4], "Read a.rs · b.rs 3 lines");
         assert!(rows.last().unwrap().contains("last"));
         let opened = squash(&group.open_lines(80));
         assert!(opened[2].contains("*.rs"));
@@ -3551,13 +3587,13 @@ mod tests {
                 .flat_map(|item| squash(&item.lines(80)))
                 .collect::<Vec<_>>()
         };
-        // Normal: a block for each call; a command that passed folds to its first row.
+        // Normal: a block for each call; a successful command previews its final output line.
         let normal = shown(Verbosity::Normal);
         assert!(
-            !normal.iter().any(|l| l.contains("test result: ok")),
+            normal.iter().any(|l| l == "└ test result: ok"),
             "{normal:?}"
         );
-        assert!(normal.iter().any(|l| l == "run cargo test ✓"), "{normal:?}");
+        assert!(normal.iter().any(|l| l == "• Ran cargo test"), "{normal:?}");
         assert!(!normal.iter().any(|l| l.contains("worked")), "{normal:?}");
         assert_eq!(
             normal.iter().filter(|l| l.contains("cargo test")).count(),

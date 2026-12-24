@@ -33,6 +33,7 @@ impl Status {
 /// One block, before it is laid out at a width.
 pub(crate) struct Block {
     edge: Option<Color>,
+    activity: bool,
     pub(crate) fill: Color,
     /// The kind, bold in its colour, then what it acted on. Empty for a block that continues the one above.
     pub(crate) head: Vec<Span<'static>>,
@@ -56,6 +57,7 @@ impl Block {
         }
         Self {
             edge: Some(colour),
+            activity: false,
             fill: theme().block,
             head,
             facts: String::new(),
@@ -85,6 +87,26 @@ impl Block {
         self.fill = Color::Reset;
         if let Some(kind) = self.head.first_mut() {
             kind.style = dim();
+        }
+        self
+    }
+
+    /// Routine actions use the gutter for status, leaving the right side for facts.
+    pub(super) fn activity(mut self, verb: &str) -> Self {
+        self.activity = true;
+        self.head[0] = Span::styled(
+            verb.to_owned(),
+            super::theme::bright().add_modifier(Modifier::BOLD),
+        );
+        self
+    }
+
+    /// Indent detail rows under the action. Keep the connector outside copied text.
+    pub(super) fn connected(mut self) -> Self {
+        for (i, row) in self.body.iter_mut().enumerate() {
+            row.line.style = super::theme::text().patch(row.line.style);
+            let prefix = if i == 0 { "└ " } else { "  " };
+            *row = std::mem::take(row).led(Span::styled(prefix, dim()));
         }
         self
     }
@@ -119,7 +141,9 @@ impl Block {
             if !self.facts.is_empty() {
                 right.push(Span::styled(self.facts.clone(), dim()));
             }
-            if let Some(status) = self.status.span() {
+            if !self.activity
+                && let Some(status) = self.status.span()
+            {
                 if !right.is_empty() {
                     right.push(Span::raw("  "));
                 }
@@ -146,7 +170,11 @@ impl Block {
                 head.push(Span::raw(" ".repeat(inner - used - right_width)));
                 head.extend(right);
             }
-            out.push(Row::edged(edge, self.fill, Line::from(head).into(), width));
+            let mut row = Row::edged(edge, self.fill, Line::from(head).into(), width);
+            if self.activity {
+                row.line.spans[0] = Span::styled("•", dim().bg(self.fill));
+            }
+            out.push(row);
         }
         for text in self.body {
             out.push(Row::edged(edge, self.fill, text, width));
@@ -170,7 +198,7 @@ pub(super) fn highlight(row: &mut Line<'_>, theme: Theme) {
     let Some(edge) = row
         .spans
         .first_mut()
-        .filter(|span| span.content == "▎" || span.content == " " && span.style.bg.is_some())
+        .filter(|span| matches!(span.content.as_ref(), "▎" | "•" | " ") && span.style.bg.is_some())
     else {
         return;
     };

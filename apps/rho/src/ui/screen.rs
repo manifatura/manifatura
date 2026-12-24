@@ -1043,7 +1043,7 @@ mod tests {
                 assert_eq!(position + 3, original); // separator, summary and filenames
             }
         }
-        assert_eq!(term.backend().to_string().matches("explored").count(), 1);
+        assert_eq!(term.backend().to_string().matches("Explored").count(), 1);
     }
 
     #[test]
@@ -1254,28 +1254,33 @@ mod tests {
             text,
             [
                 "",
-                "run one ✓",
+                "• Ran one",
+                "└ log",
                 "",
-                "run two ✓",
+                "• Ran two",
+                "└ log",
                 "",
                 "▎ run three exit 1 ✗",
                 "▎ log",
                 "",
-                "run four ✓",
+                "• Ran four",
+                "└ log",
                 "",
-                "explored 1 search ✓",
-                "search needle 1 match",
+                "• Explored 1 search",
+                "└ Search needle 1 match",
                 "",
                 "▎ Done."
             ]
         );
         let theme = crate::ui::theme::theme();
-        assert_eq!(transcript.rows[5].line.spans[0].style.fg, Some(theme.error));
-        assert_eq!(transcript.rows[6].line.spans[2].style.fg, Some(theme.text));
+        let preview = &transcript.rows[2];
+        assert_eq!(row::copy([(preview, preview.text.clone())]), "log");
+        assert_eq!(transcript.rows[7].line.spans[0].style.fg, Some(theme.error));
+        assert_eq!(transcript.rows[8].line.spans[2].style.fg, Some(theme.text));
         transcript.selected = Some(1);
         transcript.redraw(1);
         assert_eq!(
-            transcript.rows[3].line.spans[0].style.bg,
+            transcript.rows[4].line.spans[0].style.bg,
             Some(theme.select)
         );
     }
