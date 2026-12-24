@@ -108,7 +108,7 @@ pub(crate) struct Config {
     pub(crate) context_window: Option<u32>,
     /// Enable transcript scrolling and clicks. Defaults to true; keyboard paging works without it.
     pub(crate) mouse: Option<bool>,
-    /// A theme filename stem, or `terminal` (the default).
+    /// A theme's file name without `.toml`; `default` when unset.
     pub(crate) theme: Option<String>,
     /// Start with the sidebar open (Ctrl-B toggles it).
     pub(crate) sidebar: Option<bool>,

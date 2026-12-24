@@ -282,7 +282,7 @@ impl App {
                 Line::raw("then paste the address the browser ends on:"),
                 Line::from(vec![
                     Span::styled(clip(&sign.address, inner.saturating_sub(2)), bright()),
-                    Span::styled(" ", Style::new().bg(theme.text)),
+                    Span::styled(" ", super::theme::cursor()),
                 ]),
             ];
             if let Some(problem) = &sign.problem {
@@ -378,13 +378,12 @@ impl App {
 
     /// The commands matching what is typed after `/`, under the line as typed.
     fn commands_lines(&self, width: usize, height: usize) -> Vec<Line<'static>> {
-        let theme = theme();
         let completions = self.completions();
         let picked = self.picked.min(completions.len().saturating_sub(1));
         let mut out = vec![Line::from(vec![
             Span::styled(" › ", accent()),
             Span::styled(self.text(), bright()),
-            Span::styled(" ", Style::new().bg(theme.text)),
+            Span::styled(" ", super::theme::cursor()),
         ])];
         out.push(Line::default());
         if completions.is_empty() {
@@ -449,7 +448,7 @@ impl App {
             height: bottom.saturating_sub(screen.y),
             ..screen
         };
-        let faded = theme.dim.unwrap_or(theme.rule);
+        let faded = theme.dim;
         let buffer = f.buffer_mut();
         for y in behind.top()..behind.bottom() {
             for x in behind.left()..behind.right() {
@@ -611,6 +610,8 @@ impl App {
             None => "Ask rho…".into(),
         };
         self.input.set_placeholder_text(placeholder);
+        // Set at each draw, since the theme may have changed.
+        self.input.set_placeholder_style(dim());
         // A command being typed shows in the command bar; here, where it went.
         if self.commanding() {
             f.render_widget(
@@ -1164,7 +1165,7 @@ fn input_block(
         Line::raw(about),
         Line::from(vec![
             Span::styled(shown, bright()),
-            Span::styled(" ", Style::new().bg(theme.text)),
+            Span::styled(" ", super::theme::cursor()),
         ]),
         Line::styled(note, dim()),
     ];

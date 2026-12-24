@@ -119,7 +119,7 @@ One file, `$XDG_CONFIG_HOME/rho/config.toml` (else `~/.config/rho/config.toml`):
 model = "openai/gpt-5.2"  # new sessions start on it
 effort = "medium"         # and on this effort, when the model has it
 mouse = true              # wheel scrolls the transcript; false leaves the mouse to the terminal
-theme = "terminal"        # default; also charcoal, dark, dracula, light or a personal theme
+theme = "default"         # or dracula, or a theme of your own
 sidebar = false           # start with the sidebar open (Ctrl-B toggles it)
 compat = ["claude"]       # also read .claude/skills and ~/.claude/skills
 skill_dirs = ["~/shared/skills", "/opt/team/skills"]  # additional folders containing <name>/SKILL.md
@@ -282,8 +282,7 @@ What you would want to see without asking has rows of its own:
 The row above the composer says what rho is doing, for how long, and how many tokens it wrote in the turn's finished
 model calls; Esc stops it.
 
-All of it takes its colours from the theme. Use `/theme charcoal` for syntax-colored code with muted red and green
-change bands, or `/theme terminal` to keep your terminal's sixteen colors, where the changed words are bold.
+All of it takes its colours from the theme.
 
 A turn keeps one plan block, brought up to date as the plan moves on; when
 the turn finishes, a step still in progress is ticked. Secondary text is grey, never the terminal's faint mode. There is no header: the sandbox and the session are in
@@ -312,16 +311,14 @@ Shift-PgUp/PgDn or, with mouse support on, the wheel over the pane. PgUp/PgDn st
 The sidebar shows the session’s model, effort and context, every background command, subagent,
 MCP server and skill. Set `sidebar = true` to start with it open.
 
-`/theme <name>` recolours the entire transcript and saves the choice. The `answer` colour sets the base
-background, including the space between messages.
-
-`terminal` uses your terminal's own colours and is the default. The other presets ship as [standalone TOML files](themes/).
-To compare the four bundled palettes on one sample conversation, run
+`/theme` offers the themes; the one chosen recolours everything on screen and is saved. `default` has Claude Code's
+colours, for a dark terminal: the background and plain text are the terminal's own. `dracula` paints
+[Dracula](https://draculatheme.com)'s background too. To compare them on one sample conversation, run
 `cargo test -p rho preview_bundled_themes -- --ignored --nocapture`. It prints the path to a local HTML preview.
 
 To make a personal theme, copy [dracula.toml](themes/dracula.toml) to `$XDG_CONFIG_HOME/rho/themes/mine.toml`
 (or `~/.config/rho/themes/mine.toml`), edit its colours, restart rho, and run `/theme mine`. Each file defines the
-whole theme, including syntax colours. Use a distinct filename; rho reports invalid or duplicate themes at startup.
+whole theme, including syntax colours; `reset` stands for the terminal's own colour. Use a distinct filename; rho reports invalid or duplicate themes at startup.
 
 While subagents run, the agents strip over the composer lists them under `main`, newest first, each with what it is
 doing now; one that finishes leaves the strip (unless it is the one shown) and stays in the task list. ← → on an empty

@@ -567,7 +567,6 @@ fn composer() -> TextArea<'static> {
     input.set_wrap_mode(WrapMode::Glyph);
     input.set_tab_length(view::PROMPT_TAB as u8);
     input.set_cursor_line_style(Style::new());
-    input.set_placeholder_style(dim());
     input
 }
 
@@ -1802,7 +1801,7 @@ impl App {
             .and_then(|ready| default_effort(&ready.models, &self.model))
     }
 
-    /// What `/theme` completes to: the built-in themes, then yours.
+    /// What `/theme` completes to: the built-in themes and yours.
     fn theme_choices(&self) -> Vec<(String, String)> {
         self.themes.choices()
     }
@@ -1865,15 +1864,12 @@ impl App {
         true
     }
 
-    /// `/theme`: lists the themes, or switches to one and saves it as yours.
+    /// `/theme`: offers the themes, or switches to one and saves it as yours.
     fn switch_theme(&mut self, name: &str) {
         if name.is_empty() {
-            let current = theme::name();
-            for (name, about) in self.theme_choices() {
-                let mark = if name == current { "● " } else { "  " };
-                self.view
-                    .notice(Level::Info, format!("{mark}{name:<12}{about}"));
-            }
+            // The command bar lists them, to choose one.
+            self.input = composer();
+            self.input.insert_str("/theme ");
             return;
         }
         match self.themes.resolve(Some(name)) {
@@ -3428,6 +3424,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn theme_offers_the_themes_to_choose_from() {
+        let (mut app, dir) = ready_app("theme-choice").await;
+        app.command("/theme").await;
+        let screen = rendered(&mut app, 100, 24);
+        assert!(screen.contains("Claude Code's colours"), "{screen}");
+        let names: Vec<String> = app.completions().into_iter().map(|c| c.text).collect();
+        assert_eq!(names, ["/theme default", "/theme dracula"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn fork_escape_keeps_the_session_and_empty_conversations_toast() {
         use manifatura::Store;
         use manifatura::testing::ScriptedProvider;
@@ -4503,7 +4510,7 @@ mod tests {
         assert!(completions("/ren", &[], &[], &[])[0].runs);
         assert!(names("/rename title").is_empty());
         assert_eq!(names("/s"), ["/sessions", "/status", "/skills", "/sidebar"]);
-        assert_eq!(names("/theme l"), ["/theme light"]);
+        assert_eq!(names("/theme dr"), ["/theme dracula"]);
         assert_eq!(
             names("/"),
             COMMANDS

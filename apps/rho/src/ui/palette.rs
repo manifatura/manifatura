@@ -205,7 +205,7 @@ impl List<'_> {
         }
         if self.searches {
             spans.push(Span::styled(self.query.to_owned(), bright()));
-            spans.push(Span::styled(" ", Style::new().bg(theme.text)));
+            spans.push(Span::styled(" ", super::theme::cursor()));
         }
         if self.searches && self.query.is_empty() {
             spans.push(Span::styled(" type to search", dim()));

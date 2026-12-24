@@ -144,8 +144,8 @@ pub(super) const COMMANDS: &[Command] = &[
     Command::new(
         "/theme",
         "[name]",
-        "list themes or switch to a built-in or custom theme",
-        Needs::Nothing,
+        "choose the colours: default, dracula or your own",
+        Needs::Workspace,
     ),
     Command::new(
         "/sidebar",
@@ -180,7 +180,7 @@ pub(super) fn completions(
     if !line.starts_with('/') {
         return Vec::new();
     }
-    // A command's argument from a short list: `/effort high`, `/theme light`.
+    // A command's argument from a short list: `/effort high`, `/theme dracula`.
     for (command, options) in choices {
         if let Some(partial) = line
             .strip_prefix(command)

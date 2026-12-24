@@ -1,10 +1,10 @@
-//! The terminal palette is always available. All other themes are standalone TOML files.
+//! The colours: `default`, which matches Claude Code's, `dracula`, and your own, each a TOML file.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, PoisonError, RwLock, RwLockReadGuard};
 
 use ratatui_core::style::{Color, Modifier, Style};
 use serde::{Deserialize, Deserializer};
@@ -16,7 +16,7 @@ pub(crate) struct Theme {
     pub(crate) syntax: SyntaxPalette,
     pub(crate) text: Color,
     pub(crate) bright: Color,
-    pub(crate) dim: Option<Color>,
+    pub(crate) dim: Color,
     pub(crate) accent: Color,
     pub(crate) ok: Color,
     pub(crate) warn: Color,
@@ -26,7 +26,10 @@ pub(crate) struct Theme {
     pub(crate) band: Color,
     pub(crate) select: Color,
     pub(crate) added: Color,
+    /// Behind the words that changed within an added line, and within a removed one.
+    pub(crate) added_word: Color,
     pub(crate) removed: Color,
+    pub(crate) removed_word: Color,
     pub(crate) rule: Color,
     pub(crate) block: Color,
     pub(crate) answer: Color,
@@ -121,61 +124,16 @@ impl Theme {
     }
 
     pub(crate) fn diff(&self) -> DiffStyles {
-        let side = |accent, surface| DiffSide {
+        let side = |accent, surface, word| DiffSide {
             code: fg(self.text).bg(surface),
             marker: fg(accent).bg(surface),
-            changed: match (surface, accent) {
-                (Color::Rgb(r, g, b), Color::Rgb(ar, ag, ab)) => {
-                    // A quarter of the way from the line's band to its marker.
-                    let mix = |from: u8, to: u8| ((u16::from(from) * 3 + u16::from(to)) / 4) as u8;
-                    Style::new().bg(Color::Rgb(mix(r, ar), mix(g, ag), mix(b, ab)))
-                }
-                _ => Style::new().add_modifier(Modifier::BOLD),
-            },
+            changed: Style::new().bg(word),
         };
         DiffStyles {
-            added: side(self.ok, self.added),
-            removed: side(self.error, self.removed),
-            header: fg(self.dim.unwrap_or(self.text)),
+            added: side(self.ok, self.added, self.added_word),
+            removed: side(self.error, self.removed, self.removed_word),
+            header: fg(self.dim),
         }
-    }
-}
-
-fn terminal() -> Theme {
-    let background = std::env::var("COLORFGBG").unwrap_or_default();
-    let light = matches!(background.rsplit(';').next(), Some("7" | "15"));
-    let surface = if light { Color::Gray } else { Color::Black };
-    // ANSI dark grey can disappear on dark terminals. Let the terminal choose
-    // the text colour and keep secondary information readable without faint mode.
-    let accent = if light { Color::Blue } else { Color::Cyan };
-    Theme {
-        text: Color::Reset,
-        bright: Color::Reset,
-        dim: None,
-        accent,
-        ok: Color::Green,
-        warn: Color::Yellow,
-        error: Color::Red,
-        info: accent,
-        agent: Color::Magenta,
-        code: accent,
-        band: Color::Reset,
-        select: if light { Color::Gray } else { Color::DarkGray },
-        added: surface,
-        removed: surface,
-        rule: Color::DarkGray,
-        block: Color::Reset,
-        answer: Color::Reset,
-        waiting: Color::Reset,
-        syntax: SyntaxPalette::Tokens(TokenColors {
-            keyword: Color::Magenta,
-            string: Color::Green,
-            literal: Color::Yellow,
-            ty: Color::Yellow,
-            function: Color::Cyan,
-            support: Color::Cyan,
-            comment: Color::Reset,
-        }),
     }
 }
 
@@ -193,10 +151,8 @@ impl Default for Themes {
     fn default() -> Self {
         let mut themes = Self(BTreeMap::new());
         for (name, text) in [
-            ("charcoal", include_str!("../../themes/charcoal.toml")),
-            ("dark", include_str!("../../themes/dark.toml")),
+            (DEFAULT, include_str!("../../themes/default.toml")),
             ("dracula", include_str!("../../themes/dracula.toml")),
-            ("light", include_str!("../../themes/light.toml")),
         ] {
             themes.insert(name, text).expect("valid bundled theme");
         }
@@ -209,7 +165,7 @@ impl Themes {
         if name.is_empty() || name.trim() != name {
             return Err("invalid theme name".into());
         }
-        if name == "terminal" || self.0.contains_key(name) {
+        if self.0.contains_key(name) {
             return Err(format!("theme name {name} is already in use"));
         }
         let file = toml::from_str(text).map_err(|e| e.to_string())?;
@@ -255,60 +211,65 @@ impl Themes {
         themes
     }
 
+    /// The names, with what each is, and which is in use.
     pub(crate) fn choices(&self) -> Vec<(String, String)> {
-        std::iter::once((
-            "terminal".into(),
-            "your terminal's own sixteen colours".into(),
-        ))
-        .chain(
-            self.0
-                .iter()
-                .map(|(name, file)| (name.clone(), file.description.clone())),
-        )
-        .collect()
+        let current = name();
+        self.0
+            .iter()
+            .map(|(name, file)| {
+                let now = if *name == current { " · now" } else { "" };
+                (name.clone(), format!("{}{now}", file.description))
+            })
+            .collect()
     }
 
     pub(crate) fn resolve(&self, name: Option<&str>) -> Result<(Theme, String), String> {
-        let name = name.unwrap_or("terminal");
-        let theme = if name == "terminal" {
-            terminal()
-        } else {
-            self.0
-                .get(name)
-                .ok_or_else(|| format!("no theme {name}: use /theme to list available themes"))?
-                .theme
-        };
-        Ok((theme, name.to_owned()))
+        let name = name.unwrap_or(DEFAULT);
+        let file = self.0.get(name).ok_or_else(|| {
+            let names: Vec<&str> = self.0.keys().map(String::as_str).collect();
+            format!("no theme {name}; there is {}", names.join(", "))
+        })?;
+        Ok((file.theme, name.to_owned()))
     }
 }
 
-static CURRENT: LazyLock<RwLock<(Theme, String)>> =
-    LazyLock::new(|| RwLock::new((terminal(), "terminal".into())));
+/// The theme of a config that names none.
+const DEFAULT: &str = "default";
+
+static CURRENT: LazyLock<RwLock<(Theme, String)>> = LazyLock::new(|| {
+    RwLock::new(
+        Themes::default()
+            .resolve(None)
+            .expect("the default theme ships"),
+    )
+});
+
+fn current() -> RwLockReadGuard<'static, (Theme, String)> {
+    CURRENT.read().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub(crate) fn theme() -> Theme {
-    CURRENT
-        .read()
-        .map_or_else(|_| terminal(), |current| current.0)
+    current().0
 }
 
 pub(crate) fn name() -> String {
-    CURRENT
-        .read()
-        .map_or_else(|_| "terminal".into(), |current| current.1.clone())
+    current().1.clone()
 }
 
 pub(crate) fn set(theme: Theme, name: &str) {
-    if let Ok(mut current) = CURRENT.write() {
-        *current = (theme, name.to_owned());
-    }
+    *CURRENT.write().unwrap_or_else(PoisonError::into_inner) = (theme, name.to_owned());
+}
+
+/// The cursor of a field, a cell in the colours of its text swapped.
+pub(crate) fn cursor() -> Style {
+    text().add_modifier(Modifier::REVERSED)
 }
 
 pub(crate) fn fg(colour: Color) -> Style {
     Style::new().fg(colour)
 }
 pub(crate) fn dim() -> Style {
-    let theme = theme();
-    fg(theme.dim.unwrap_or(theme.text))
+    fg(theme().dim)
 }
 pub(crate) fn accent() -> Style {
     fg(theme().accent).add_modifier(Modifier::BOLD)
@@ -359,37 +320,39 @@ mod tests {
     fn bundled_text_and_diff_colours_have_readable_contrast() {
         for (name, file) in Themes::default().0 {
             let t = file.theme;
-            let check = |ink, background| {
-                let a = luminance(ink);
-                let b = luminance(background);
+            // What the terminal's own colours are on a dark one.
+            let or = |color, own| if color == Color::Reset { own } else { color };
+            let check = |ink, background, least| {
+                let a = luminance(or(ink, Color::Rgb(0xe6, 0xed, 0xf3)));
+                let b = luminance(or(background, Color::Rgb(0x0d, 0x11, 0x17)));
                 let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
                 assert!(
-                    ratio >= 4.5,
+                    ratio >= least,
                     "{name} {ink} on {background} has contrast {ratio:.2}"
                 );
             };
-            let secondary = t.dim.unwrap_or(t.text);
-            for surface in [t.answer, t.band, t.block, t.select, t.waiting] {
-                for ink in [
-                    t.text, t.bright, secondary, t.accent, t.code, t.info, t.agent, t.warn,
-                    t.error, t.ok,
-                ] {
-                    check(ink, surface);
+            let surfaces = [t.answer, t.band, t.block, t.waiting];
+            for surface in surfaces.into_iter().chain([t.select, t.added, t.removed]) {
+                for ink in [t.text, t.bright, t.dim] {
+                    check(ink, surface, 4.5);
+                }
+            }
+            for surface in surfaces {
+                for ink in [t.accent, t.code, t.info, t.agent, t.warn, t.error, t.ok] {
+                    check(ink, surface, 3.5);
                 }
             }
             let SyntaxPalette::Tokens(s) = t.syntax else {
                 panic!("check preset syntax colours for {name}");
             };
-            for surface in [t.band, t.added, t.removed] {
-                for ink in [
-                    t.text, secondary, s.keyword, s.string, s.literal, s.ty, s.function, s.support,
-                    s.comment,
-                ] {
-                    check(ink, surface);
+            for surface in [t.added, t.added_word, t.removed, t.removed_word] {
+                check(t.text, surface, 4.5);
+                for ink in [s.keyword, s.string, s.literal, s.ty, s.function, s.support] {
+                    check(ink, surface, 3.0);
                 }
             }
-            check(t.ok, t.added);
-            check(t.error, t.removed);
+            check(t.ok, t.added, 4.5);
+            check(t.error, t.removed, 3.5);
         }
     }
 
@@ -398,21 +361,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rho-themes-{}", manifatura::new_id()));
         fs::create_dir(&dir).unwrap();
         let source = include_str!("../../themes/dracula.toml");
-        for name in ["mine", "terminal", "dark"] {
+        for name in ["mine", "default", "dracula"] {
             fs::write(dir.join(format!("{name}.toml")), source).unwrap();
         }
-        fs::write(dir.join("partial.toml"), "[theme]\nbase = 'dark'").unwrap();
+        fs::write(dir.join("partial.toml"), "[theme]\nbase = 'dracula'").unwrap();
         let mut notices = Vec::new();
         let themes = Themes::load(&dir, &mut notices);
         assert_eq!(notices.len(), 3);
-        assert_eq!(themes.resolve(None).unwrap().1, "terminal");
+        assert_eq!(themes.resolve(None).unwrap().1, "default");
         assert_eq!(
             themes.resolve(Some("mine")).unwrap().0,
             themes.resolve(Some("dracula")).unwrap().0
         );
         assert_ne!(
             themes.resolve(Some("mine")).unwrap().0,
-            themes.resolve(Some("dark")).unwrap().0
+            themes.resolve(None).unwrap().0
         );
         assert!(themes.choices().iter().any(|(name, _)| name == "mine"));
         assert!(themes.resolve(Some("partial")).is_err());

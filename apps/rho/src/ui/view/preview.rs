@@ -94,6 +94,14 @@ fn conversation() -> View {
     view
 }
 
+/// A colour as CSS, with `own` for the terminal's own.
+fn shown(color: ratatui::style::Color, own: &str) -> String {
+    match color {
+        ratatui::style::Color::Reset => own.into(),
+        color => color.to_string(),
+    }
+}
+
 #[test]
 #[ignore = "run separately because the preview switches the active theme"]
 fn preview_bundled_themes() {
@@ -111,13 +119,13 @@ section { min-width:0 }
 pre { margin:0; padding:14px 16px 28px; overflow:auto; border-radius:10px; font:14px/1.5 Menlo,monospace }
 </style><h1>rho themes</h1><p>Sample transcript · 68 columns · Switch with /theme &lt;name&gt;</p><main>"#,
     );
-    for name in ["charcoal", "dark", "dracula", "light"] {
+    for name in ["default", "dracula"] {
         let (palette, _) = themes.resolve(Some(name)).unwrap();
         theme::set(palette, name);
         write!(
             html,
             "<section><h2>{name}</h2><pre style='background:{}'>",
-            palette.answer
+            shown(palette.answer, "#0d1117")
         )
         .unwrap();
         // The first run of work opened, and one of its results in it.
@@ -147,7 +155,8 @@ pre { margin:0; padding:14px 16px 28px; overflow:auto; border-radius:10px; font:
                 write!(
                     html,
                     "<span style='color:{};background:{};{bold}{link}'>{words}</span>",
-                    cell.fg, cell.bg
+                    shown(cell.fg, "#e6edf3"),
+                    shown(cell.bg, "#0d1117")
                 )
                 .unwrap();
             }

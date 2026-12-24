@@ -516,7 +516,7 @@ mod tests {
         }]}]});
         let (_, edits) = recorded(&data).unwrap();
         let file = &edits.files[0];
-        for name in ["charcoal", "dark", "dracula", "light", "terminal"] {
+        for name in ["default", "dracula"] {
             let (theme, _) = crate::ui::theme::Themes::default()
                 .resolve(Some(name))
                 .unwrap();
@@ -544,30 +544,13 @@ mod tests {
                     assert_eq!(text(5), "24 } 25 }");
                     assert_eq!(buffer[(8, 4)].bg, theme.answer);
                     assert_eq!(buffer[(150, 4)].bg, theme.added);
-                    if name == "terminal" {
-                        use ratatui::style::Color;
-                        assert_ne!(theme.added, theme.block);
-                        let marker = rows[4].spans.iter().find(|s| s.content == "+").unwrap();
-                        assert_eq!(marker.style, Style::new().fg(theme.ok).bg(theme.added));
-                        assert!(
-                            rows[2]
-                                .spans
-                                .iter()
-                                .any(|s| s.content == "fn" && s.style.fg == Some(theme.agent))
-                        );
-                        assert!(buffer.content.iter().all(|c| !matches!(
-                            c.fg,
-                            Color::Rgb(..) | Color::Indexed(_)
-                        ) && !matches!(
-                            c.bg,
-                            Color::Rgb(..) | Color::Indexed(_)
-                        )));
-                    }
+                    let marker = rows[4].spans.iter().find(|s| s.content == "+").unwrap();
+                    assert_eq!(marker.style, Style::new().fg(theme.ok).bg(theme.added));
                     if name == "dracula" {
                         assert!(rows[2].spans.iter().any(|s| s.content == "fn"
                             && s.style.fg == Some(ratatui::style::Color::Rgb(0xff, 0x79, 0xc6))));
                     }
-                    if name == "charcoal" {
+                    if name == "default" {
                         // The function declaration has a keyword, function name, plain text and line number.
                         assert!(
                             rows[2]
