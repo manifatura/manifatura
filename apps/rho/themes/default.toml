@@ -1,4 +1,4 @@
-description = "Claude Code's colours, on your terminal's background"
+description = "Claude Code's colours"
 
 [theme]
 text = "reset"
@@ -28,5 +28,5 @@ string = "#e3b341"
 literal = "#bc8cff"
 type = "#56d364"
 function = "#56d364"
-support = "#56d4dd"
+support = "#56d364"
 comment = "#747d87"
