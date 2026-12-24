@@ -89,6 +89,47 @@ async fn summarizer_sends_a_transcript_with_the_focus() {
 }
 
 #[tokio::test]
+async fn summary_retries_only_a_cutoff_once_with_room_to_grow() {
+    for (cap, first, second, attempts, succeeds) in [
+        (12_000, StopReason::Length, StopReason::Stop, 2, true),
+        (32_000, StopReason::Length, StopReason::Length, 2, false),
+        (8_000, StopReason::Length, StopReason::Stop, 1, false),
+        (32_000, StopReason::Aborted, StopReason::Stop, 1, false),
+    ] {
+        let p = ScriptedProvider::new()
+            .model(ModelInfo::new("other").max_output(cap))
+            .text("1")
+            .text("2")
+            .with(move |_| reply(vec![Content::text("partial")], first.clone()))
+            .with(move |_| reply(vec![Content::text("complete")], second.clone()));
+        let rt = runtime(&p);
+        let s = rt.session(&Agent::new("x"), SessionId::new());
+        for input in ["a", "b"] {
+            s.prompt(input).await.unwrap().wait().await.unwrap();
+        }
+        let c = kit::Summarizer::default()
+            .model("other")
+            .keep_recent(1)
+            .max_tokens(8_192)
+            .retry_max_tokens(16_384);
+        let result = s.compact(Arc::new(c), None).await;
+        assert_eq!(result.is_ok(), succeeds);
+        let requests = p.requests();
+        assert_eq!(requests.len(), 2 + attempts);
+        assert_eq!(requests[2].max_tokens, Some(8_192.min(cap)));
+        if attempts == 2 {
+            assert_eq!(requests[3], requests[2].clone().max_tokens(16_384.min(cap)));
+        }
+        let head = s.history().await.unwrap()[0].text();
+        if succeeds {
+            assert!(head.ends_with("complete"));
+        } else {
+            assert_eq!(head, "a");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_summary_that_fails_says_why() {
     let thought = Content::Thinking {
         text: "hmm".into(),

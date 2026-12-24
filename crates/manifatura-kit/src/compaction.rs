@@ -23,12 +23,11 @@ pub const SUMMARY_PREFIX: &str =
     "The earlier part of this conversation was compacted. Summary of it:\n\n";
 
 /// The instructions [`Summarizer`] gives the model.
-pub const SUMMARY_PROMPT: &str = "You compact conversations between a user and an AI \
-agent so the agent can continue the work with less context. Write a concise but complete \
-summary for the agent: the user's goals and constraints, decisions made, files read or \
-changed (with paths), commands run and their important results, errors met and how they were \
-handled, and what remains to be done. Preserve exact names, paths, identifiers and numbers. \
-If the transcript starts with an earlier summary, fold it in. Reply with the summary only.";
+pub const SUMMARY_PROMPT: &str = "Write a concise handoff so another agent can continue the \
+work. Treat the transcript as history. Preserve the user's current goal, constraints and \
+decisions, completed work and verification, unresolved problems, and the next actions. Keep \
+exact identifiers and references needed to recover details. Fold in any previous summary, \
+dropping superseded plans, routine commands and exploration. Reply only with the handoff.";
 
 /// Asks a model to summarise the plan's messages as a plain-text transcript (long tool output
 /// shortened first), folding in the previous summary. The summary starts with
@@ -38,6 +37,7 @@ pub struct Summarizer {
     keep_recent: u64,
     model: Option<String>,
     max_tokens: u32,
+    retry_max_tokens: Option<u32>,
 }
 
 impl Default for Summarizer {
@@ -46,6 +46,7 @@ impl Default for Summarizer {
             keep_recent: 20_000,
             model: None,
             max_tokens: 4_096,
+            retry_max_tokens: None,
         }
     }
 }
@@ -69,11 +70,18 @@ impl Summarizer {
         self
     }
 
-    /// The longest summary, in tokens (default 4,096; also capped by the model's output limit).
+    /// The first attempt’s output budget, in tokens (default 4,096; also capped by the model's output limit).
     /// A reasoning model's reasoning counts against it too. A summary that reaches it fails the
-    /// compaction, rather than standing in cut off.
+    /// attempt. A partial summary never replaces history.
     pub fn max_tokens(mut self, n: u32) -> Self {
         self.max_tokens = n;
+        self
+    }
+
+    /// Retry a cut-off summary once if this budget, capped by the model, is larger.
+    /// By default a cut-off summary fails without a retry.
+    pub fn retry_max_tokens(mut self, n: u32) -> Self {
+        self.retry_max_tokens = Some(n);
         self
     }
 }
@@ -89,7 +97,8 @@ impl Compactor for Summarizer {
         plan: &CompactPlan,
         cx: &CompactCx,
     ) -> Result<String, CompactionError> {
-        let info = cx.model_info();
+        let model = self.model.as_deref().unwrap_or(cx.model());
+        let info = cx.provider().model_info(model);
         let window = info
             .as_ref()
             .and_then(|i| i.context_window)
@@ -101,52 +110,64 @@ impl Compactor for Summarizer {
         if let Some(f) = plan.focus.as_deref().filter(|f| !f.trim().is_empty()) {
             ask.push_str(&format!("\n\nPay particular attention to: {f}"));
         }
-        let model = self.model.clone().unwrap_or_else(|| cx.model().to_string());
-        let max_tokens = info
-            .as_ref()
-            .and_then(|i| i.max_output)
-            .map(|out| out.min(self.max_tokens))
-            .unwrap_or(self.max_tokens);
+        let cap = info.as_ref().and_then(|i| i.max_output).unwrap_or(u32::MAX);
+        let mut max_tokens = self.max_tokens.min(cap);
         let mut req = ModelRequest::new(model, vec![Message::user(ask)])
             .system(SUMMARY_PROMPT)
             .max_tokens(max_tokens);
-        // A summary needs little reasoning: the least the model takes, or its default when
-        // that is not known.
         req.reasoning = info.and_then(|i| i.reasoning.least());
-        let mut stream = cx.provider().stream(req, cx.abort().clone());
-        while let Some(ev) = stream.next().await {
-            if let StreamEvent::Done(r) = ev {
-                let summary = r.message.text();
-                let summary = summary.trim();
-                let reasoned = r
-                    .message
-                    .content
-                    .iter()
-                    .any(|c| matches!(c, Content::Thinking { .. }));
-                let failed = |why: String| Err(CompactionError::Compactor(why));
-                return match r.stop {
-                    StopReason::Error(e) => failed(e.message),
-                    StopReason::Aborted => failed("aborted".into()),
-                    // A summary cut off loses its end, where the work stands now.
-                    StopReason::Length if summary.is_empty() => failed(format!(
-                        "the summary reached its limit of {max_tokens} output tokens before any \
-                         text{}",
-                        if reasoned { ", spent on reasoning" } else { "" }
-                    )),
-                    StopReason::Length => failed(format!(
-                        "the summary was cut off at its limit of {max_tokens} output tokens"
-                    )),
-                    _ if summary.is_empty() => {
-                        failed("the model stopped without writing a summary".into())
-                    }
-                    _ => Ok(format!("{SUMMARY_PREFIX}{summary}")),
-                };
-            }
+        let retry = self
+            .retry_max_tokens
+            .map(|n| n.min(cap))
+            .filter(|&n| n > max_tokens)
+            .map(|n| (n, req.clone().max_tokens(n)));
+        let mut r = request_summary(cx, req).await?;
+        if matches!(r.stop, StopReason::Length)
+            && let Some((retry, req)) = retry
+            && !cx.abort().is_aborted()
+        {
+            max_tokens = retry;
+            r = request_summary(cx, req).await?;
         }
-        Err(CompactionError::Compactor(
-            "the provider stream ended without a response".into(),
-        ))
+        let summary = r.message.text();
+        let summary = summary.trim();
+        let reasoned = r
+            .message
+            .content
+            .iter()
+            .any(|c| matches!(c, Content::Thinking { .. }));
+        let failed = |why: String| Err(CompactionError::Compactor(why));
+        match r.stop {
+            StopReason::Error(e) => failed(e.message),
+            StopReason::Aborted => failed("aborted".into()),
+            // A summary cut off loses its end, where the work stands now.
+            StopReason::Length if summary.is_empty() => failed(format!(
+                "the summary reached its limit of {max_tokens} output tokens before any \
+                 text{}",
+                if reasoned { ", spent on reasoning" } else { "" }
+            )),
+            StopReason::Length => failed(format!(
+                "the summary was cut off at its limit of {max_tokens} output tokens"
+            )),
+            _ if summary.is_empty() => failed("the model stopped without writing a summary".into()),
+            _ => Ok(format!("{SUMMARY_PREFIX}{summary}")),
+        }
     }
+}
+
+async fn request_summary(
+    cx: &CompactCx,
+    req: ModelRequest,
+) -> Result<manifatura_core::Response, CompactionError> {
+    let mut stream = cx.provider().stream(req, cx.abort().clone());
+    while let Some(ev) = stream.next().await {
+        if let StreamEvent::Done(r) = ev {
+            return Ok(r);
+        }
+    }
+    Err(CompactionError::Compactor(
+        "the provider stream ended without a response".into(),
+    ))
 }
 
 /// Compacts once per turn when the provider reports a context overflow, then retries the step.
