@@ -338,8 +338,8 @@ impl DropResults {
     }
 
     /// The shares of the window at which a turn drops its own results, and down to which
-    /// (default 0.7 and 0.5). Keep `ceiling` under the threshold of [`auto`], so results go
-    /// before a summary is asked for.
+    /// (default 0.7 and 0.5). Keep `ceiling` under the threshold of [`auto`], so ordinary requests
+    /// can shed results before reaching the summary threshold.
     pub fn window(mut self, ceiling: f32, floor: f32) -> Self {
         self.ceiling = ceiling;
         self.floor = floor.min(ceiling);
@@ -362,7 +362,8 @@ impl DropResults {
             } = c
                 && self.droppable(output, *is_error)
                 && let Some(name) = names.get(call_id)
-                && !tools.iter().any(|t| t.name() == name && t.keeps_results())
+                // Step hooks may have supplied a tool whose flags are unavailable here.
+                && tools.iter().find(|t| t.name() == name).is_some_and(|t| !t.keeps_results())
             {
                 *output = "[output omitted]".into();
             }
@@ -629,7 +630,11 @@ mod tests {
         }
         messages.push(Message::assistant("🦀".repeat(120_000)));
         messages.push(Message::user("latest decision"));
-        DropResults::default().omit_large_outputs(&mut messages, &[]);
+        let read = manifatura_core::Tool::new("read", "Read a file")
+            .run_json(json!({"type": "object"}), |_, _| async {
+                Ok("output".to_owned())
+            });
+        DropResults::default().omit_large_outputs(&mut messages, &[read]);
         let text = transcript(&messages, 476_000);
         assert!(text.len() <= 476_000);
         assert!(text.contains("previous summary"));

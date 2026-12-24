@@ -308,6 +308,7 @@ async fn summaries_skip_large_old_outputs_but_keep_errors_and_protected_results(
             ("short", json!({})),
             ("big", json!({"fail": true})),
             ("plan", json!({})),
+            ("dynamic", json!({})),
             ("big", json!({})),
         ])
         .text("one")
@@ -317,6 +318,7 @@ async fn summaries_skip_large_old_outputs_but_keep_errors_and_protected_results(
             assert!(transcript.contains("[short result]\nzzz"));
             assert!(transcript.contains("[big error]\nzzz"));
             assert!(transcript.contains("[plan result]\nzzz"));
+            assert!(transcript.contains("[dynamic result]\nzzz"));
             assert!(!transcript.contains("[big result]\nzzz"));
             assert!(transcript.contains("[assistant called big]"));
             text("summary")
@@ -326,6 +328,10 @@ async fn summaries_skip_large_old_outputs_but_keep_errors_and_protected_results(
         .tool(sized("short", 900, false))
         .tool(sized("big", 3_000, false))
         .tool(sized("plan", 3_000, true))
+        .hooks(
+            Hooks::new()
+                .on(|step: hook::Step, _| async move { step.tool(sized("dynamic", 3_000, true)) }),
+        )
         .hooks(compaction::drop_old_results());
     let s = rt.session(&agent, SessionId::new());
     for prompt in ["a", "b"] {
