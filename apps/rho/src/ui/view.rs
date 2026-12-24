@@ -782,31 +782,24 @@ fn tool_details(name: &str, input: &Value) -> Details {
     }
 }
 
-/// An update between calls: `rho` and the text, outside any block.
-fn update(text: &str, opens: bool, width: usize) -> Vec<Row> {
-    let lead = " ".repeat(block::INSET);
-    markdown_text(text, block::inner(width).saturating_sub(5).max(8))
-        .into_iter()
-        .enumerate()
-        .map(|(i, text)| {
-            let label = if i == 0 && opens { "rho  " } else { "     " };
-            text.led(Span::styled(format!("{lead}{label}"), dim()))
-                .into()
-        })
-        .collect()
-}
-
-/// Render the reply directly in the answer block, with no heading.
-fn answer(text: &str, opens: bool, width: usize) -> Vec<Row> {
+/// Label each assistant message once. The label and continuation indent stay outside copied text.
+fn reply_rows(text: &str, opens: bool, width: usize) -> Vec<Row> {
     let theme = theme();
-    // The transcript already separates messages. Only paragraphs need an inset blank row.
+    let room = block::inner(width).saturating_sub(5).max(1);
     (!opens)
         .then(Text::default)
         .into_iter()
-        .chain(markdown_text(text, block::inner(width)))
-        .map(|mut text| {
+        .chain(markdown_text(text, room))
+        .enumerate()
+        .map(|(i, mut text)| {
+            let label = if opens && i == 0 { "rho  " } else { "     " };
             text.line.style = Style::new().fg(theme.text).patch(text.line.style);
-            Row::edged(None, theme.answer, text, width)
+            Row::edged(
+                None,
+                theme.answer,
+                text.led(Span::styled(label, accent())),
+                width,
+            )
         })
         .collect()
 }
@@ -957,13 +950,12 @@ impl Item {
                 out.extend(you);
                 out.push(padding);
             }
-            Item::Update { text, opens } => out.extend(update(text.trim_end(), *opens, width)),
-            Item::Answer { text, opens } => {
+            Item::Update { text, opens } | Item::Answer { text, opens } => {
                 if !opens {
-                    // The answer supplies its own paragraph break.
+                    // The reply supplies its own paragraph break.
                     out.clear();
                 }
-                out.extend(answer(text.trim_end(), *opens, width));
+                out.extend(reply_rows(text.trim_end(), *opens, width));
             }
             Item::Reasoning { text, seconds } => {
                 let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
@@ -2201,14 +2193,14 @@ impl View {
         }
     }
 
-    /// A continuing answer already includes its paragraph separator in the live rows.
-    pub(super) fn continues_answer(&self) -> bool {
-        self.opened && !self.update && !self.streaming[self.streamed..].trim().is_empty()
+    /// A continuing reply already includes its paragraph separator in the live rows.
+    pub(super) fn continues_reply(&self) -> bool {
+        self.opened && !self.streaming[self.streamed..].trim().is_empty()
     }
 
     /// The live part: what is being written and not yet in the scrollback (the reasoning's latest lines, the
     /// answer's unfinished paragraph), limited to its last `max` lines.
-    pub(crate) fn live_lines(&self, width: usize, max: usize) -> Vec<Line<'static>> {
+    pub(crate) fn live_rows(&self, width: usize, max: usize) -> Vec<Row> {
         let mut out = Vec::new();
         if self.verbosity == Verbosity::Verbose && !self.reasoning.trim().is_empty() {
             let inner = block::inner(width);
@@ -2230,24 +2222,12 @@ impl View {
                 thought(Vec::new(), seconds)
                     .status(Status::Running)
                     .body(body)
-                    .lines(width),
+                    .rows(width),
             );
         }
         let text = &self.streaming[self.streamed..];
         if !text.trim().is_empty() {
-            if self.update {
-                out.extend(
-                    update(text, !self.opened, width)
-                        .into_iter()
-                        .map(|row| row.line),
-                );
-            } else {
-                out.extend(
-                    answer(text, !self.opened, width)
-                        .into_iter()
-                        .map(|row| row.line),
-                );
-            }
+            out.extend(reply_rows(text, !self.opened, width));
         }
         if out.len() > max {
             out.drain(..out.len() - max);
@@ -2384,7 +2364,7 @@ mod tests {
     use serde_json::json;
 
     /// Rows as text, each run of spaces made one, so a test reads the order, not the padding.
-    fn squash(lines: &[Line]) -> Vec<String> {
+    fn squash(lines: &[impl ToString]) -> Vec<String> {
         lines
             .iter()
             .map(|l| {
@@ -2963,7 +2943,7 @@ mod tests {
             text: "Let me look.".into(),
         });
         assert_eq!(view.activity, Activity::Generating);
-        assert_eq!(squash(&view.live_lines(40, 10)), ["Let me look."]);
+        assert_eq!(squash(&view.live_rows(40, 10)), ["rho Let me look."]);
         view.apply(&Event::MessageAppended {
             entry: "e".into(),
             turn: turn.clone(),
@@ -3041,7 +3021,7 @@ mod tests {
             rows.extend(
                 view.take_committed()
                     .into_iter()
-                    .flat_map(|item| item.lines(18)),
+                    .flat_map(|item| item.rows(18)),
             );
         }
         rows.extend(super::super::App::transcript_preview(
@@ -3049,11 +3029,11 @@ mod tests {
             18,
             Line::default(),
         ));
-        assert_eq!(rows, Item::answer(&parts.concat()).lines(18));
-        assert_eq!(rows[1].spans[0].content, " ");
-        assert_eq!(rows[1].spans[0].style.bg, Some(theme().answer));
-        assert_eq!(rows[1].spans[2].style.fg, Some(theme().text));
-        assert_eq!(rows[3].spans[2].style.fg, Some(theme().bright));
+        assert_eq!(rows, Item::answer(&parts.concat()).rows(18));
+        assert_eq!(rows[1].line.spans[0].content, " ");
+        assert_eq!(rows[1].line.spans[0].style.bg, Some(theme().answer));
+        assert_eq!(rows[1].line.spans[3].style.fg, Some(theme().text));
+        assert_eq!(rows[3].line.spans[3].style.fg, Some(theme().bright));
     }
 
     #[test]
@@ -3063,10 +3043,10 @@ mod tests {
             turn: "t".into(),
             text: "First.\n\nSecond.".into(),
         });
-        let mut rows = view.take_committed()[0].lines(40);
-        rows.extend(view.live_lines(40, usize::MAX));
-        assert_eq!(rows, Item::answer("First.\n\nSecond.").lines(40));
-        assert_eq!(squash(&rows), ["", "First.", "", "Second."]);
+        let mut rows = view.take_committed()[0].rows(40);
+        rows.extend(view.live_rows(40, usize::MAX));
+        assert_eq!(rows, Item::answer("First.\n\nSecond.").rows(40));
+        assert_eq!(squash(&rows), ["", "rho First.", "", "Second."]);
     }
 
     #[test]
@@ -3096,7 +3076,7 @@ mod tests {
         let rows = |view: &mut View| {
             view.take_committed()
                 .into_iter()
-                .flat_map(|item| item.lines(40))
+                .flat_map(|item| item.rows(40))
                 .collect::<Vec<_>>()
         };
 
@@ -3105,7 +3085,14 @@ mod tests {
         let replayed = rows(&mut replay);
         assert_eq!(
             squash(&replayed),
-            ["", "rho Looking.", "", "rho Still looking.", "", "Done."]
+            [
+                "",
+                "rho Looking.",
+                "",
+                "rho Still looking.",
+                "",
+                "rho Done."
+            ]
         );
 
         let mut streamed = View::new();
@@ -3152,7 +3139,7 @@ mod tests {
         delta(&mut view, "First thought.\nSecond", true);
         delta(&mut view, " thought.\nThird", true);
         assert!(view.take_committed().is_empty());
-        assert_eq!(view.live_lines(40, 10).len(), 4);
+        assert_eq!(view.live_rows(40, 10).len(), 4);
         // Once the answer starts it goes to the scrollback whole; the answer goes in paragraph by paragraph, not
         // inside a code block.
         delta(&mut view, "One.\n\n```\na\n\nb\n", false);
@@ -3194,7 +3181,7 @@ mod tests {
                 opens: false
             }]
         );
-        assert!(view.live_lines(40, 10).is_empty());
+        assert!(view.live_rows(40, 10).is_empty());
         // Reasoning that ends in a tool call, with no answer, collapses as well.
         delta(&mut view, "Look at the file.", true);
         view.apply(&Event::MessageAppended {
@@ -3209,7 +3196,7 @@ mod tests {
     }
 
     #[test]
-    fn updates_are_marked_and_dim_and_the_answer_is_not() {
+    fn updates_and_answers_share_a_single_accented_label_per_message() {
         let mut view = View::new();
         let turn = "t".to_owned();
         let start = |view: &mut View, phase| {
@@ -3236,14 +3223,17 @@ mod tests {
         });
         let items = view.take_committed();
         let lines = |item: &Item| squash(&item.lines(40));
-        // The update's first line is led by `rho`, outside any block, in the body colour; the answer is a block.
         assert_eq!(
             lines(&items[0])[1..],
             ["rho Looking.", "", "Still looking."]
         );
-        assert_eq!(items[0].lines(40)[1].spans[1].style.fg, None);
+        for item in &items {
+            let rows = item.rows(40);
+            assert_eq!(rows[1].line.spans[2].style, accent().bg(theme().answer));
+            assert_eq!(rows[1].text.start, 7);
+        }
         assert_eq!(items[1], Item::answer("Done."));
-        assert_eq!(lines(&items[1])[1..], ["Done."]);
+        assert_eq!(lines(&items[1])[1..], ["rho Done."]);
     }
 
     #[test]
@@ -3497,11 +3487,11 @@ mod tests {
             turn: "t".into(),
             text,
         });
-        assert!(view.live_lines(80, 20).is_empty());
+        assert!(view.live_rows(80, 20).is_empty());
         view.verbosity = Verbosity::Verbose;
-        assert_eq!(view.live_lines(80, 20).len(), 13);
+        assert_eq!(view.live_rows(80, 20).len(), 13);
         assert_eq!(
-            squash(&view.live_lines(80, 3)),
+            squash(&view.live_rows(80, 3)),
             ["▎ thought 0s ⠋", "▎ thought 11", "▎ thought 12"]
         );
     }

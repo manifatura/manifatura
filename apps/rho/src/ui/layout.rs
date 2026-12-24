@@ -10,6 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::Completion;
 use super::palette;
+use super::row::Row;
 use super::sidebar::meter;
 use super::theme::{bright, error, info, ok, theme, warn};
 use super::view::{accent, clip, dim, prompt_text_width, tokens, user_message_style};
@@ -633,21 +634,21 @@ impl App {
         view: &super::View,
         width: usize,
         activity: Line<'static>,
-    ) -> Vec<Line<'static>> {
-        let mut lines = view.live_lines(width, usize::MAX);
+    ) -> Vec<Row> {
+        let mut lines = view.live_rows(width, usize::MAX);
         if lines.is_empty() {
-            lines = view.running_lines(width);
+            lines.extend(view.running_lines(width).into_iter().map(Row::from));
         }
         if !activity.spans.is_empty() {
             // A row apart from the reply or the calls above it, as it stands apart from the conversation while
             // thinking.
             if !lines.is_empty() {
-                lines.push(Line::default());
+                lines.push(Row::default());
             }
-            lines.push(activity);
+            lines.push(activity.into());
         }
-        if !lines.is_empty() && !view.continues_answer() {
-            lines.insert(0, Line::default());
+        if !lines.is_empty() && !view.continues_reply() {
+            lines.insert(0, Row::default());
         }
         lines
     }

@@ -3,7 +3,6 @@
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
 use unicode_width::UnicodeWidthStr;
 
 use super::layout::conversation_area;
@@ -489,13 +488,13 @@ impl Transcript {
         self.top = (next < self.bottom).then_some(next);
     }
 
-    fn draw(&mut self, f: &mut Frame, area: Rect, tick: usize, live: Vec<Line<'static>>) {
+    fn draw(&mut self, f: &mut Frame, area: Rect, tick: usize, live: Vec<Row>) {
         if area != self.area {
             self.drag = None;
         }
         self.area = area;
         if self.drag.is_none() {
-            self.live = live.into_iter().map(Row::from).collect();
+            self.live = live;
         }
         let live = &self.live;
         let height = usize::from(area.height);
@@ -627,7 +626,7 @@ mod tests {
         Event as Input, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind,
     };
     use manifatura::{Event, Message};
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{Terminal, backend::TestBackend, text::Line};
 
     #[tokio::test]
     async fn patch_colours_survive_hover_and_keyboard_selection() {
@@ -809,13 +808,13 @@ mod tests {
         let body = conversation_area(area);
         let mut term = Terminal::new(TestBackend::new(60, 15)).unwrap();
         transcript.update(&mut view, body.width.into());
-        let live = vec![Line::raw("界abc"), Line::raw("next")];
+        let live = vec![Line::raw("界abc").into(), Line::raw("next").into()];
         term.draw(|f| transcript.draw(f, area, 0, live.clone()))
             .unwrap();
         let y = area.y + transcript.rows.len() as u16;
         transcript.press(body.x + 1, y + 1);
         transcript.motion(body.x + 1, y);
-        term.draw(|f| transcript.draw(f, area, 0, vec![Line::raw("new output")]))
+        term.draw(|f| transcript.draw(f, area, 0, vec![Line::raw("new output").into()]))
             .unwrap();
         assert!(
             term.backend().buffer()[(body.x + 2, y)]
@@ -873,6 +872,25 @@ mod tests {
     }
 
     #[test]
+    fn live_copy_omits_the_assistant_label_and_wraps() {
+        let mut view = View::new();
+        let text = "One long reply still being written.";
+        view.apply(&Event::TextDelta {
+            turn: "t".into(),
+            text: text.into(),
+        });
+        let (mut transcript, mut term, area) = drawn(vec![], 26, 10);
+        let live = App::transcript_preview(&view, area.width.into(), Line::default());
+        let last = live.len() as u16 - 1;
+        assert!(last > 1);
+        term.draw(|f| transcript.draw(f, f.area(), 0, live))
+            .unwrap();
+        transcript.press(area.x, 1);
+        transcript.motion(area.right() - 1, last);
+        assert_eq!(transcript.release(area.right() - 1, last).unwrap().0, text);
+    }
+
+    #[test]
     fn a_drag_over_an_answer_copies_its_text_as_written_and_not_its_edge() {
         let answer = "I'm rho, a coding agent working in your terminal. I can read and change code, \
                       run commands and look things up.\n\nWhat changes anything waits for your approval.";
@@ -892,7 +910,7 @@ mod tests {
                 .contains(Modifier::REVERSED)
         );
         assert!(
-            buffer[(body.x + 2, first)]
+            buffer[(body.x + 7, first)]
                 .modifier
                 .contains(Modifier::REVERSED)
         );
@@ -1348,7 +1366,7 @@ mod tests {
                 "• Explored 1 search",
                 "└ Search needle 1 match",
                 "",
-                "Done."
+                "rho Done."
             ]
         );
         let theme = crate::ui::theme::theme();
@@ -1523,7 +1541,7 @@ mod tests {
             .iter()
             .map(|row| row.to_string().trim_end().to_owned())
             .collect();
-        assert_eq!(text, ["", "  other conversation"]);
+        assert_eq!(text, ["", "  rho  other conversation"]);
     }
 
     #[test]

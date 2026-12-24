@@ -275,9 +275,8 @@ right.
 
 Consecutive reads, searches, finds and supported MCP lookups share one exploration block. In normal mode it
 shows the five latest actions, combining adjacent reads on one row. Open the block to see earlier actions and
-their output. Updates while rho works are a line led by `rho`, and the answer
-is a block of its own. Answers wrap to the available transcript width. The composer band spans the editor pane,
-with its text aligned to the answer. A turn keeps one plan block, brought up to date as the plan moves on; when
+their output. Updates and answers each start with a bold `rho` label. Wrapped lines and later paragraphs
+align with the first word. Copying the message omits the label. The composer band spans the editor pane. A turn keeps one plan block, brought up to date as the plan moves on; when
 the turn finishes, a step still in progress is ticked. Secondary text is grey, never the terminal's faint mode. There is no header: the sandbox and the session are in
 `/status`, and rho only says at the start when it runs without a sandbox. The footer shows the model in bright, then
 effort, a context meter that turns yellow at 80% and red at 95%, what the session has spent and the folder, and on the
