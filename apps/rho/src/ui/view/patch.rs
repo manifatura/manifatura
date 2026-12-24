@@ -166,7 +166,7 @@ impl FileEdit {
             )
     }
 
-    pub(super) fn block(&self, width: usize, theme: Theme, failed: bool) -> Block {
+    pub(super) fn block(&self, width: usize, theme: Theme, failed: bool, collapsed: bool) -> Block {
         let file = &self.0;
         let inner = block::inner(width);
         let inset = 2;
@@ -192,6 +192,19 @@ impl FileEdit {
         for line in file.hunks.iter().flat_map(|h| &h.lines) {
             added += usize::from(line.starts_with('+'));
             removed += usize::from(line.starts_with('-'));
+        }
+        let verb = if failed { "Attempted" } else { "Edited" };
+        let head = Block::new(
+            verb,
+            theme.dim.unwrap_or(theme.text),
+            vec![Span::raw(label)],
+        )
+        .activity(verb)
+        .status(if failed { Status::Failed } else { Status::Done })
+        .fill(theme.answer)
+        .facts(format!("+{added} −{removed}"));
+        if collapsed {
+            return head;
         }
         let mut body = Vec::new();
         for hunk in &file.hunks {
@@ -257,17 +270,7 @@ impl FileEdit {
                 }
             }
         }
-        let verb = if failed { "Attempted" } else { "Edited" };
-        Block::new(
-            verb,
-            theme.dim.unwrap_or(theme.text),
-            vec![Span::raw(label)],
-        )
-        .activity(verb)
-        .status(if failed { Status::Failed } else { Status::Done })
-        .fill(theme.answer)
-        .facts(format!("+{added} −{removed}"))
-        .body(body)
+        head.body(body)
     }
 }
 
@@ -328,7 +331,7 @@ mod tests {
                 .unwrap();
             for width in [80u16, 160] {
                 let rows = files[0]
-                    .block(width.into(), theme, false)
+                    .block(width.into(), theme, false, false)
                     .lines(width.into());
                 let area = Rect::new(0, 0, width, rows.len() as u16);
                 let mut buffer = Buffer::empty(area);

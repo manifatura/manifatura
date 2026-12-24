@@ -260,10 +260,18 @@ impl ToolOutput {
             out.extend(folded());
         }
         for file in files {
-            if !out.is_empty() {
+            let collapsed = self.verbosity == Verbosity::Normal && !self.is_error;
+            if !collapsed && !out.is_empty() {
                 out.push(Row::default());
             }
-            out.extend(file.block(width, theme(), self.is_error).rows(width));
+            let block = file.block(width, theme(), self.is_error, collapsed);
+            out.extend(
+                Fold {
+                    shown: block.rows(width),
+                    more: usize::from(collapsed),
+                }
+                .rows(),
+            );
         }
         out
     }
@@ -333,10 +341,6 @@ impl ToolOutput {
                     for line in tail {
                         body.push(Line::styled(clip(&line, inner), text()));
                     }
-                } else if self.quiet_command()
-                    && let Some(last) = exec_tail(&self.output).last()
-                {
-                    body.push(Line::styled(clip(last, inner), dim()));
                 }
                 more = self.full(inner).len().saturating_sub(body.len());
             }
@@ -602,32 +606,22 @@ fn explored(
     let lines_of = |c: &ToolOutput| c.output.lines().filter(|l| !l.trim().is_empty()).count();
 
     let mut body = Vec::new();
-    // Count action rows after coalescing adjacent reads, not individual files.
-    const RECENT: usize = 5;
     let details = verbose || expanded;
     let runs =
         calls.chunk_by(|a, b| a.name == "read" && b.name == "read" && a.missed() == b.missed());
-    let hidden = if details {
-        0
-    } else {
-        runs.clone().count().saturating_sub(RECENT)
-    };
-    if hidden > 0 {
-        body.push(Line::styled(
-            clip(&format!("⋯ {hidden} earlier"), inner),
-            dim(),
-        ));
-    }
     let mut read = BTreeSet::new();
     let mut missing = BTreeSet::new();
     let (mut finds, mut searches) = (0, 0);
     let mut servers = BTreeSet::new();
     let mut lookups = 0;
-    for run in runs.skip(hidden) {
+    for run in runs {
         let first = &run[0];
         if let Some((server, _)) = mcp_name(&first.name) {
             servers.insert(server);
             lookups += 1;
+            if compact && !expanded {
+                continue;
+            }
             let label = format!("{server} · {}", mcp_label(&first.name));
             let mut row = vec![Span::styled(label, dim())];
             if !first.summary.is_empty() {
@@ -645,28 +639,16 @@ fn explored(
             "glob" => finds += 1,
             _ => searches += 1,
         }
+        if compact && !expanded {
+            continue;
+        }
         let mut paths: Vec<&str> = Vec::new();
         for call in run {
             if !paths.contains(&call.summary.as_str()) {
                 paths.push(&call.summary);
             }
         }
-        // Adjacent reads usually need only a filename. Keep the full paths for
-        // ambiguous names and for the expanded view.
-        if compact && !details && first.name == "read" {
-            let mut names = BTreeSet::new();
-            let short: Vec<_> = paths
-                .iter()
-                .map(|path| path.rsplit('/').next().unwrap_or(path))
-                .collect();
-            if short
-                .iter()
-                .all(|name| !name.is_empty() && names.insert(*name))
-            {
-                paths = short;
-            }
-        }
-        if compact && first.name != "read" && (expanded || inner < 32) {
+        if compact && first.name != "read" {
             let mut spans = vec![label(&first.name), Span::raw("  ")];
             spans.extend(pattern_spans(&first.summary, &first.scope, pattern_style));
             if expanded {
@@ -741,7 +723,7 @@ fn explored(
     if !missing.is_empty() {
         facts.push(format!("{} not found", missing.len()));
     }
-    let only_mcp = lookups > 0 && calls.iter().all(|call| mcp_name(&call.name).is_some());
+    let only_mcp = lookups > 0 && lookups == calls.len();
     if lookups > 0 {
         facts.push(if only_mcp {
             counted(lookups, "call", "calls")
@@ -760,10 +742,10 @@ fn explored(
         .into_iter()
         .collect();
     let block = Block::new(word, theme.text, target)
-        .facts(if details {
-            facts.join(" · ")
+        .facts(if compact && !expanded {
+            facts.join(", ")
         } else {
-            String::new()
+            facts.join(" · ")
         })
         .status(status)
         .body(body);
@@ -2601,7 +2583,7 @@ mod tests {
     }
 
     #[test]
-    fn a_patch_shows_its_files_and_changed_lines() {
+    fn a_patch_summarizes_each_file() {
         let patch = "*** Begin Patch\n*** Update File: src/a.rs\n@@ fn a\n-    old();\n+    new();\n*** Add File: b.md\n+# B\n*** End Patch";
         let lines = finished(
             "apply_patch",
@@ -2610,17 +2592,7 @@ mod tests {
         );
         assert_eq!(
             lines,
-            [
-                "",
-                "◦ Edited src/a.rs +1 −1",
-                "",
-                "- old();",
-                "+ new();",
-                "",
-                "◦ Edited b.md +1 −0",
-                "",
-                "+ # B",
-            ]
+            ["", "◦ Edited src/a.rs +1 −1", "◦ Edited b.md +1 −0",]
         );
     }
 
@@ -2829,8 +2801,14 @@ mod tests {
             sent: crate::ui::tool_result(output, is_error),
             duration_ms: 0,
         });
-        let live = squash(&view.take_committed()[0].lines(80));
-        assert_eq!(live.iter().any(|row| row == "42 preserved"), !is_error);
+        let item = view.take_committed().remove(0);
+        let live = squash(&item.lines(80));
+        assert_eq!(
+            squash(&item.open_lines(80))
+                .iter()
+                .any(|row| row == "42 preserved"),
+            !is_error
+        );
         let expected_changes = if is_error {
             BTreeMap::new()
         } else {
@@ -2879,7 +2857,7 @@ mod tests {
     }
 
     #[test]
-    fn patch_cards_show_all_hunks_in_both_modes() {
+    fn opening_a_patch_shows_all_hunks_as_in_verbose_mode() {
         let patch = "*** Update File: a\n-古\n+new\n+extra\n context\n-old\n@@\n+one\n+two\n+three\n*** Add File: b\n+last";
         let tool = ToolOutput {
             name: "apply_patch".into(),
@@ -2887,7 +2865,9 @@ mod tests {
             verbosity: Verbosity::Normal,
             ..Default::default()
         };
-        let rows = tool.lines(159);
+        let item = Item::Tool(Arc::new(tool.clone()));
+        assert!(item.rows(159)[1].fold);
+        let rows = item.open_lines(159)[1..].to_vec();
         assert_eq!(
             squash(&rows),
             [
@@ -2908,7 +2888,7 @@ mod tests {
             ]
         );
         assert_eq!(rows[2].width(), 159);
-        let narrow = tool.lines(158);
+        let narrow = item.open_lines(158)[1..].to_vec();
         let verbose = ToolOutput {
             verbosity: Verbosity::Verbose,
             ..tool
@@ -3046,10 +3026,7 @@ mod tests {
             Item::Notice(Level::Error, "error: model call failed: boom".into())
         );
         assert!(!view.is_busy());
-        assert_eq!(
-            squash(&items[1].lines(60)),
-            ["", "◦ Explored", "Search fn main"]
-        );
+        assert_eq!(squash(&items[1].lines(60)), ["", "◦ Explored 1 search"]);
         assert_eq!(
             squash(&items[1].open_lines(60)),
             [
@@ -3376,10 +3353,7 @@ mod tests {
             assert!(squash(&lines)[1].starts_with("◦ Looked up"));
         }
         let collapsed = squash(&items[0].lines(100)).join("\n");
-        assert!(collapsed.contains("Looked up") && !collapsed.contains("2 calls"));
-        assert!(collapsed.contains("slack") && collapsed.contains("KnowledgeBase"));
-        assert!(collapsed.contains("slack · Search Push, release"));
-        assert!(collapsed.contains("KnowledgeBase · Search knowledge December release"));
+        assert_eq!(collapsed.trim(), "◦ Looked up 2 calls");
         let expanded = squash(&items[0].open_lines(100)).join("\n");
         assert!(expanded.contains("slack · Search Push, release"));
         assert!(expanded.contains("KnowledgeBase · Search knowledge December release"));
@@ -3451,7 +3425,7 @@ mod tests {
     }
 
     #[test]
-    fn exploration_keeps_recent_actions_and_opens_in_order() {
+    fn exploration_counts_all_actions_and_opens_in_order() {
         let call = |name: &str, summary: &str| {
             Arc::new(ToolOutput {
                 name: name.into(),
@@ -3471,9 +3445,7 @@ mod tests {
             call("grep", "last"),
         ]);
         let rows = squash(&group.lines(80));
-        assert_eq!(rows[2], "⋯ 1 earlier");
-        assert_eq!(rows[4], "Read a.rs · b.rs");
-        assert!(rows.last().unwrap().contains("last"));
+        assert_eq!(rows, ["", "◦ Explored 3 files, 1 find, 3 searches"]);
         let opened = squash(&group.open_lines(80));
         assert!(opened[2].contains("*.rs"));
         assert_eq!(opened.iter().filter(|r| *r == "result").count(), 8);
@@ -3647,9 +3619,9 @@ mod tests {
                 .flat_map(|item| squash(&item.lines(80)))
                 .collect::<Vec<_>>()
         };
-        // Normal: a block for each call; a successful command previews its final output line.
+        // Normal: a block for each call; successful command output stays behind Enter.
         let normal = shown(Verbosity::Normal);
-        assert!(normal.iter().any(|l| l == "test result: ok"), "{normal:?}");
+        assert!(!normal.iter().any(|l| l == "test result: ok"), "{normal:?}");
         assert!(normal.iter().any(|l| l == "◦ Ran cargo test"), "{normal:?}");
         assert!(!normal.iter().any(|l| l.contains("worked")), "{normal:?}");
         assert_eq!(

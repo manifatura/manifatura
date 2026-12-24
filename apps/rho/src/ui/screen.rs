@@ -1139,7 +1139,7 @@ mod tests {
             if i < 4 {
                 assert_eq!(position, original);
             } else {
-                assert_eq!(position + 3, original); // separator, summary and filenames
+                assert_eq!(position + 2, original); // separator and summary
             }
         }
         assert_eq!(term.backend().to_string().matches("Explored").count(), 1);
@@ -1429,19 +1429,15 @@ mod tests {
             [
                 "",
                 "◦ Ran one",
-                "log",
                 "",
                 "◦ Ran two",
-                "log",
                 "",
                 "✗ Ran three exit 1",
                 "log",
                 "",
                 "◦ Ran four",
-                "log",
                 "",
-                "◦ Explored",
-                "Search needle",
+                "◦ Explored 1 search",
                 "",
                 &"─".repeat(77),
                 "",
@@ -1449,14 +1445,21 @@ mod tests {
             ]
         );
         let theme = crate::ui::theme::theme();
-        let preview = &transcript.rows[2];
+        assert!(transcript.rows[1].fold);
+        assert!(
+            transcript.items[0]
+                .open_lines(80)
+                .iter()
+                .any(|line| line.to_string().contains("log"))
+        );
+        let preview = &transcript.rows[6];
         assert_eq!(row::copy([(preview, preview.text.clone())]), "log");
-        assert_eq!(transcript.rows[7].line.spans[0].style.fg, Some(theme.error));
-        assert_eq!(transcript.rows[8].line.spans[2].style.fg, Some(theme.text));
+        assert_eq!(transcript.rows[5].line.spans[0].style.fg, Some(theme.error));
+        assert_eq!(transcript.rows[6].line.spans[2].style.fg, Some(theme.text));
         transcript.selected = Some(1);
         transcript.redraw(1);
         assert_eq!(
-            transcript.rows[4].line.spans[0].style.bg,
+            transcript.rows[3].line.spans[0].style.bg,
             Some(theme.select)
         );
     }
