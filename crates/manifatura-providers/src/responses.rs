@@ -520,12 +520,12 @@ fn responses_media_part(media_type: &str, source: &MediaSource) -> Result<Value,
     ))
 }
 
-/// The kind of a failure the API reports by code.
 /// A message item's `phase`, when it has one this crate knows.
 fn phase_of(v: &Value) -> Option<Phase> {
     serde_json::from_value(v.clone()).ok()
 }
 
+/// The kind of a failure the API reports by code.
 fn kind_of(code: &str) -> ErrorKind {
     match code {
         "context_length_exceeded" => ErrorKind::ContextOverflow,
@@ -535,7 +535,9 @@ fn kind_of(code: &str) -> ErrorKind {
         "subscription_sharing_invalid_user"
         | "subscription_sharing_user_not_eligible"
         | "subscription_sharing_route_not_supported" => ErrorKind::Auth,
-        "subscription_sharing_usage_unavailable" | "server_error" => ErrorKind::Server,
+        "subscription_sharing_usage_unavailable" | "server_error" | "server_is_overloaded" => {
+            ErrorKind::Server
+        }
         "subscription_sharing_unsupported_capability" | "invalid_request_error" => {
             ErrorKind::InvalidRequest
         }
@@ -1076,5 +1078,6 @@ mod tests {
             kind_of("subscription_sharing_invalid_user"),
             ErrorKind::Auth
         );
+        assert_eq!(kind_of("server_is_overloaded"), ErrorKind::Server);
     }
 }

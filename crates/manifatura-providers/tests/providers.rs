@@ -859,6 +859,37 @@ mod responses {
             other => panic!("{other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn overloaded_mid_stream_is_a_server_error() {
+        // Retried by `kit::retry`, as Anthropic's `overloaded_error` is; both shapes the API
+        // sends it in.
+        let d = |v: Value| format!("data: {v}\n\n");
+        let overloaded = json!({"code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."});
+        for failure in [
+            json!({"type":"response.failed","response":{"error": overloaded}}),
+            json!({"type":"error","error": overloaded}),
+        ] {
+            let chunks = vec![
+                d(json!({"type":"response.output_text.delta","delta":"Hi"})),
+                d(failure),
+            ];
+            let (_mock, url) = Mock::start(vec![sse(chunks)]).await;
+            let p = Responses::new(format!("{url}/v1")).key("k");
+            let (_, r) = collect(&p, request()).await;
+            match r.stop {
+                StopReason::Error(e) => {
+                    assert_eq!(e.kind, ErrorKind::Server);
+                    assert!(
+                        e.message.starts_with("server_is_overloaded: "),
+                        "{}",
+                        e.message
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
 }
 
 #[test]
