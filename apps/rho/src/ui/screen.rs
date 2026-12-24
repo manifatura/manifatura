@@ -1219,7 +1219,7 @@ mod tests {
         assert_eq!(transcript.visible.len(), 3);
         assert_eq!(transcript.visible[1], Row::default());
         for (row, cmd) in transcript.visible.iter().step_by(2).zip(["two", "three"]) {
-            assert!(row.to_string().starts_with(&format!("• Running  {cmd}")));
+            assert!(row.to_string().starts_with(&format!("  ● Running {cmd}")));
         }
     }
 
@@ -1253,7 +1253,7 @@ mod tests {
         assert!(
             transcript.rows[next + 1]
                 .to_string()
-                .contains("Running  two")
+                .contains("Running two")
         );
     }
 
@@ -1270,11 +1270,14 @@ mod tests {
         transcript.update(&mut view, 60);
         assert!(view.running_label().is_none());
         let mut term = Terminal::new(TestBackend::new(64, 8)).unwrap();
-        for (tick, dot) in [(0, "◦"), (4, "•")] {
+        for (tick, dot) in [(0, "•"), (4, "●")] {
             term.draw(|f| transcript.draw(f, f.area(), tick, vec![]))
                 .unwrap();
             let line = transcript.visible[1].to_string();
-            assert!(line.starts_with(&format!("{dot} Running  check")), "{line}");
+            assert!(
+                line.starts_with(&format!("  {dot} Running check")),
+                "{line}"
+            );
         }
         view.apply(&Event::ActionResult {
             turn: "t".into(),
@@ -1350,7 +1353,10 @@ mod tests {
             .iter()
             .map(|row| row.to_string().trim_end().to_owned())
             .collect();
-        assert_eq!(lines[2..5], ["▎ start", "▎ checking", "▎ build failed"]);
+        assert_eq!(
+            lines[2..5],
+            ["    start", "    checking", "    build failed"]
+        );
     }
 
     #[test]
@@ -1409,20 +1415,20 @@ mod tests {
             text,
             [
                 "",
-                "• Ran one",
-                "└ log",
+                "◦ Ran one",
+                "log",
                 "",
-                "• Ran two",
-                "└ log",
+                "◦ Ran two",
+                "log",
                 "",
-                "▎ run three exit 1 ✗",
-                "▎ log",
+                "✗ Ran three exit 1",
+                "log",
                 "",
-                "• Ran four",
-                "└ log",
+                "◦ Ran four",
+                "log",
                 "",
-                "• Explored 1 search",
-                "└ Search needle 1 match",
+                "◦ Explored",
+                "Search needle",
                 "",
                 "ρ Done."
             ]

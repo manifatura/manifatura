@@ -255,7 +255,6 @@ impl ToolOutput {
     /// The call as a block: what it did on its first row, what came of it under; and how many rows of what came
     /// of it the block leaves out, which opening it shows.
     fn block(&self, width: usize) -> (Block, usize) {
-        let inner = block::inner(width);
         let word = kind(&self.name, self.subagent);
         let (facts, failed) = self.facts();
         let status = match (
@@ -267,6 +266,7 @@ impl ToolOutput {
             (false, false) => Status::Done,
         };
         let verbose = self.verbosity == Verbosity::Verbose;
+        let inner = block::inner(width) - if verbose { 0 } else { block::INSET };
         let mut body = Vec::new();
         let mut more = 0;
         match self.name.as_str() {
@@ -320,7 +320,7 @@ impl ToolOutput {
                 } else if self.quiet_command()
                     && let Some(last) = exec_tail(&self.output).last()
                 {
-                    body.push(Line::styled(clip(last, inner - 2), dim()));
+                    body.push(Line::styled(clip(last, inner), dim()));
                 }
                 more = self.full(inner).len().saturating_sub(body.len());
             }
@@ -336,22 +336,17 @@ impl ToolOutput {
             .facts(facts)
             .status(status)
             .body(body);
-        let block = if !verbose && self.name == "exec_command" && status == Status::Running {
-            block.quiet().activity("Running")
+        let block = if !verbose {
+            let verb = match self.name.as_str() {
+                "exec_command" if status == Status::Running => "Running",
+                "exec_command" => "Ran",
+                "write_stdin" => "Input",
+                "update_plan" => "Plan",
+                _ => word,
+            };
+            block.quiet().activity(verb)
         } else if self.quiet_command() {
-            let block = block.quiet();
-            if verbose {
-                block
-            } else {
-                let verb = if self.name == "exec_command" {
-                    "Ran"
-                } else {
-                    "Input"
-                };
-                block.activity(verb).connected()
-            }
-        } else if !verbose && status == Status::Done {
-            block.quiet().activity(word)
+            block.quiet()
         } else {
             block
         };
@@ -537,9 +532,9 @@ fn look_row(
     facts: &str,
     inner: usize,
 ) -> Line<'static> {
-    const LABEL: usize = 7;
+    const LABEL: usize = 8;
     // Preserve the target when the result count would crowd it out.
-    let (facts, room) = if inner >= LABEL + facts.width() + 10 {
+    let (facts, room) = if !facts.is_empty() && inner >= LABEL + facts.width() + 10 {
         (facts, inner - LABEL - facts.width() - 2)
     } else {
         ("", inner.saturating_sub(LABEL))
@@ -594,14 +589,25 @@ fn explored(
     // Count action rows after coalescing adjacent reads, not individual files.
     const RECENT: usize = 5;
     let details = verbose || expanded;
+    let runs =
+        calls.chunk_by(|a, b| a.name == "read" && b.name == "read" && a.missed() == b.missed());
+    let hidden = if details {
+        0
+    } else {
+        runs.clone().count().saturating_sub(RECENT)
+    };
+    if hidden > 0 {
+        body.push(Line::styled(
+            clip(&format!("⋯ {hidden} earlier"), inner),
+            dim(),
+        ));
+    }
     let mut read = BTreeSet::new();
     let mut missing = BTreeSet::new();
     let (mut finds, mut searches) = (0, 0);
     let mut servers = BTreeSet::new();
     let mut lookups = 0;
-    for run in
-        calls.chunk_by(|a, b| a.name == "read" && b.name == "read" && a.missed() == b.missed())
-    {
+    for run in runs.skip(hidden) {
         let first = &run[0];
         if let Some((server, _)) = mcp_name(&first.name) {
             servers.insert(server);
@@ -629,30 +635,66 @@ fn explored(
                 paths.push(&call.summary);
             }
         }
-        let row = if first.missed() {
-            look_row(
-                Span::styled("read", dim()),
-                |room| path_list(&paths, true, room),
-                "not found",
-                inner,
-            )
-        } else if first.name == "read" {
-            let total: usize = run.iter().map(|c| lines_of(c)).sum();
-            look_row(
-                label("read"),
-                |room| path_list(&paths, false, room),
-                &count("read", total),
-                inner,
-            )
+        // Adjacent reads usually need only a filename. Keep the full paths for
+        // ambiguous names and for the expanded view.
+        if compact && !details && first.name == "read" {
+            let mut names = BTreeSet::new();
+            let short: Vec<_> = paths
+                .iter()
+                .map(|path| path.rsplit('/').next().unwrap_or(path))
+                .collect();
+            if short
+                .iter()
+                .all(|name| !name.is_empty() && names.insert(*name))
+            {
+                paths = short;
+            }
+        }
+        if compact && first.name != "read" && (expanded || inner < 32) {
+            let mut spans = vec![label(&first.name), Span::raw("  ")];
+            spans.extend(pattern_spans(&first.summary, &first.scope, pattern_style));
+            if expanded {
+                spans.push(Span::styled(
+                    format!("  {}", count(&first.name, lines_of(first))),
+                    dim(),
+                ));
+            }
+            body.extend(super::text::wrap(spans, inner, "  "));
         } else {
-            look_row(
-                label(&first.name),
-                |_| pattern_spans(&first.summary, &first.scope, pattern_style),
-                &count(&first.name, lines_of(first)),
-                inner,
-            )
-        };
-        body.push(row);
+            let row = if first.missed() {
+                look_row(
+                    Span::styled("read", dim()),
+                    |room| path_list(&paths, true, room),
+                    "not found",
+                    inner,
+                )
+            } else if first.name == "read" {
+                let facts = if details {
+                    count("read", run.iter().map(|c| lines_of(c)).sum())
+                } else {
+                    String::new()
+                };
+                look_row(
+                    label("read"),
+                    |room| path_list(&paths, false, room),
+                    &facts,
+                    inner,
+                )
+            } else {
+                let facts = if details {
+                    count(&first.name, lines_of(first))
+                } else {
+                    String::new()
+                };
+                look_row(
+                    label(&first.name),
+                    |_| pattern_spans(&first.summary, &first.scope, pattern_style),
+                    &facts,
+                    inner,
+                )
+            };
+            body.push(row);
+        }
         if details && !first.missed() {
             for call in run {
                 if run.len() > 1 {
@@ -661,14 +703,6 @@ fn explored(
                 body.extend(call.full(inner));
             }
         }
-    }
-    if !details && body.len() > RECENT {
-        let hidden = body.len() - RECENT;
-        body.drain(..hidden);
-        body.insert(
-            0,
-            Line::styled(clip(&format!("⋯ {hidden} earlier"), inner), dim()),
-        );
     }
     for call in running {
         let target = match call.card.name.as_str() {
@@ -705,17 +739,21 @@ fn explored(
         false => ("explored", Status::Done),
     };
     let servers = servers.into_iter().collect::<Vec<_>>().join(", ");
-    let target = (!servers.is_empty())
+    let target = (details && !servers.is_empty())
         .then(|| Span::raw(servers))
         .into_iter()
         .collect();
     let block = Block::new(word, theme.text, target)
-        .facts(facts.join(" · "))
+        .facts(if details {
+            facts.join(" · ")
+        } else {
+            String::new()
+        })
         .status(status)
         .body(body);
     let block = if compact {
         let verb = if only_mcp { "Looked up" } else { "Explored" };
-        block.quiet().activity(verb).connected()
+        block.quiet().activity(verb)
     } else if status == Status::Done {
         block.quiet()
     } else {
@@ -823,7 +861,7 @@ impl Item {
         tool.command_started?;
         let mut head = tool.block(width).0.lines(width).into_iter().next()?;
         if tool.verbosity == Verbosity::Normal {
-            head.spans[0].content = block::pulse(tick).into();
+            head.spans[0].content = format!("  {}", block::pulse(tick)).into();
         }
         Some(head)
     }
@@ -2408,7 +2446,7 @@ mod tests {
         let items = view.take_committed();
         let lines = squash(&items[0].lines(60));
         assert!(
-            lines[1].starts_with("• explore where main is 2 calls · ") && lines[1].ends_with('s'),
+            lines[1].starts_with("◦ explore where main is 2 calls · ") && lines[1].ends_with('s'),
             "{lines:?}"
         );
         assert_eq!(lines[2..], ["main is in src/main.rs:1"]);
@@ -2441,20 +2479,20 @@ mod tests {
         let report =
             "Chunk ID: a\nWall time: 0.1 seconds\nProcess exited with code 2\nOutput:\nerror: no\n";
         let lines = finished("exec_command", json!({"cmd": "cargo test"}), report);
-        assert_eq!(lines, ["", "▎ run cargo test exit 2 ✗", "▎ error: no"]);
+        assert_eq!(lines, ["", "✗ Ran cargo test exit 2", "error: no"]);
         let report = "Chunk ID: a\nWall time: 10 seconds\nProcess running with session ID 3\nOutput:\nready\n";
         let input = json!({"cmd": "npm run dev", "sandbox_permissions": "require_escalated"});
         let lines = finished("exec_command", input, report);
         assert_eq!(
             lines[1..],
-            ["◦ Running npm run dev (outside the sandbox) task 3 · background · 0s"]
+            ["• Running npm run dev (outside the sandbox) task 3 · background · 0s"]
         );
         let lines = finished(
             "write_stdin",
             json!({"session_id": 3, "chars": "\u{3}"}),
             "Process exited with code 130\nOutput:\n",
         );
-        assert_eq!(lines[1], "▎ input interrupt 3 exit 130 ✗");
+        assert_eq!(lines[1], "✗ Input interrupt 3 exit 130");
     }
 
     #[test]
@@ -2464,11 +2502,11 @@ mod tests {
             json!({"query": "ratatui"}),
             "first\n[image image/png]\nsecond",
         );
-        assert_eq!(lines, ["", "• exa web_search ratatui 2 lines · 1 image"]);
+        assert_eq!(lines, ["", "◦ exa web_search ratatui 2 lines · 1 image"]);
         // Through the catalog it shows as the tool it runs.
         let input = json!({"name": "exa__web_search", "input": {"query": "ratatui"}});
         let lines = finished("run_tool", input, "one result");
-        assert_eq!(lines, ["", "• exa web_search ratatui one result"]);
+        assert_eq!(lines, ["", "◦ exa web_search ratatui one result"]);
     }
 
     #[test]
@@ -2546,12 +2584,12 @@ mod tests {
             lines,
             [
                 "",
-                "• Edited src/a.rs +1 −1",
+                "◦ Edited src/a.rs +1 −1",
                 "▎",
                 "▎ - old();",
                 "▎ + new();",
                 "",
-                "• Edited b.md +1 −0",
+                "◦ Edited b.md +1 −0",
                 "▎",
                 "▎ + # B",
             ]
@@ -2825,7 +2863,7 @@ mod tests {
         assert_eq!(
             squash(&rows),
             [
-                "• Edited a +5 −2",
+                "◦ Edited a +5 −2",
                 "▎",
                 "▎ - 古 + new",
                 "▎ + extra",
@@ -2836,7 +2874,7 @@ mod tests {
                 "▎ + two",
                 "▎ + three",
                 "",
-                "• Edited b +1 −0",
+                "◦ Edited b +1 −0",
                 "▎",
                 "▎ + last",
             ]
@@ -2876,7 +2914,7 @@ mod tests {
         assert_eq!(
             lines[1..],
             [
-                "• plan 1 of 3 steps",
+                "◦ Plan 1 of 3 steps",
                 "✓ Read the code",
                 "● Fix the bug",
                 "○ Run the tests",
@@ -2916,7 +2954,7 @@ mod tests {
         let last = items.iter().rev().find(|i| i.is_plan()).expect("a plan");
         assert_eq!(
             squash(&last.lines(60))[1..],
-            ["• plan 2 of 2 steps", "✓ Read the code", "✓ Explain it"]
+            ["◦ Plan 2 of 2 steps", "✓ Read the code", "✓ Explain it"]
         );
         assert!(
             view.plan()
@@ -2982,14 +3020,14 @@ mod tests {
         assert!(!view.is_busy());
         assert_eq!(
             squash(&items[1].lines(60)),
-            ["", "• Explored 1 search", "└ Search fn main 2 matches"]
+            ["", "◦ Explored", "Search fn main"]
         );
         assert_eq!(
             squash(&items[1].open_lines(60)),
             [
                 "",
-                "• Explored 1 search",
-                "└ Search fn main 2 matches",
+                "◦ Explored 1 search",
+                "Search fn main 2 matches",
                 "src/main.rs:1: fn main() {",
                 "src/bin.rs:3: fn main() {"
             ]
@@ -3304,7 +3342,7 @@ mod tests {
         };
         assert_eq!(group.len(), 2);
         let collapsed = squash(&items[0].lines(100)).join("\n");
-        assert!(collapsed.contains("Looked up") && collapsed.contains("2 calls"));
+        assert!(collapsed.contains("Looked up") && !collapsed.contains("2 calls"));
         assert!(collapsed.contains("slack") && collapsed.contains("KnowledgeBase"));
         assert!(collapsed.contains("slack · Search Push, release"));
         assert!(collapsed.contains("KnowledgeBase · Search knowledge December release"));
@@ -3399,8 +3437,8 @@ mod tests {
             call("grep", "last"),
         ]);
         let rows = squash(&group.lines(80));
-        assert_eq!(rows[2], "└ ⋯ 1 earlier");
-        assert_eq!(rows[4], "Read a.rs · b.rs 3 lines");
+        assert_eq!(rows[2], "⋯ 1 earlier");
+        assert_eq!(rows[4], "Read a.rs · b.rs");
         assert!(rows.last().unwrap().contains("last"));
         let opened = squash(&group.open_lines(80));
         assert!(opened[2].contains("*.rs"));
@@ -3577,11 +3615,8 @@ mod tests {
         };
         // Normal: a block for each call; a successful command previews its final output line.
         let normal = shown(Verbosity::Normal);
-        assert!(
-            normal.iter().any(|l| l == "└ test result: ok"),
-            "{normal:?}"
-        );
-        assert!(normal.iter().any(|l| l == "• Ran cargo test"), "{normal:?}");
+        assert!(normal.iter().any(|l| l == "test result: ok"), "{normal:?}");
+        assert!(normal.iter().any(|l| l == "◦ Ran cargo test"), "{normal:?}");
         assert!(!normal.iter().any(|l| l.contains("worked")), "{normal:?}");
         assert_eq!(
             normal.iter().filter(|l| l.contains("cargo test")).count(),

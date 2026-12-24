@@ -30,9 +30,9 @@ impl Status {
     }
 }
 
-/// Alternate filled and hollow dots without moving the action label.
+/// Alternate small and large dots without moving the action label.
 pub(super) fn pulse(tick: usize) -> &'static str {
-    if tick % 8 < 4 { "◦" } else { "•" }
+    if tick % 8 < 4 { "•" } else { "●" }
 }
 
 /// One block, before it is laid out at a width.
@@ -103,14 +103,41 @@ impl Block {
         self
     }
 
-    /// Indent detail rows under the action. Keep the connector outside copied text.
-    pub(super) fn connected(mut self) -> Self {
-        for (i, row) in self.body.iter_mut().enumerate() {
-            row.line.style = super::theme::text().patch(row.line.style);
-            let prefix = if i == 0 { "└ " } else { "  " };
-            *row = std::mem::take(row).led(Span::styled(prefix, dim()));
+    /// Normal tools sit one level below the conversation. Leave room for the target
+    /// before adding secondary facts. A failed exit is always worth showing.
+    fn activity_rows(mut self, width: usize) -> Vec<Row> {
+        let room = inner(width).saturating_sub(INSET);
+        if let Some(gap) = self.head.get_mut(1) {
+            gap.content = " ".into();
         }
-        self
+        let used: usize = self.head.iter().map(Span::width).sum();
+        if !self.facts.is_empty()
+            && (self.status == Status::Failed || used + 2 + self.facts.width() <= room)
+        {
+            self.head
+                .push(Span::styled(format!("  {}", self.facts), dim()));
+        }
+        let mut rows = Vec::new();
+        for (i, text) in super::text::wrap_text(self.head, room, "")
+            .into_iter()
+            .enumerate()
+        {
+            let marker = match (i, self.status) {
+                (0, Status::Failed) => Span::styled("  ✗", error()),
+                (0, Status::Running) => Span::styled(format!("  {}", pulse(0)), accent()),
+                (0, _) => Span::styled("  ◦", dim()),
+                _ => Span::raw("   "),
+            };
+            rows.push(Row::marked(marker, self.fill, text, width));
+        }
+        for text in self.body {
+            rows.push(if self.edge.is_some() {
+                Row::edged(self.edge, self.fill, text, width)
+            } else {
+                Row::marked(Span::raw("   "), self.fill, text, width)
+            });
+        }
+        rows
     }
 
     pub(crate) fn body(mut self, body: Vec<Line<'static>>) -> Self {
@@ -131,6 +158,9 @@ impl Block {
 
     /// The block's rows at `width` columns, each with its edge and fill around its text.
     pub(crate) fn rows(self, width: usize) -> Vec<Row> {
+        if self.activity {
+            return self.activity_rows(width);
+        }
         let inner = inner(width);
         let edge = if self.status == Status::Failed {
             Some(theme().error)
@@ -143,9 +173,7 @@ impl Block {
             if !self.facts.is_empty() {
                 right.push(Span::styled(self.facts.clone(), dim()));
             }
-            if !self.activity
-                && let Some(status) = self.status.span()
-            {
+            if let Some(status) = self.status.span() {
                 if !right.is_empty() {
                     right.push(Span::raw("  "));
                 }
@@ -172,17 +200,7 @@ impl Block {
                 head.push(Span::raw(" ".repeat(inner - used - right_width)));
                 head.extend(right);
             }
-            let head = Line::from(head).into();
-            out.push(if self.activity {
-                let marker = if self.status == Status::Running {
-                    Span::styled(pulse(0), accent())
-                } else {
-                    Span::styled("•", dim())
-                };
-                Row::marked(marker, self.fill, head, width)
-            } else {
-                Row::edged(edge, self.fill, head, width)
-            });
+            out.push(Row::edged(edge, self.fill, Line::from(head).into(), width));
         }
         for text in self.body {
             out.push(Row::edged(edge, self.fill, text, width));
