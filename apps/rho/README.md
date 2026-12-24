@@ -252,26 +252,26 @@ it and draws the conversation again:
 
 | Level | Shows |
 | --- | --- |
-| `normal` (default) | grouped exploration, all diff hunks per file, a heading for each command with up to three diagnostic lines on failure, and up to three lines per subagent report |
-| `verbose` | each call with its output, up to 200 lines, a subagent's whole report and every call it made |
+| `normal` (default) | exploration counts, change counts per file, command summaries, up to three diagnostic lines on failure and up to three lines per subagent report |
+| `verbose` | each call with its output, up to 200 lines, all diff hunks, a subagent's whole report and every call it made |
 
-Your messages start with `›` on a shaded row. Rho’s updates and answers start with `ρ`. Wrapped lines and later
-paragraphs align with the first word. Copying the text leaves the markers behind. A blank row separates messages
-and tool blocks. After tool use, a thin line separates the answer from the work that led to it.
+Your message keeps the composer’s `›` marker, full-width background, padding and line wrapping when you send it.
+Rho’s updates and answers start with `ρ`. Wrapped lines and later paragraphs align with the first word.
+Copying the text leaves the markers behind. Extra space separates tool activity from the next reply.
 
-In `normal`, tool activity sits one level deeper than the conversation. A pulsing dot marks a running command,
-a hollow dot marks a completed action and a red `✗` marks a failure. Commands stay in place from start to exit.
-Successful commands preview the last nonblank output line. Waiting for background output updates the original
-command. Typing into it or interrupting it gets a separate entry. Thinking shows only while the model is working.
-In `verbose`, running calls show their details under the transcript.
+In `normal`, consecutive successful actions sit together as indented summaries. A pulsing dot marks a running
+command, a hollow dot marks a completed action and a red `✗` marks a failure. Diagnostics appear below failures.
+Click a summary or select it with Alt-↑↓ and press Enter to expand or collapse it.
 
-Consecutive reads, searches, finds and supported MCP lookups share an exploration block. In `normal`, it shows
-the five latest actions, combining adjacent reads on one row. When filenames would be ambiguous, rho keeps the
-paths. Select the block and press Enter to see earlier actions, paths, counts and output.
+- Consecutive reads, searches, finds and supported MCP lookups share a summary. Expand it for paths, queries
+  and results in order.
+- Commands stay in place from start to exit. Expand a successful command to read its output. Waiting for
+  background output updates the original command. Typing into it or interrupting it gets a separate entry.
+- Each edited file has a heading with its path and change counts. Expand the edit to see every hunk.
 
-Each edited file has a heading with its path and change counts. With at least 156 columns inside the block,
-updates show old and new code side by side, with aligned line numbers and up to three lines of context. Narrower
-blocks use a unified diff. New and deleted files use the full width. Both verbosity levels show every hunk.
+In `verbose`, running calls show their details under the transcript. Diffs open by default. With at least 156
+columns inside the block, updates show old and new code side by side, with aligned line numbers and up to
+three lines of context. Narrower blocks use a unified diff. New and deleted files use the full width.
 Older sessions show the context saved in the patch without guessing line numbers. Use `/theme charcoal` for
 syntax-colored code with muted red and green change bands, or `/theme terminal` to keep your terminal's sixteen colors.
 
