@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
-use manifatura::{Content, HookCx, Hooks, MediaSource, Record, Role, SessionId, hook};
+use manifatura::{Content, Entry, HookCx, Hooks, MediaSource, Record, Role, SessionId, hook};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -154,22 +154,31 @@ pub(crate) fn format_pills(attachments: &[Attachment]) -> String {
         .join(" ")
 }
 
+/// The attachments of each user message on a session's branch, oldest first.
+#[derive(Debug)]
+struct Attached {
+    /// The session's last rewind when this was read: a later one changes the branch.
+    last_branch: Option<String>,
+    messages: Vec<StoredAttachments>,
+}
+
 /// Coordinates media attachments between the caller (`send` / headless `--attach`) and core's
 /// `hook::Input` / `hook::Context` hooks, persisting them in `Record::Custom("rho.media", ...)`.
+///
+/// What an `Input` hook records lands just before its message, so the session itself says which
+/// message each record belongs to: the same text may be sent again with other attachments.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MediaContext {
     /// Attachments queued for the next prompt per session.
     pending: Arc<Mutex<HashMap<SessionId, Vec<Attachment>>>>,
-    /// Active attachments per session, paired with the user prompt text they belong to.
-    attached: Arc<Mutex<HashMap<SessionId, Vec<StoredAttachments>>>>,
+    /// Read from the session once per user message, since reading it parses the whole log.
+    attached: Arc<Mutex<HashMap<SessionId, Arc<Attached>>>>,
 }
 
 impl MediaContext {
-    /// Queues `attachments` for the next user prompt sent on `session`.
+    /// Sets the attachments of the next prompt sent on `session`. Call it for each prompt, also
+    /// without attachments, so those of a prompt a hook blocked don't go with the next one.
     pub(crate) fn queue(&self, session: &SessionId, attachments: Vec<Attachment>) {
-        if attachments.is_empty() {
-            return;
-        }
         self.pending
             .lock()
             .unwrap()
@@ -177,44 +186,18 @@ impl MediaContext {
     }
 
     /// Builds the `Hooks` bundle that persists queued attachments and injects `Content::Media`
-    /// blocks into matching user messages before each model call.
+    /// blocks into their user messages before each model call.
     pub(crate) fn hooks(&self) -> Hooks {
-        let on_start = self.clone();
         let on_input = self.clone();
         let on_ctx = self.clone();
         Hooks::new()
-            .on(move |e: hook::SessionStart, cx: HookCx| {
-                let media = on_start.clone();
-                async move {
-                    if !e.resumed {
-                        return;
-                    }
-                    if let Ok(entries) = cx.entries().await {
-                        let mut list = Vec::new();
-                        for entry in entries {
-                            if let Record::Custom { kind, data } = entry.record
-                                && kind == KIND
-                                && let Ok(stored) =
-                                    serde_json::from_value::<StoredAttachments>(data)
-                            {
-                                list.push(stored);
-                            }
-                        }
-                        if !list.is_empty() {
-                            media
-                                .attached
-                                .lock()
-                                .unwrap()
-                                .insert(cx.session_id().clone(), list);
-                        }
-                    }
-                }
-            })
             .on(move |e: hook::Input, cx: HookCx| {
                 let media = on_input.clone();
                 async move {
-                    let pending = media.pending.lock().unwrap().remove(cx.session_id());
-                    if let Some(attachments) = pending
+                    media.attached.lock().unwrap().remove(cx.session_id());
+                    if e.kind == hook::InputKind::Prompt
+                        && let Some(attachments) =
+                            media.pending.lock().unwrap().remove(cx.session_id())
                         && !attachments.is_empty()
                     {
                         let stored = StoredAttachments {
@@ -222,13 +205,6 @@ impl MediaContext {
                             attachments,
                         };
                         cx.custom(KIND, json!(stored));
-                        media
-                            .attached
-                            .lock()
-                            .unwrap()
-                            .entry(cx.session_id().clone())
-                            .or_default()
-                            .push(stored);
                     }
                     Some(e)
                 }
@@ -236,34 +212,81 @@ impl MediaContext {
             .on(move |mut e: hook::Context, cx: HookCx| {
                 let media = on_ctx.clone();
                 async move {
-                    let list = media.attached.lock().unwrap().get(cx.session_id()).cloned();
-                    if let Some(list) = list {
-                        for msg in &mut e.messages {
-                            if msg.role != Role::User {
-                                continue;
-                            }
-                            if msg
-                                .content
-                                .iter()
-                                .any(|c| matches!(c, Content::Media { .. }))
-                            {
-                                continue;
-                            }
-                            let text = msg.text();
-                            if let Some(found) = list.iter().rev().find(|s| s.text == text) {
-                                for att in &found.attachments {
-                                    msg.content.push(Content::Media {
-                                        media_type: att.media_type.clone(),
-                                        source: att.source.clone(),
-                                    });
-                                }
-                            }
+                    let Some(attached) = media.attached(&cx).await else {
+                        return e;
+                    };
+                    // From the last: a compaction replaces the first messages by its summary.
+                    let users = e.messages.iter_mut().rev().filter(|m| m.role == Role::User);
+                    for (msg, stored) in users.zip(attached.messages.iter().rev()) {
+                        if msg.text() != stored.text {
+                            continue;
+                        }
+                        for att in &stored.attachments {
+                            msg.content.push(Content::Media {
+                                media_type: att.media_type.clone(),
+                                source: att.source.clone(),
+                            });
                         }
                     }
                     e
                 }
             })
     }
+
+    async fn attached(&self, cx: &HookCx) -> Option<Arc<Attached>> {
+        let known = self.attached.lock().unwrap().get(cx.session_id()).cloned();
+        if let Some(known) = known
+            && known.last_branch.as_deref() == cx.last_branch()
+        {
+            return Some(known);
+        }
+        let entries = cx.entries().await.ok()?;
+        let read = Arc::new(Attached {
+            last_branch: cx.last_branch().map(str::to_owned),
+            messages: on_branch(&entries, cx.leaf()),
+        });
+        self.attached
+            .lock()
+            .unwrap()
+            .insert(cx.session_id().clone(), read.clone());
+        Some(read)
+    }
+}
+
+/// Each user message from the first to `leaf`, with the attachments recorded just before it.
+fn on_branch(entries: &[Entry], leaf: Option<&str>) -> Vec<StoredAttachments> {
+    let by_id: HashMap<&str, &Entry> = entries.iter().map(|e| (e.id.as_str(), e)).collect();
+    let mut messages: Vec<StoredAttachments> = Vec::new();
+    // Whether the records reached now are those between the last message found and the one
+    // before it.
+    let mut before_user = false;
+    let mut at = leaf;
+    while let Some(entry) = at.and_then(|id| by_id.get(id)) {
+        match &entry.record {
+            Record::Message { message } if message.role == Role::User => {
+                messages.push(StoredAttachments {
+                    text: message.text(),
+                    attachments: Vec::new(),
+                });
+                before_user = true;
+            }
+            // Notes the `Input` hooks added land between the two.
+            Record::Message { message } if message.role != Role::System => before_user = false,
+            Record::Custom { kind, data } if kind == KIND && before_user => {
+                if let Some(message) = messages.last_mut()
+                    && let Ok(stored) = serde_json::from_value::<StoredAttachments>(data.clone())
+                    && stored.text == message.text
+                {
+                    message.attachments = stored.attachments;
+                }
+                before_user = false;
+            }
+            _ => {}
+        }
+        at = entry.parent_id.as_deref();
+    }
+    messages.reverse();
+    messages
 }
 
 /// Standard RFC 4648 base64 encoder with `=` padding.
@@ -366,5 +389,149 @@ mod tests {
                 source: MediaSource::Url(u)
             } if media_type == "image/png" && u == "https://example.com/shot.png"
         )));
+    }
+
+    fn runtime(p: &ScriptedProvider, store: &Arc<MemoryStore>) -> Runtime {
+        Runtime::builder()
+            .provider(p.clone())
+            .store(store.clone())
+            .model("m")
+            .build()
+    }
+
+    fn shot(name: &str) -> Vec<Attachment> {
+        vec![Attachment {
+            label: "shot.png".into(),
+            media_type: "image/png".into(),
+            source: MediaSource::Url(name.into()),
+        }]
+    }
+
+    /// Sends `text`, with an image unless `image` is empty.
+    async fn send(media: &MediaContext, s: &manifatura::Session, text: &str, image: &str) {
+        let attachments = if image.is_empty() {
+            Vec::new()
+        } else {
+            shot(image)
+        };
+        media.queue(s.id(), attachments);
+        s.prompt(text).await.unwrap().wait().await.unwrap();
+    }
+
+    /// The images of each user message in the last request.
+    fn images(p: &ScriptedProvider) -> Vec<String> {
+        let requests = p.requests();
+        let messages = &requests.last().unwrap().messages;
+        messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| {
+                let urls: Vec<&str> = m
+                    .content
+                    .iter()
+                    .filter_map(|c| match c {
+                        Content::Media {
+                            source: MediaSource::Url(u),
+                            ..
+                        } => Some(u.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                urls.join(",")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_same_text_sent_again_keeps_each_messages_own_attachments() {
+        let store = Arc::new(MemoryStore::new());
+        let p = ScriptedProvider::new()
+            .text("1")
+            .text("2")
+            .text("3")
+            .text("4")
+            .text("5");
+        let media = MediaContext::default();
+        let id = SessionId::from("s");
+        let rt = runtime(&p, &store);
+        let s = rt.session(&Agent::new("x").hooks(media.hooks()), id.clone());
+        send(&media, &s, "look", "").await;
+        send(&media, &s, "look", "a").await;
+        send(&media, &s, "look", "b").await;
+        send(&media, &s, "look", "").await;
+        assert_eq!(images(&p), ["", "a", "b", ""]);
+        // Each request only adds to the one before.
+        for pair in p.requests().windows(2) {
+            assert!(pair[1].messages.starts_with(&pair[0].messages));
+        }
+        drop((s, rt));
+
+        let media = MediaContext::default();
+        let rt = runtime(&p, &store);
+        let s = rt.session(&Agent::new("x").hooks(media.hooks()), id);
+        send(&media, &s, "look", "c").await;
+        assert_eq!(images(&p), ["", "a", "b", "", "c"]);
+    }
+
+    #[tokio::test]
+    async fn attachments_follow_a_rewind_and_a_compaction() {
+        let store = Arc::new(MemoryStore::new());
+        let p = ScriptedProvider::new()
+            .text("1")
+            .text("2")
+            .text("3")
+            .text("4")
+            .text("5");
+        let media = MediaContext::default();
+        let rt = runtime(&p, &store);
+        let s = rt.session(&Agent::new("x").hooks(media.hooks()), SessionId::from("s"));
+        send(&media, &s, "look", "a").await;
+        let first = s.inspect().await.unwrap().leaf;
+        send(&media, &s, "look", "b").await;
+        s.branch(first).await.unwrap();
+        send(&media, &s, "look", "c").await;
+        assert_eq!(images(&p), ["a", "c"]);
+
+        // The summary stands in for all but the latest messages.
+        struct Short;
+        #[manifatura::async_trait]
+        impl manifatura::Compactor for Short {
+            fn keep_recent_tokens(&self, _: u64) -> u64 {
+                0
+            }
+            async fn summarize(
+                &self,
+                _: &manifatura::CompactPlan,
+                _: &manifatura::CompactCx,
+            ) -> Result<String, manifatura::CompactionError> {
+                Ok("summary".into())
+            }
+        }
+        send(&media, &s, "look", "").await;
+        s.compact(Arc::new(Short), None).await.unwrap();
+        send(&media, &s, "look", "d").await;
+        let after = images(&p);
+        assert_eq!(after.first().unwrap(), "");
+        assert_eq!(after.last().unwrap(), "d");
+        assert!(
+            !after.iter().any(|i| i == "a" || i == "b" || i == "c"),
+            "{after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blocked_prompts_attachments_do_not_go_with_the_next() {
+        let store = Arc::new(MemoryStore::new());
+        let p = ScriptedProvider::new().text("1");
+        let media = MediaContext::default();
+        let block = Hooks::new()
+            .on(|e: hook::Input, _: HookCx| async move { (e.text != "blocked").then_some(e) });
+        let rt = runtime(&p, &store);
+        let agent = Agent::new("x").hooks(block).hooks(media.hooks());
+        let s = rt.session(&agent, SessionId::from("s"));
+        media.queue(s.id(), shot("a"));
+        let _ = s.prompt("blocked").await.unwrap().wait().await;
+        send(&media, &s, "look", "").await;
+        assert_eq!(images(&p), [""]);
     }
 }

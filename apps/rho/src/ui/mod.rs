@@ -1557,18 +1557,18 @@ impl App {
                 );
             }
             let pills = crate::agent::media::format_pills(&attachments);
-            ready.media.queue(&ready.id, attachments);
             format!("{shown}\n{pills}")
         };
         self.view.push(Item::User(shown));
         self.name_session(&text);
-        self.prompt(text).await;
+        self.prompt(text, attachments).await;
     }
 
-    /// Starts a turn for `text`, which the transcript already shows.
-    async fn prompt(&mut self, text: String) {
+    /// Starts a turn for `text` and its attachments, which the transcript already shows.
+    async fn prompt(&mut self, text: String, attachments: Vec<crate::agent::media::Attachment>) {
         self.pin().await;
         let Some(ready) = &self.ready else { return };
+        ready.media.queue(&ready.id, attachments);
         match ready.session().prompt(text).await {
             Ok(turn) => {
                 // A message sent after a rewind is where its undo ends.
@@ -1719,7 +1719,7 @@ impl App {
             usage: Default::default(),
         });
         if !aborted {
-            self.prompt(agent_message(&agent, &task, &report.output))
+            self.prompt(agent_message(&agent, &task, &report.output), Vec::new())
                 .await;
         }
     }
@@ -2968,7 +2968,7 @@ mod tests {
         assert!(shown.contains("stopped partway"), "{shown}");
 
         // A message sent after it ends its undo, now and once the session is opened again.
-        app.prompt("next".into()).await;
+        app.prompt("next".into(), Vec::new()).await;
         assert!(app.undo.is_none());
         let session = app.ready.as_ref().unwrap().session();
         let _ = tokio::time::timeout(Duration::from_secs(10), session.history()).await;
@@ -3227,7 +3227,7 @@ mod tests {
             "choosing records nothing"
         );
 
-        app.prompt("hello".into()).await;
+        app.prompt("hello".into(), Vec::new()).await;
         let entries = store.load(&id).await.unwrap();
         assert!(
             entries.iter().any(|e| matches!(

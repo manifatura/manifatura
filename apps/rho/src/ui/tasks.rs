@@ -215,7 +215,7 @@ impl App {
             );
         }
         if self.wakes() {
-            self.prompt(WAKE.into()).await;
+            self.prompt(WAKE.into(), Vec::new()).await;
         }
     }
 
