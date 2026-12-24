@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT"
@@ -30,21 +30,21 @@ keywords = ["agent", "llm", "ai", "tools", "hooks"]
 categories = ["asynchronous", "development-tools"]
 
 [workspace.dependencies]
-manifatura = { version = "0.12.0", path = "crates/manifatura" }
-manifatura-actions = { version = "0.12.0", path = "crates/manifatura-actions" }
-manifatura-core = { version = "0.12.0", path = "crates/manifatura-core" }
-manifatura-durable = { version = "0.12.0", path = "crates/manifatura-durable" }
-manifatura-auth = { version = "0.12.0", path = "crates/manifatura-auth" }
-manifatura-kit = { version = "0.12.0", path = "crates/manifatura-kit" }
-manifatura-mcp = { version = "0.12.0", path = "crates/manifatura-mcp" }
-manifatura-policy = { version = "0.12.0", path = "crates/manifatura-policy" }
-manifatura-providers = { version = "0.12.0", path = "crates/manifatura-providers", default-features = false }
-manifatura-sandbox = { version = "0.12.0", path = "crates/manifatura-sandbox" }
-manifatura-skills = { version = "0.12.0", path = "crates/manifatura-skills" }
-manifatura-snapshots = { version = "0.12.0", path = "crates/manifatura-snapshots" }
-manifatura-store = { version = "0.12.0", path = "crates/manifatura-store" }
-manifatura-testing = { version = "0.12.0", path = "crates/manifatura-testing" }
-manifatura-tools = { version = "0.12.0", path = "crates/manifatura-tools" }
+manifatura = { version = "0.13.0", path = "crates/manifatura" }
+manifatura-actions = { version = "0.13.0", path = "crates/manifatura-actions" }
+manifatura-core = { version = "0.13.0", path = "crates/manifatura-core" }
+manifatura-durable = { version = "0.13.0", path = "crates/manifatura-durable" }
+manifatura-auth = { version = "0.13.0", path = "crates/manifatura-auth" }
+manifatura-kit = { version = "0.13.0", path = "crates/manifatura-kit" }
+manifatura-mcp = { version = "0.13.0", path = "crates/manifatura-mcp" }
+manifatura-policy = { version = "0.13.0", path = "crates/manifatura-policy" }
+manifatura-providers = { version = "0.13.0", path = "crates/manifatura-providers", default-features = false }
+manifatura-sandbox = { version = "0.13.0", path = "crates/manifatura-sandbox" }
+manifatura-skills = { version = "0.13.0", path = "crates/manifatura-skills" }
+manifatura-snapshots = { version = "0.13.0", path = "crates/manifatura-snapshots" }
+manifatura-store = { version = "0.13.0", path = "crates/manifatura-store" }
+manifatura-testing = { version = "0.13.0", path = "crates/manifatura-testing" }
+manifatura-tools = { version = "0.13.0", path = "crates/manifatura-tools" }
 async-trait = "0.1.92"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "alloc"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "stream"] }
