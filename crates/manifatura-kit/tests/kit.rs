@@ -251,6 +251,41 @@ async fn drop_old_results_keeps_short_results_errors_and_tools_that_keep_theirs(
 }
 
 #[tokio::test]
+async fn summaries_skip_large_old_outputs_but_keep_errors_and_protected_results() {
+    let p = ScriptedProvider::new()
+        .calls(&[
+            ("short", json!({})),
+            ("big", json!({"fail": true})),
+            ("plan", json!({})),
+            ("big", json!({})),
+        ])
+        .text("one")
+        .text("two")
+        .with(|req| {
+            let transcript = req.messages[0].text();
+            assert!(transcript.contains("[short result]\nzzz"));
+            assert!(transcript.contains("[big error]\nzzz"));
+            assert!(transcript.contains("[plan result]\nzzz"));
+            assert!(!transcript.contains("[big result]\nzzz"));
+            assert!(transcript.contains("[assistant called big]"));
+            text("summary")
+        });
+    let rt = runtime(&p);
+    let agent = Agent::new("x")
+        .tool(sized("short", 900, false))
+        .tool(sized("big", 3_000, false))
+        .tool(sized("plan", 3_000, true))
+        .hooks(compaction::drop_old_results());
+    let s = rt.session(&agent, SessionId::new());
+    for prompt in ["a", "b"] {
+        s.prompt(prompt).await.unwrap().wait().await.unwrap();
+    }
+    s.compact(Arc::new(kit::Summarizer::default().keep_recent(1)), None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_long_turn_drops_its_own_results_in_batches() {
     let mut p = ScriptedProvider::new();
     for _ in 0..12 {

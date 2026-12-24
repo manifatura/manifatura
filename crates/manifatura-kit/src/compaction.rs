@@ -303,24 +303,43 @@ impl DropResults {
         self
     }
 
-    /// The `Context` hook.
+    fn droppable(&self, output: &str, is_error: bool) -> bool {
+        !is_error && output.len() >= self.keep_under && !output.starts_with(DROP_MARK)
+    }
+
+    /// In the prefix being summarised, the cut already separates out recent messages.
+    /// Keep calls for their arguments, without bringing old logs back into the prompt.
+    fn omit_large_outputs(&self, messages: &mut [Message], tools: &[manifatura_core::Tool]) {
+        let names = call_names(messages);
+        for c in messages.iter_mut().flat_map(|m| &mut m.content) {
+            if let Content::ToolResult {
+                call_id,
+                output,
+                is_error,
+            } = c
+                && self.droppable(output, *is_error)
+                && let Some(name) = names.get(call_id)
+                && !tools.iter().any(|t| t.name() == name && t.keeps_results())
+            {
+                *output = "[output omitted]".into();
+            }
+        }
+    }
+
+    /// The `Context` and `BeforeCompact` hooks.
     pub fn hooks(self) -> Hooks {
-        Hooks::new().on(move |mut e: hook::Context, cx| {
+        let summary = self.clone();
+        let hooks = Hooks::new().on(move |mut e: hook::BeforeCompact, cx| {
+            summary.omit_large_outputs(&mut e.plan.messages, cx.agent().tool_list());
+            async move { hook::CompactDecision::Proceed(e) }
+        });
+        hooks.on(move |mut e: hook::Context, cx| {
             let policy = self.clone();
             async move {
                 let messages = &mut e.messages;
-                let names: HashMap<String, String> = messages
-                    .iter()
-                    .flat_map(|m| &m.content)
-                    .filter_map(|c| match c {
-                        Content::ToolCall { id, name, .. } => Some((id.clone(), name.clone())),
-                        _ => None,
-                    })
-                    .collect();
+                let names = call_names(messages);
                 let droppable = |call_id: &str, output: &str, is_error: bool| {
-                    !is_error
-                        && output.len() >= policy.keep_under
-                        && !output.starts_with(DROP_MARK)
+                    policy.droppable(output, is_error)
                         && !names
                             .get(call_id)
                             .and_then(|name| cx.tool(name))
@@ -399,6 +418,17 @@ impl DropResults {
             }
         })
     }
+}
+
+fn call_names(messages: &[Message]) -> HashMap<String, String> {
+    messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|c| match c {
+            Content::ToolCall { id, name, .. } => Some((id.clone(), name.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The default [`DropResults`]: results of the current turn and the one before go whole.
@@ -503,8 +533,16 @@ pub fn transcript(messages: &[Message], max_chars: usize) -> String {
         }
         if out.len() <= max_chars || limit <= 100 {
             if out.len() > max_chars {
-                let keep = out.floor_char_boundary(max_chars);
-                out.truncate(keep);
+                // Keep both the earlier summary and the latest decisions at the cut.
+                const GAP: &str = "\n[… transcript omitted …]\n";
+                if max_chars < GAP.len() {
+                    out.truncate(out.floor_char_boundary(max_chars));
+                } else {
+                    let available = max_chars - GAP.len();
+                    let head = out.floor_char_boundary(available / 2);
+                    let tail = out.ceil_char_boundary(out.len() - (available - head));
+                    out.replace_range(head..tail, GAP);
+                }
             }
             return out;
         }
@@ -524,6 +562,37 @@ fn clip(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_long_transcript_keeps_the_previous_summary_and_latest_decision() {
+        let mut messages = vec![Message::user("previous summary")];
+        for i in 0..837 {
+            messages.push(Message::new(
+                Role::Assistant,
+                vec![Content::ToolCall {
+                    id: i.to_string(),
+                    name: "read".into(),
+                    input: json!({"path": i}),
+                }],
+            ));
+            messages.push(Message::new(
+                Role::Tool,
+                vec![Content::ToolResult {
+                    call_id: i.to_string(),
+                    output: "large log".repeat(300),
+                    is_error: false,
+                }],
+            ));
+        }
+        messages.push(Message::assistant("🦀".repeat(120_000)));
+        messages.push(Message::user("latest decision"));
+        DropResults::default().omit_large_outputs(&mut messages, &[]);
+        let text = transcript(&messages, 476_000);
+        assert!(text.len() <= 476_000);
+        assert!(text.contains("previous summary"));
+        assert!(text.contains("latest decision"));
+        assert!(!text.contains("large log"));
+    }
 
     #[test]
     fn transcript_shrinks_tool_output_to_fit() {
