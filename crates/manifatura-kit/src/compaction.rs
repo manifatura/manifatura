@@ -38,6 +38,7 @@ pub struct Summarizer {
     model: Option<String>,
     max_tokens: u32,
     retry_max_tokens: Option<u32>,
+    attempt_kind: Option<String>,
 }
 
 impl Default for Summarizer {
@@ -47,6 +48,7 @@ impl Default for Summarizer {
             model: None,
             max_tokens: 4_096,
             retry_max_tokens: None,
+            attempt_kind: None,
         }
     }
 }
@@ -82,6 +84,13 @@ impl Summarizer {
     /// By default a cut-off summary fails without a retry.
     pub fn retry_max_tokens(mut self, n: u32) -> Self {
         self.retry_max_tokens = Some(n);
+        self
+    }
+
+    /// Save each summary request's size, duration, usage and outcome as a custom record.
+    /// Omits prompts, response text and provider error messages. Off by default.
+    pub fn record_attempts(mut self, kind: impl Into<String>) -> Self {
+        self.attempt_kind = Some(kind.into());
         self
     }
 }
@@ -121,13 +130,13 @@ impl Compactor for Summarizer {
             .map(|n| n.min(cap))
             .filter(|&n| n > max_tokens)
             .map(|n| (n, req.clone().max_tokens(n)));
-        let mut r = request_summary(cx, req).await?;
+        let mut r = request_summary(cx, req, self.attempt_kind.as_deref()).await?;
         if matches!(r.stop, StopReason::Length)
             && let Some((retry, req)) = retry
             && !cx.abort().is_aborted()
         {
             max_tokens = retry;
-            r = request_summary(cx, req).await?;
+            r = request_summary(cx, req, self.attempt_kind.as_deref()).await?;
         }
         let summary = r.message.text();
         let summary = summary.trim();
@@ -158,16 +167,50 @@ impl Compactor for Summarizer {
 async fn request_summary(
     cx: &CompactCx,
     req: ModelRequest,
+    kind: Option<&str>,
 ) -> Result<manifatura_core::Response, CompactionError> {
+    let started = std::time::Instant::now();
+    let attempt = kind.map(|kind| {
+        (
+            kind,
+            serde_json::json!({
+                "model": req.model,
+                "input_bytes": req.system.len() + req.messages[0].text().len(),
+                "max_tokens": req.max_tokens,
+            }),
+        )
+    });
     let mut stream = cx.provider().stream(req, cx.abort().clone());
-    while let Some(ev) = stream.next().await {
-        if let StreamEvent::Done(r) = ev {
-            return Ok(r);
+    let response = loop {
+        match stream.next().await {
+            Some(StreamEvent::Done(r)) => break Some(r),
+            Some(_) => continue,
+            None => break None,
         }
+    };
+    if let Some((kind, mut data)) = attempt {
+        data["duration_ms"] = serde_json::json!(started.elapsed().as_millis());
+        if let Some(r) = &response {
+            data["usage"] = serde_json::json!(r.usage);
+            data["stop"] = match &r.stop {
+                StopReason::Error(e) => serde_json::json!({"error": e.kind}),
+                stop => serde_json::json!(stop),
+            };
+            data["has_text"] = serde_json::json!(!r.message.text().trim().is_empty());
+            data["has_reasoning"] = serde_json::json!(
+                r.message
+                    .content
+                    .iter()
+                    .any(|c| matches!(c, Content::Thinking { .. }))
+            );
+        } else {
+            data["stop"] = serde_json::json!("stream_ended");
+        }
+        cx.custom(kind, data);
     }
-    Err(CompactionError::Compactor(
-        "the provider stream ended without a response".into(),
-    ))
+    response.ok_or_else(|| {
+        CompactionError::Compactor("the provider stream ended without a response".into())
+    })
 }
 
 /// Compacts once per turn when the provider reports a context overflow, then retries the step.

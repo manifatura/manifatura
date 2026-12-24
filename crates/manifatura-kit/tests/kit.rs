@@ -111,7 +111,8 @@ async fn summary_retries_only_a_cutoff_once_with_room_to_grow() {
             .model("other")
             .keep_recent(1)
             .max_tokens(8_192)
-            .retry_max_tokens(16_384);
+            .retry_max_tokens(16_384)
+            .record_attempts("summary.attempt");
         let result = s.compact(Arc::new(c), None).await;
         assert_eq!(result.is_ok(), succeeds);
         let requests = p.requests();
@@ -120,6 +121,27 @@ async fn summary_retries_only_a_cutoff_once_with_room_to_grow() {
         if attempts == 2 {
             assert_eq!(requests[3], requests[2].clone().max_tokens(16_384.min(cap)));
         }
+        let entries = s.entries().await.unwrap();
+        let records: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match &e.record {
+                Record::Custom { kind, data } if kind == "summary.attempt" => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(records.len(), attempts);
+        for (record, request) in records.iter().zip(&requests[2..]) {
+            assert_eq!(record["max_tokens"], request.max_tokens.unwrap());
+            assert!(record["duration_ms"].is_number());
+            assert!(record["input_bytes"].is_number());
+            assert!(record["usage"]["output"].is_number());
+            assert_eq!(record["has_text"], true);
+            assert!(!record.to_string().contains("partial"));
+        }
+        if attempts == 2 {
+            assert_eq!(records[0]["stop"], "length");
+            assert_eq!(records[1]["stop"], if succeeds { "stop" } else { "length" });
+        }
         let head = s.history().await.unwrap()[0].text();
         if succeeds {
             assert!(head.ends_with("complete"));
@@ -127,6 +149,35 @@ async fn summary_retries_only_a_cutoff_once_with_room_to_grow() {
             assert_eq!(head, "a");
         }
     }
+}
+
+#[tokio::test]
+async fn failed_attempts_record_the_cause_without_provider_text() {
+    let p = ScriptedProvider::new()
+        .text("one")
+        .text("two")
+        .with(|_| Response::error(ErrorKind::Server, "private error detail"))
+        .ends_after("private partial text");
+    let rt = runtime(&p);
+    let s = rt.session(&Agent::new("x"), SessionId::new());
+    for input in ["a", "b"] {
+        s.prompt(input).await.unwrap().wait().await.unwrap();
+    }
+    let c = Arc::new(
+        kit::Summarizer::default()
+            .retry_max_tokens(8192)
+            .record_attempts("attempt"),
+    );
+    for stop in [json!({"error": "server"}), json!("stream_ended")] {
+        assert!(s.compact(c.clone(), None).await.is_err());
+        let entries = s.entries().await.unwrap();
+        let Record::Custom { data, .. } = &entries.last().unwrap().record else {
+            panic!("missing attempt");
+        };
+        assert_eq!(data["stop"], stop);
+        assert!(!data.to_string().contains("private"));
+    }
+    assert_eq!(p.requests().len(), 4);
 }
 
 #[tokio::test]
