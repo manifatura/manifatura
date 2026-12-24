@@ -1330,12 +1330,27 @@ pub(crate) async fn compact(
                 provider: shared.rt.provider.clone(),
                 model,
                 abort: abort.clone(),
+                custom: Default::default(),
             };
-            let summary = compactor
-                .summarize(&plan, &ccx)
-                .await
-                .map_err(Error::Compaction)?;
-            (plan.first_kept, summary)
+            let result = compactor.summarize(&plan, &ccx).await;
+            // A failed summary exits before the next hook flush. Persist its records here too.
+            let custom = ccx.custom.into_inner().unwrap();
+            if !custom.is_empty() {
+                let records = custom
+                    .iter()
+                    .cloned()
+                    .map(|(kind, data)| Record::Custom { kind, data })
+                    .collect();
+                let ids = append(shared, live, records).await?;
+                let events = ids
+                    .into_iter()
+                    .zip(custom)
+                    .map(|(id, (kind, data))| (id, kind, data))
+                    .collect();
+                let cx = shared.cx(live, turn, None, abort);
+                emit_custom(shared, &cx, turn.unwrap_or_default(), None, events, true).await;
+            }
+            (plan.first_kept, result.map_err(Error::Compaction)?)
         }
     };
     let entry = append(

@@ -219,6 +219,8 @@ println!("{} → {} tokens", report.tokens_before, report.tokens_after);
 
 The summary goes in front of the model as the compactor wrote it; `kit::Summarizer` starts its summaries with a line that says what they are (`kit::compaction::SUMMARY_PREFIX`). The cut never separates a tool result from its call, and the previous summary is handed to the next one. Where it falls, and the report's token counts, follow the agent's estimator; without one, everything but the last message is summarised. The session keeps every message; the summary only changes what the model sees.
 
+A compactor can use `CompactCx::custom` to record diagnostics outside the conversation. The session saves these records and emits `Custom` events even when the compactor returns an error.
+
 Hooks in `kit::compaction` decide when, if you would rather not, or keep the requests small without summarising:
 
 | Hook | What it does |
