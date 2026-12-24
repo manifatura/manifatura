@@ -741,7 +741,7 @@ fn explored(
     if !missing.is_empty() {
         facts.push(format!("{} not found", missing.len()));
     }
-    let only_mcp = lookups > 0 && lookups == calls.len();
+    let only_mcp = lookups > 0 && calls.iter().all(|call| mcp_name(&call.name).is_some());
     if lookups > 0 {
         facts.push(if only_mcp {
             counted(lookups, "call", "calls")
@@ -3371,6 +3371,10 @@ mod tests {
             panic!("expected two grouped lookups followed by separate calls");
         };
         assert_eq!(group.len(), 2);
+        let long = Item::Explored(group.iter().cycle().take(6).cloned().collect());
+        for lines in [long.lines(100), long.open_lines(100)] {
+            assert!(squash(&lines)[1].starts_with("◦ Looked up"));
+        }
         let collapsed = squash(&items[0].lines(100)).join("\n");
         assert!(collapsed.contains("Looked up") && !collapsed.contains("2 calls"));
         assert!(collapsed.contains("slack") && collapsed.contains("KnowledgeBase"));

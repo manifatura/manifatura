@@ -292,7 +292,9 @@ impl Transcript {
 
     /// Opens the selected block in place, or closes it.
     pub(super) fn toggle(&mut self) {
-        if let Some(i) = self.selected {
+        if let Some(i) = self.selected
+            && !matches!(self.items[i], Item::Answer { .. })
+        {
             self.toggle_block(i);
         }
     }
@@ -1489,6 +1491,15 @@ mod tests {
             opens: false,
         };
         assert_eq!(next.rows_after(&history, 32), next.rows(32));
+
+        let mut items = history.to_vec();
+        items.push(answer);
+        let (mut transcript, _, _) = drawn(items, 40, 12);
+        transcript.selected = Some(2);
+        transcript.redraw(2);
+        let before = transcript.rows.clone();
+        transcript.toggle();
+        assert_eq!(transcript.rows, before);
     }
 
     #[test]
