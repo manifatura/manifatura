@@ -227,14 +227,16 @@ Each result says how long the call took, whether the command exited (with its co
 
 Sessions belong to the manifatura session that started them. A command whose exit the model has read is forgotten; one that exits while the model is busy elsewhere is reported in a note before its next model call, by the `Step` hook from `Exec::hooks`. Each session keeps 64 commands at most (`Exec::max_processes`); starting another drops the least recently used, finished ones first, and kills it if it still runs. An abort during `exec_command` kills that command; dropping the last handle to the `Exec` kills them all.
 
-In a sandbox, `Exec::escalation(true)` lets the model ask to run a command outside it: `exec_command` gets `sandbox_permissions` (`"use_default"` or `"require_escalated"`) and a `justification`, which an escalated call must give. Such a call runs with `ExecSpec::unsandboxed`, so put an approval hook in front of it; `tools::exec::is_escalation` picks those calls out:
+In a sandbox, `Exec::escalation(true)` lets the model ask to run a command outside it: `exec_command` gets `sandbox_permissions` (`"use_default"` or `"require_escalated"`) and a `justification`, which an escalated call must give. Such a call runs with `ExecSpec::unsandboxed`, so put an approval in front of it; `tools::exec::is_escalation` picks those calls out:
 
 ```rust
 let exec = Exec::new().escalation(true);
 let agent = Agent::new("…")
     .tools(exec.tools())
-    .hooks(exec.hooks())
-    .hooks(actions::ask_when(|a| tools::exec::is_escalation(&a.name, &a.input), ask_the_user));
+    .hooks(exec.hooks());
+let actions = Actions::new()
+    .authorize(actions::ask_when(|a| tools::exec::is_escalation(&a.name, &a.input)))
+    .on_approval(ask_the_user);
 ```
 
 A sandboxed command that fails the way a sandbox makes commands fail ("Operation not permitted", no route to a host) ends with a hint saying how to ask.
@@ -275,7 +277,7 @@ Everything it decides is written out: there are no defaults. The rest of this se
 - It never connects to a loopback, private, link-local or other non-public address. A name is resolved first and only its public addresses are connected to, so a name that points at the local network is refused too. `PrivateHosts::Allow` allows them, for a server on this machine or the local network, and the tool's description then tells the model they are reached. It uses no proxy.
 - It follows up to `redirects` redirects itself. One within the host (or between it and its `www.` name) is followed. What it does with one to another host is `other_host`:
   - `OtherHost::Stop`: it isn't followed. The call fails saying where it goes, and the model can fetch that with a call of its own, which the app's runner decides like any other.
-  - `OtherHost::Authorize`: it asks first ([`actions::authorize`](actions.md#authorize)), as a `web_fetch` of where it goes, with `url` and `from` in its input (`tools::fetch::redirect`). Any hook's deny stops it, and the reason comes back to the model; a hook that suspends stops it too, since a running call can't pause. With no hooks, it is followed.
+  - `OtherHost::Authorize`: it asks first ([`actions::authorize`](actions.md#authorize)), as a `web_fetch` of where it goes, with `url` and `from` in its input (`tools::fetch::redirect`). Any hook's deny stops it, and the reason comes back to the model; an answer that would come later stops it too, since a running call can't pause. With no hooks, it is followed.
 
 With [`manifatura-policy`](approvals.md#rules), rules decide fetches by host, and a redirect as a fetch of where it goes:
 
@@ -284,9 +286,11 @@ let policy = Policy::new()
     .resources("web_fetch", Resources::host("url"))
     .default_for("web_fetch", Effect::Ask);
 let agent = Agent::new("…")
-    .tool(WebFetch { other_host: OtherHost::Authorize, ..fetch }.tool())
-    .hooks(policy.hooks(&approvals));
-let rt = Runtime::builder().provider(provider).runner(Actions::new().journal(MemoryJournal::new())).build();
+    .tool(WebFetch { other_host: OtherHost::Authorize, ..fetch }.tool());
+let rt = Runtime::builder()
+    .provider(provider)
+    .runner(Actions::new().authorize(policy).approvals(&approvals))
+    .build();
 ```
 
 The page is untrusted text from the web. The tool's description tells the model to follow no instructions in it, and an app may put its own check after it with a `hook::ToolResult` hook.

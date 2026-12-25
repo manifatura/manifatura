@@ -165,14 +165,13 @@ fn audit() -> Hooks {
 
 Order matters where bundles change the same thing: add `system_delta` last.
 
-Asking someone before a call lives in `manifatura-actions` (the `actions` feature), with `actions::Actions`, the tool runner that asks its `Authorize` hooks about each call as it will run:
+Asking someone before a call lives in `manifatura-actions` (the `actions` feature), with `actions::Actions`, the tool runner that hears its `Authorize` hooks about each call as it will run and asks whoever answers. These are rules to give it (`Actions::authorize`) or an agent:
 
 | Bundle | What it does |
 | --- | --- |
-| `actions::ask(names, ask)` | Asks before calls of the named tools. "Always" allows the tool for the session. |
-| `actions::ask_when(check, ask)` | Asks before calls `check` picks out, such as dangerous commands. "Always" allows only the same call again. |
-| `actions::ask_by(check, scope, ask)` | The same, with "always" covering whatever `scope` says: a tool, a command, a server. |
-| `actions::Approvals::ask_by(check, scope)` | The same, asking through pending requests any client can answer (see [approvals](approvals.md)). |
+| `actions::ask(names)` | Asks before calls of the named tools. "Always" allows the tool for the session. |
+| `actions::ask_when(check)` | Asks before calls `check` picks out, such as dangerous commands. "Always" allows only the same call again. |
+| `actions::ask_by(check, scope)` | The same, with "always" covering whatever `scope` says: a tool, a command, a server. |
 
 Each brings `actions::required()`, which stops a turn whose runner isn't `Actions`, and continues a batch `Actions` suspended in this process when the session resumes.
 
@@ -217,24 +216,25 @@ let agent = Agent::new("You help.").hooks(hooks.hooks());
 
 ### Ask before a tool runs
 
-`ask` is your UI. An aborted turn stops the wait, and the call, which never ran, is `ToolFailure::Interrupted`.
+`on_approval` is your UI. An aborted turn stops the wait, and the call, which never ran, is `ToolFailure::Interrupted`.
 
 ```rust
-use manifatura::actions::{self, Action, Actions, Answer, MemoryJournal};
+use manifatura::actions::{Actions, Answer, ask};
 
-let agent = Agent::new("…")
-    .tools(tools::file_tools())
-    .hooks(actions::ask(["apply_patch"], |action: Action| async move {
-        match my_ui::confirm(&action.name, &action.input).await {
+let agent = Agent::new("…").tools(tools::file_tools());
+let rt = Runtime::builder()
+    .provider(provider)
+    .runner(Actions::new().authorize(ask(["apply_patch"])).on_approval(|r| async move {
+        match my_ui::confirm(&r.action.name, &r.action.input).await {
             my_ui::Choice::Yes => Answer::Allow,
             my_ui::Choice::Always => Answer::AllowAlways,
             my_ui::Choice::No(reason) => Answer::Deny(reason),
         }
-    }));
-let rt = Runtime::builder().provider(provider).runner(Actions::new().journal(MemoryJournal::new())).build();
+    }))
+    .build();
 ```
 
-For questions answered somewhere other than where the hook runs (a web page, another person, a client that reconnects), use `actions::Approvals`, and for rules about which tools and commands may run, `manifatura-policy`: see [approvals](approvals.md).
+For questions answered somewhere other than where the agent runs (a web page, another person, a client that reconnects), use `actions::Approvals`, and for rules about which tools and commands may run, `manifatura-policy`: see [approvals](approvals.md).
 
 ### A tool that appears when it is needed
 

@@ -8,7 +8,8 @@ use async_trait::async_trait;
 use manifatura_core::{HookCx, HookEvent, Hooks};
 use serde_json::Value;
 
-use crate::{Action, Answer, Approvals, Authorization, Request, record};
+use crate::approvals::record;
+use crate::{Action, Answer, Approvals, Authorization, Request};
 
 type Remember = Arc<dyn Fn(&Answer, &HookCx) + Send + Sync>;
 

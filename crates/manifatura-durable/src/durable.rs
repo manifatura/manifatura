@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use manifatura_actions::{
-    Action, Actions, Answer, Approver, Asked, Authorization, Authorize, CallKey, Found, Journal,
-    JournalError, Question, Recorded, Restart,
+    Action, Actions, Answer, Approver, Asked, CallKey, Found, Journal, JournalError, Question,
+    Recorded, Restart,
 };
 use manifatura_core::{HookCx, Hooks, SessionId, ToolCall, ToolFailure, hook, new_id};
 use serde_json::{Value, json};
@@ -61,66 +61,48 @@ pub enum Resume {
     Answer(Recorded),
 }
 
-/// What a [`Gate`] says about a call.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-pub enum GateDecision {
-    /// Let it run.
-    Allow,
-    /// Refuse it with `reason`.
-    Deny(String),
-    /// Suspend the turn with a wait kept in [`Storage`], answered from any process.
-    Suspend {
-        /// What it waits for (for example, `"approval"`).
-        kind: String,
-        /// What to show whoever answers.
-        data: Value,
-    },
-}
-
 type ResumeFn = Arc<dyn Fn(Resuming) -> Pin<Box<dyn Future<Output = Resume> + Send>> + Send + Sync>;
-type GateFn = Arc<dyn Fn(&Action, &HookCx) -> GateDecision + Send + Sync>;
 
-/// A decision on each tool call, made before it runs; see [`Durable::gates`].
-#[derive(Clone)]
-pub struct Gate {
-    f: GateFn,
-}
-
-impl Gate {
-    /// A gate deciding with `f`.
-    pub fn new<F>(f: F) -> Self
-    where
-        F: Fn(&Action, &HookCx) -> GateDecision + Send + Sync + 'static,
-    {
-        Self { f: Arc::new(f) }
-    }
-}
-
-impl fmt::Debug for Gate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Gate").finish_non_exhaustive()
+impl Resume {
+    /// [`Suspend`](Self::Suspend), waiting for `kind`, with nothing more to show.
+    pub fn suspend(kind: impl Into<String>) -> Self {
+        Self::Suspend {
+            kind: kind.into(),
+            data: Value::Null,
+        }
     }
 }
 
 /// Durable execution: a [`Journal`] for [`Actions`] that keeps each call in [`Storage`], so a
 /// turn survives a crash or a suspension of hours without running a call twice.
 ///
-/// It has two parts, each registered where it belongs:
+/// Give it to [`Actions`] with [`DurableActions::durable`]: it is then
 ///
-/// - as the journal of the runtime's [`Actions`] runner ([`Actions::new`]): a call that
-///   completed is replayed with its writes and doesn't run again; one that started before a
-///   crash and has no outcome, or finished under other code, does what `on_resume` says
-///   ([`Resume`]); a different call under a recorded call's id suspends;
-/// - its [`hooks`](Self::hooks): the session's unanswered calls, after a restart, go back
-///   through [`Actions`] rather than being interrupted.
+/// - the journal ([`Actions::journal`]): a call that completed is replayed with its writes and
+///   doesn't run again; one a crash cut short does what [`Recovery`] or `on_resume` says
+///   ([`Resume`]); a different call under a recorded call's id suspends. Its
+///   [`hooks`](Self::hooks) come with it;
+/// - the approver ([`Actions::approver`]): a call whose rules ask suspends the turn with a wait
+///   kept in [`Storage`], answered from any process ([`approvals`](Self::approvals)). Every
+///   rule is heard again after an answer: one that refuses now still does, and one that asks
+///   for a kind not allowed yet waits for an answer of its own. Allowing a call that recovery
+///   suspended allows every kind. What was allowed holds for one start: a call run again after
+///   a crash is asked about again. A running tool can't wait, so what one asks is refused.
 ///
-/// Each part refuses to work without the other: a session whose runner isn't [`Actions`] with
-/// a `Durable` journal stops (`no_durable_journal`), and a call in a session where the hooks
-/// haven't run is suspended (`journal`).
+/// With [`Actions::journal`] alone, calls are kept here and someone else answers, such as a
+/// person at a prompt.
 ///
-/// [`gates`](Self::gates) adds waits answered from any process, such as approvals
-/// ([`DurableApprovals`](crate::DurableApprovals)).
+/// ```
+/// use manifatura_actions::{Actions, ask};
+/// use manifatura_durable::{Durable, DurableActions, MemoryStorage, Recovery};
+///
+/// let durable = Durable::from(MemoryStorage::new())
+///     .version(env!("CARGO_PKG_VERSION"))
+///     .recovery(Recovery::new().retry(["read", "grep"]).max_starts(3));
+/// let approvals = durable.approvals();
+/// let actions = Actions::new().authorize(ask(["exec_command"])).durable(durable);
+/// # let _ = (approvals, actions);
+/// ```
 #[derive(Clone)]
 pub struct Durable {
     storage: Arc<dyn Storage>,
@@ -207,11 +189,14 @@ impl Durable {
         self.storage.list_waiting(session).await
     }
 
-    /// The hooks durable execution needs in each session:
+    /// The hooks durable execution needs in each session, which [`Actions`] brings with it as
+    /// its journal:
     ///
     /// - when the session opens, it is marked as one the journal may keep calls for;
     /// - at the start of a turn, the turn stops (`Error::Stopped`, kind `no_durable_journal`)
-    ///   unless the session's runner is [`Actions`] with a `Durable` journal;
+    ///   unless the session's runner is [`Actions`] with a `Durable` journal, and (`no_history`)
+    ///   when it resumes a session with no messages, as when the session's `Store` didn't
+    ///   outlive the process that asked: the call to go on with is not there;
     /// - unanswered calls a turn finds, after a crash or a suspension, are continued: they go
     ///   back through [`Actions`], which replays, recovers or runs each as its record says.
     pub fn hooks(&self) -> Hooks {
@@ -230,6 +215,12 @@ impl Durable {
                         "no_durable_journal",
                         json!({ "session": cx.session_id().to_string() }),
                     );
+                } else if cx.last_message_entry().is_none() {
+                    // A prompt's own message is recorded by now, so this turn resumes nothing.
+                    cx.stop(
+                        "no_history",
+                        json!({ "session": cx.session_id().to_string() }),
+                    );
                 }
             })
             .on(|e: hook::UnfinishedCalls, _cx: HookCx| async move {
@@ -237,38 +228,11 @@ impl Durable {
             })
     }
 
-    /// [`Authorize`] hooks asking every one of `gates` about each tool call before it runs. One
-    /// that refuses decides, whatever the others say; otherwise the first that suspends does.
-    /// A suspension is kept in [`Storage`] as a [`PendingWait`]; once answered
-    /// ([`answer`](Self::answer)), resuming the session refuses the call, answers it with the
-    /// result given, or, when it was allowed, asks the gates again. A gate that refuses now
-    /// still does. One that suspends for a kind already allowed lets the call pass; one that
-    /// suspends for another kind waits for an answer of its own. So gates that wait for the
-    /// same kind share one answer.
-    ///
-    /// Allowing a call that `on_resume` suspended ([`Resume::Suspend`]) allows every kind. What
-    /// was allowed holds for one start: a call run again after a crash is asked about again.
-    ///
-    /// Gates decide tool calls
-    /// only, not what a tool asks about while it runs. They include
-    /// [`manifatura_actions::required`].
-    pub fn gates(&self, gates: impl IntoIterator<Item = Gate>) -> Hooks {
-        let gates: Arc<Vec<Gate>> = Arc::new(gates.into_iter().collect());
-        let storage = self.storage.clone();
-        let code = self.code.clone();
-        Hooks::new()
-            .on(move |e: Authorize, cx: HookCx| {
-                let (gates, storage, code) = (gates.clone(), storage.clone(), code.clone());
-                async move { gate(&gates, storage.as_ref(), code, &e.action, &cx).await }
-            })
-            .and(manifatura_actions::required())
-    }
-
     /// The batch of `key`, refused for a session whose hooks haven't run.
     fn batch(&self, key: &CallKey) -> Result<BatchKey, JournalError> {
         if !self.sessions.lock().unwrap().contains(&key.session) {
             return Err(JournalError::new(format!(
-                "durable's hooks aren't registered in session {}",
+                "durable's hooks didn't run in session {}",
                 key.session
             )));
         }
@@ -460,43 +424,20 @@ impl Journal for Durable {
     }
 }
 
-/// What `gates` say about `action`, keeping a suspension as a wait.
-async fn gate(
-    gates: &[Gate],
-    storage: &dyn Storage,
-    code: Option<String>,
-    action: &Action,
-    cx: &HookCx,
-) -> Authorization {
-    if !action.is_call() {
-        return Authorization::Allow;
-    }
-    // Every gate is asked before anything waits, so nobody is asked about a refused call.
-    let mut waits = Vec::new();
-    for gate in gates {
-        match (gate.f)(action, cx) {
-            GateDecision::Allow => {}
-            GateDecision::Deny(reason) => return Authorization::Deny(reason),
-            GateDecision::Suspend { kind, data } => waits.push((kind, data)),
-        }
-    }
-    hold(waits, storage, code, action, cx).await
-}
-
-/// Allows the call `action` when every kind in `waits` was allowed since it last started, and
-/// otherwise keeps a wait for the first that wasn't.
+/// `None` when every kind in `waits` was allowed since the call `action` last started;
+/// otherwise what suspends it: a wait, kept, for the first that wasn't.
 async fn hold(
     waits: Vec<(String, Value)>,
     storage: &dyn Storage,
     code: Option<String>,
     action: &Action,
     cx: &HookCx,
-) -> Authorization {
+) -> Option<(String, Value)> {
     let (Some(id), Some(entry)) = (&action.call_id, cx.last_message_entry()) else {
-        return Authorization::Allow;
+        return None;
     };
     if waits.is_empty() {
-        return Authorization::Allow;
+        return None;
     }
     let call = ToolCall {
         id: id.clone(),
@@ -504,9 +445,9 @@ async fn hold(
         input: action.input.clone(),
     };
     let batch = BatchKey::new(cx.session_id().clone(), entry);
-    let suspend_on = |e: StorageError| Authorization::Suspend {
-        kind: "journal".into(),
-        data: json!({ "error": e.to_string() }),
+    let suspend_on = |e: StorageError| {
+        let data = json!({ "error": e.to_string() });
+        Some(("journal".to_string(), data))
     };
     let kept = match storage.load_batch(&batch).await {
         Ok(mut calls) => calls.remove(id).filter(|e| e.is_for(&call)),
@@ -527,9 +468,7 @@ async fn hold(
             .as_ref()
             .is_some_and(|kinds| kinds.is_empty() || kinds.contains(kind))
     };
-    let Some((kind, data)) = waits.into_iter().find(|(kind, _)| !passes(kind)) else {
-        return Authorization::Allow;
-    };
+    let (kind, data) = waits.into_iter().find(|(kind, _)| !passes(kind))?;
     let token = new_id();
     let payload = wait_payload(&token, &call, &data);
     let waiting = CallRecord::Waiting {
@@ -543,10 +482,7 @@ async fn hold(
     if let Err(e) = storage.record_call(&batch, &call.id, entry).await {
         return suspend_on(e);
     }
-    Authorization::Suspend {
-        kind,
-        data: payload,
-    }
+    Some((kind, payload))
 }
 
 /// Answers kept in [`Storage`]: a question about a call suspends the turn until someone
@@ -568,8 +504,8 @@ impl Approver for Durable {
             })
             .collect();
         match hold(waits, self.storage.as_ref(), self.code.clone(), action, cx).await {
-            Authorization::Suspend { kind, data } => Asked::Suspend { kind, data },
-            _ => Asked::Answered(vec![Answer::Allow; questions.len()]),
+            Some((kind, data)) => Asked::Suspend { kind, data },
+            None => Asked::Answered(vec![Answer::Allow; questions.len()]),
         }
     }
 }

@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use manifatura_actions::{Action, Actions, Authorization, Authorize, MemoryJournal};
+use manifatura_actions::{Action, Actions, Authorization, Authorize};
 use manifatura_core::*;
 use manifatura_testing::ScriptedProvider;
 use manifatura_tools::fetch::{FetchLimits, OtherHost, PrivateHosts, WebFetch};
@@ -256,7 +256,7 @@ async fn in_a_session(
     let p = p.text("done");
     let s = Runtime::builder()
         .provider(p.clone())
-        .runner(Actions::new().journal(MemoryJournal::new()))
+        .runner(Actions::new())
         .build()
         .session(&agent, SessionId::new());
     s.prompt("go").await.unwrap().wait().await.unwrap();

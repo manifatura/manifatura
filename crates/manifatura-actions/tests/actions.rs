@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use manifatura_actions::{
     self as actions, Action, Actions, Answer, Authorization, Authorize, CallKey, Found, Journal,
-    JournalError, MemoryJournal, Recorded,
+    JournalError, MemoryJournal, Recorded, Request,
 };
 use manifatura_core::*;
 use manifatura_testing::{JournalChecks, RunnerChecks, ScriptedProvider};
@@ -75,12 +75,10 @@ fn answering(name: &'static str, asked: Arc<Mutex<Vec<String>>>, answer: Authori
 
 #[tokio::test]
 async fn actions_keeps_the_runner_contract() {
-    RunnerChecks::new(|| {
-        Arc::new(Actions::new().journal(MemoryJournal::new())) as Arc<dyn ToolRunner>
-    })
-    .run()
-    .await
-    .assert_passed();
+    RunnerChecks::new(|| Arc::new(Actions::new()) as Arc<dyn ToolRunner>)
+        .run()
+        .await
+        .assert_passed();
 }
 
 #[tokio::test]
@@ -106,7 +104,7 @@ async fn every_hook_must_allow_in_any_order() {
         };
         let agent = Agent::new("x").tool(echo("t")).hooks(first).hooks(second);
         let p = ScriptedProvider::new().call("t", json!({})).text("ok");
-        let rt = runtime(&p, mem(), Actions::new().journal(MemoryJournal::new()));
+        let rt = runtime(&p, mem(), Actions::new());
         let s = rt.session(&agent, SessionId::new());
         s.prompt("go").await.unwrap().wait().await.unwrap();
         assert!(results(&p.requests()[1])[0].0, "the call was denied");
@@ -138,7 +136,7 @@ async fn it_asks_about_the_call_as_it_will_run() {
             e
         });
     let p = ScriptedProvider::new().call("real", json!({})).text("ok");
-    let rt = runtime(&p, mem(), Actions::new().journal(MemoryJournal::new()));
+    let rt = runtime(&p, mem(), Actions::new());
     let s = rt.session(&agent, SessionId::new());
     s.prompt("go").await.unwrap().wait().await.unwrap();
     assert_eq!(*asked.lock().unwrap(), [json!({"x": "fixed"})]);
@@ -158,7 +156,7 @@ async fn a_suspension_suspends_the_call_and_the_turn() {
             },
         ));
     let p = ScriptedProvider::new().call("t", json!({})).text("ok");
-    let rt = runtime(&p, mem(), Actions::new().journal(MemoryJournal::new()));
+    let rt = runtime(&p, mem(), Actions::new());
     let s = rt.session(&agent, SessionId::new());
     let outcome = s.prompt("go").await.unwrap().wait().await.unwrap();
     let suspended = outcome.into_suspended().expect("suspended");
@@ -196,7 +194,7 @@ async fn a_tool_asks_about_what_it_finds_while_it_runs() {
             }
         }));
     let p = ScriptedProvider::new().call("fetch", json!({})).text("ok");
-    let rt = runtime(&p, mem(), Actions::new().journal(MemoryJournal::new()));
+    let rt = runtime(&p, mem(), Actions::new());
     let s = rt.session(&agent, SessionId::new());
     s.prompt("go").await.unwrap().wait().await.unwrap();
     assert_eq!(*asked.lock().unwrap(), ["fetch", "connect"]);
@@ -205,9 +203,7 @@ async fn a_tool_asks_about_what_it_finds_while_it_runs() {
 
 #[tokio::test]
 async fn asking_without_actions_stops_the_turn() {
-    let agent = Agent::new("x")
-        .tool(echo("t"))
-        .hooks(actions::ask(["t"], |_| async { Answer::Allow }));
+    let agent = Agent::new("x").tool(echo("t")).hooks(actions::ask(["t"]));
     let p = ScriptedProvider::new().call("t", json!({})).text("ok");
     let rt = Runtime::builder().provider(p.clone()).build();
     let s = rt.session(&agent, SessionId::new());
@@ -324,11 +320,7 @@ async fn a_resumed_batch_replays_its_finished_calls() {
         .calls(&[("done", json!({})), ("wait", json!({}))])
         .text("ok");
     let store = mem();
-    let rt = runtime(
-        &p,
-        store.clone(),
-        Actions::new().journal(MemoryJournal::new()),
-    );
+    let rt = runtime(&p, store.clone(), Actions::new());
     let s = rt.session(&agent, SessionId::from("s"));
     let first = s.prompt("go").await.unwrap().wait().await.unwrap();
     assert!(first.suspended().is_some());
@@ -359,18 +351,12 @@ async fn after_a_restart_unfinished_calls_are_interrupted() {
         .calls(&[("done", json!({})), ("wait", json!({}))])
         .text("ok");
     let store = mem();
-    let s = runtime(
-        &p,
-        store.clone(),
-        Actions::new().journal(MemoryJournal::new()),
-    )
-    .session(&agent, SessionId::from("s"));
+    let s = runtime(&p, store.clone(), Actions::new()).session(&agent, SessionId::from("s"));
     let first = s.prompt("go").await.unwrap().wait().await.unwrap();
     assert!(first.suspended().is_some());
 
     // A new process: a new `Actions`, knowing of nothing it suspended.
-    let s = runtime(&p, store, Actions::new().journal(MemoryJournal::new()))
-        .session(&agent, SessionId::from("s"));
+    let s = runtime(&p, store, Actions::new()).session(&agent, SessionId::from("s"));
     s.resume().await.unwrap().wait().await.unwrap();
     assert_eq!(done.load(Ordering::SeqCst), 1);
     assert_eq!(waited.load(Ordering::SeqCst), 0);
@@ -401,13 +387,7 @@ async fn approve_asks_only_for_named_tools_and_remembers_always() {
     ]));
     let agent = Agent::new("x")
         .tools([echo("free"), echo("guarded"), echo("other")])
-        .hooks(actions::ask(["guarded", "other"], move |call: Action| {
-            let (a2, answers) = (a2.clone(), answers.clone());
-            async move {
-                a2.lock().unwrap().push(call.name.clone());
-                answers.lock().unwrap().remove(0)
-            }
-        }))
+        .hooks(actions::ask(["guarded", "other"]))
         .hooks(word_denials());
     let p = ScriptedProvider::new()
         .calls(&[
@@ -418,7 +398,14 @@ async fn approve_asks_only_for_named_tools_and_remembers_always() {
         ])
         .call("other", json!({}))
         .text("ok");
-    let rt = runtime(&p, mem(), Actions::new().journal(MemoryJournal::new()));
+    let actions = Actions::new().on_approval(move |r: Request| {
+        let (a2, answers) = (a2.clone(), answers.clone());
+        async move {
+            a2.lock().unwrap().push(r.action.name);
+            answers.lock().unwrap().remove(0)
+        }
+    });
+    let rt = runtime(&p, mem(), actions);
     let s = rt.session(&agent, SessionId::new());
     s.prompt("go").await.unwrap().wait().await.unwrap();
     // `guarded` was asked once (always), `other` twice.
@@ -438,28 +425,16 @@ async fn approve_asks_only_for_named_tools_and_remembers_always() {
 
 #[tokio::test]
 async fn always_covers_only_the_scope_it_was_given() {
-    // Two hooks on one tool: any `guarded` call is asked about per tool, and dangerous ones
-    // again, per exact call. "Always" in the first must not answer for the second.
+    // Two rules on one tool: any `guarded` call is asked about per tool, and dangerous ones
+    // again, per exact call. "Always" for the first must not answer for the second.
     let asked = Arc::new(Mutex::new(Vec::new()));
-    let asker = |hook: &'static str, asked: Arc<Mutex<Vec<String>>>| {
-        move |call: Action| {
-            let asked = asked.clone();
-            async move {
-                asked
-                    .lock()
-                    .unwrap()
-                    .push(format!("{hook} {}", call.input["cmd"]));
-                Answer::AllowAlways
-            }
-        }
-    };
+    let a2 = asked.clone();
     let agent = Agent::new("x")
         .tool(echo("guarded"))
-        .hooks(actions::ask(["guarded"], asker("tool", asked.clone())))
-        .hooks(actions::ask_when(
-            |c: &Action| c.input["cmd"].as_str().is_some_and(|c| c.starts_with("rm")),
-            asker("call", asked.clone()),
-        ));
+        .hooks(actions::ask(["guarded"]))
+        .hooks(actions::ask_when(|c: &Action| {
+            c.input["cmd"].as_str().is_some_and(|c| c.starts_with("rm"))
+        }));
     let p = ScriptedProvider::new()
         .calls(&[
             ("guarded", json!({"cmd": "ls"})),
@@ -468,12 +443,20 @@ async fn always_covers_only_the_scope_it_was_given() {
             ("guarded", json!({"cmd": "rm b"})),
         ])
         .text("ok");
-    let rt = runtime(&p, mem(), Actions::new().journal(MemoryJournal::new()));
+    let actions = Actions::new().on_approval(move |r: Request| {
+        a2.lock().unwrap().push(r.scope);
+        async { Answer::AllowAlways }
+    });
+    let rt = runtime(&p, mem(), actions);
     let s = rt.session(&agent, SessionId::new());
     s.prompt("go").await.unwrap().wait().await.unwrap();
     assert_eq!(
         *asked.lock().unwrap(),
-        ["tool \"ls\"", "call \"rm a\"", "call \"rm b\""]
+        [
+            "guarded",
+            r#"guarded {"cmd":"rm a"}"#,
+            r#"guarded {"cmd":"rm b"}"#
+        ]
     );
     let scope = actions::call_scope(&Action::new("guarded", json!({"cmd": "rm a"})));
     assert_eq!(scope, r#"guarded {"cmd":"rm a"}"#);
@@ -491,16 +474,7 @@ async fn an_abort_while_waiting_for_approval_interrupts_the_call() {
     let w2 = waiting.clone();
     let agent = Agent::new("x")
         .tool(echo("guarded"))
-        .hooks(actions::ask_when(
-            |c: &Action| c.name == "guarded",
-            move |_| {
-                let w2 = w2.clone();
-                async move {
-                    w2.notify_one();
-                    std::future::pending::<Answer>().await
-                }
-            },
-        ))
+        .hooks(actions::ask(["guarded"]))
         .on(|mut e: hook::ToolResult, _cx| async move {
             if let Err(failure) = &e.result {
                 e.result = Ok(ToolResult::error(format!("{failure:?}")));
@@ -508,7 +482,11 @@ async fn an_abort_while_waiting_for_approval_interrupts_the_call() {
             e
         });
     let p = ScriptedProvider::new().call("guarded", json!({})).text("x");
-    let rt = runtime(&p, mem(), Actions::new().journal(MemoryJournal::new()));
+    let actions = Actions::new().on_approval(move |_| {
+        w2.notify_one();
+        std::future::pending::<Answer>()
+    });
+    let rt = runtime(&p, mem(), actions);
     let s = rt.session(&agent, SessionId::new());
     let turn = s.prompt("go").await.unwrap();
     waiting.notified().await;
@@ -520,4 +498,25 @@ async fn an_abort_while_waiting_for_approval_interrupts_the_call() {
         Content::ToolResult { output, .. } => assert_eq!(output, "Interrupted"),
         c => panic!("{c:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_calls_key_names_it() {
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let k = keys.clone();
+    let tool = Tool::new("t", "test").run_json(json!({"type":"object"}), move |_, cx| {
+        k.lock().unwrap().push(CallKey::of(&cx).unwrap());
+        async { Ok("ran") }
+    });
+    let p = ScriptedProvider::new()
+        .calls(&[("t", json!({})), ("t", json!({}))])
+        .text("ok");
+    let rt = runtime(&p, mem(), Actions::new());
+    let s = rt.session(&Agent::new("x").tool(tool), SessionId::from("s"));
+    s.prompt("go").await.unwrap().wait().await.unwrap();
+    let keys = keys.lock().unwrap();
+    assert_ne!(keys[0], keys[1]);
+    let text = keys[0].to_string();
+    assert_eq!(text, format!("s/{}/{}", keys[0].batch, keys[0].call));
+    assert!(CallKey::of(&manifatura_core::ToolCx::detached("c")).is_none());
 }

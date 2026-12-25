@@ -4,61 +4,63 @@ An agent's tool calls are actions. So is what a tool finds while it runs, such a
 
 ## The whole composition
 
-An app that asks a person, follows rules, and survives a restart composes it like this:
+`Actions` is the runtime's runner, and is composed from three separate choices:
+
+| Choice | Say it with | Left out |
+| --- | --- | --- |
+| What needs approval | `.authorize(rules)`: a `Policy`, `actions::ask(…)`, or your own [`Authorize`](#authorize) hooks | Every call is allowed. |
+| Who answers | `.approvals(&approvals)`, `.on_approval(callback)`, or `.approver(yours)` | A call that needs approval is suspended (`no_approver`). |
+| What is kept | `.journal(journal)` | Calls are kept in memory, for as long as the process runs. |
+
+`.durable(durable)`, from [`manifatura-durable`](durable.md), makes the last two choices at once: it keeps each call and each question in `Storage`.
+
+An app that follows rules and asks a person at a prompt:
 
 ```rust
-use std::sync::Arc;
 use manifatura::actions::{Actions, Approvals};
-use manifatura::durable::{Resume, Durable, DurableApprovals, FileStorage, Storage};
-use serde_json::json;
 use manifatura::policy::{Effect, Policy, Resources};
 use manifatura::{Runtime, providers};
 
-let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(".durable")?);
-let durable = Durable::new(storage.clone(), None, |r| async move {
-    match r.call.name.as_str() {
-        // Safe to run again after a crash; anything else waits for a person.
-        "read" | "grep" | "glob" => Resume::RunAgain,
-        _ => Resume::Suspend {
-            kind: "interrupted".into(),
-            data: json!({ "tool": r.call.name, "input": r.call.input }),
-        },
-    }
-});
-let waits = DurableApprovals::new(storage);   // answered from any process
-let approvals = Approvals::new();             // answered while the turn waits
+let approvals = Approvals::new();
 let policy = Policy::new()
     .resources("web_fetch", Resources::host("url"))
-    .default_for("read", Effect::Allow)
+    .allow(["read", "grep", "glob"])
     .default(Effect::Ask);
 
 let rt = Runtime::builder()
     .provider(providers::from_env()?)
-    .runner(Actions::new().journal(durable.clone()))
-    .hooks(durable.hooks())
-    .hooks(durable.gates([waits.gate_by(|a| a.name == "deploy", "approval")]))
-    .hooks(policy.hooks(&approvals))
+    .runner(Actions::new().authorize(policy).approvals(&approvals))
     .build();
 ```
 
-Each line adds one thing, and any of the hooks can go:
+The same rules, with answers that may come days later, from another process:
 
-| Line | What it adds |
-| --- | --- |
-| `.runner(Actions::new().journal(durable.clone()))` | Runs each call in a fixed order: replay, authorize, mark started, run, record, keeping each call in `durable`'s `Storage`, so a restart replays what finished. `Actions::new().journal(MemoryJournal::new())` keeps them only while the process runs. |
-| `Durable::new(storage, code, on_resume)` | `on_resume` decides each call a resuming batch finds started without an outcome, as after a crash, and, when `code` names the code running now, each call that finished under other code: replay it, run it again, refuse it, wait for a person, or answer it with what the app found out. It is async, so it can ask the system the call wrote to. |
-| `.hooks(durable.hooks())` | After a restart, the session's unanswered calls go back through `Actions` instead of being interrupted. |
-| `.hooks(durable.gates(…))` | Waits answered from any process, hours later if need be. |
-| `.hooks(policy.hooks(&approvals))` | Rules that allow, ask about or deny each action, asking through `approvals`. |
+```rust
+use manifatura::durable::{Durable, DurableActions, FileStorage, Recovery};
+use manifatura::store::JsonlStore;
 
-The hook bundles can be registered in any order: each answers `Authorize`, and every one must allow. [`examples/actions.rs`](../examples/actions.rs) runs this composition.
+let durable = Durable::from(FileStorage::open(".myapp/durable")?)
+    // Safe to run again after a crash; anything else cut short waits for a person.
+    .recovery(Recovery::new().retry(["read", "grep", "glob"]));
+let approvals = durable.approvals();
+
+let rt = Runtime::builder()
+    .provider(providers::from_env()?)
+    .store(JsonlStore::new(".myapp/sessions")?)   // the conversation, which must outlive the process too
+    .runner(Actions::new().authorize(policy).durable(durable))
+    .build();
+```
+
+A person at a prompt, with calls that survive a crash, is `.approvals(&approvals).journal(durable)`: whoever is set last answers, and `.journal` leaves that alone.
+
+The runner brings the hooks it needs, so there is nothing else to register. It runs for every agent of the runtime; an agent with a runner of its own (`Agent::runner`) uses that one, rules included. Rules for one agent can go on the agent as hooks (`Agent::hooks(policy.hooks())`): they are heard beside the runner's. [`examples/actions.rs`](../examples/actions.rs) runs the second composition.
 
 ## What `Actions` does with a call
 
 The `ToolCall` hooks run first and change the call as they like, such as repairing its input. `Actions` then sees the call as it will run:
 
 1. **Replay.** If its journal has the call, a completed one gives back its outcome and its state writes and custom records, and doesn't run. One that started and has no outcome does what the journal says. A different call under the same id (another tool or other input) suspends the turn (`changed_call`). A turn aborted while the journal looks a call up, as a journal asking another system whether the call took effect may take a while, ends the call `ToolFailure::Interrupted`.
-2. **Authorize.** It asks the `Authorize` hooks about the call. The first that denies decides, and the call fails `ToolFailure::Denied`. The first that suspends pauses the turn (`ToolFailure::Suspended`). With no hook, the call is allowed.
+2. **Authorize.** It asks the `Authorize` hooks about the call, then puts what they ask to whoever answers. A refusal fails the call `ToolFailure::Denied`. An answer that comes later pauses the turn (`ToolFailure::Suspended`). With no hook, the call is allowed.
 3. **Mark started** in the journal.
 4. **Run** the tool.
 5. **Record** its outcome in the journal, before any `ToolResult` hook words it.
@@ -67,9 +69,16 @@ When the journal fails, the call is suspended (`journal`) rather than run unreco
 
 ## Authorize
 
-`Authorize` is a hook event of `manifatura-actions`. It holds an `Action` (a name, an input, and the call's id when it is a tool call), and the tool when there is one. An `Authorization` answers it: `Allow`, `Deny(reason)`, or `Suspend { kind, data }`.
+`Authorize` is a hook event of `manifatura-actions`. It holds an `Action` (a name, an input, and the call's id when it is a tool call), and the tool when there is one. An `Authorization` answers it: `Allow`, `Deny(reason)`, `Ask(questions)`, or `Suspend { kind, data }`.
 
-The rule of the event: every hook registered must allow. The first that denies or suspends answers, and the rest aren't asked. With no hook registered, nothing objects, so the action is allowed. What is checked is what the app registers: `Actions` with only a journal runs every call, as a runtime without it does. An app that leaves out its policy or approval hooks runs every call too, and nothing can tell it apart from one that means to, so register them where the runtime is built. The opposite mistake is caught: those bundles bring `required()`, which stops a turn whose runner would never ask them.
+The rules are heard in the order registered, and nobody is asked until all of them were:
+
+- **`Allow`** is no objection. It never answers for another rule that asks.
+- **`Deny`** decides at once, whatever the others say, so nobody is asked about a call that is refused anyway.
+- **`Ask`** wants a person's answer. The rules after it are still heard. Then `Actions` asks once for each `kind`, so two rules asking for an `approval` are one question, and one asking for another kind is a second.
+- **`Suspend`** pauses the turn at once, for a hook that does its own waiting.
+
+With no hook registered, nothing objects, so the action is allowed. What is checked is what the app registers: `Actions` without rules runs every call, as a runtime without it does, and nothing can tell an app that forgot its policy from one that means to run everything. The opposite mistake is caught: rules registered on an agent bring `required()`, which stops a turn whose runner would never ask them.
 
 ```rust
 use manifatura::actions::{Authorization, Authorize};
@@ -87,6 +96,24 @@ fn no_internal_hosts() -> Hooks {
 }
 ```
 
+A rule of your own asks with a `Question`. `kind` names an approval of its own, and `remember` hears the answer, to keep what it grants:
+
+```rust
+use manifatura::actions::{Question, Request};
+
+fn production_needs_an_operator() -> Hooks {
+    Hooks::new().on(|e: Authorize, cx| async move {
+        if e.action.input["target"] != "production" {
+            return Authorization::Allow;
+        }
+        let request = Request::from_hook(&cx, e.action).reason("it changes production");
+        Authorization::ask(Question::new(request).kind("operator"))
+    })
+}
+```
+
+When several rules ask as one question, it shows the first one's scope with every reason, and offers no grant to remember: "always" is kept for the first rule only, since its scope is what was shown.
+
 A tool asks about what it finds while it runs with `actions::authorize`:
 
 ```rust
@@ -98,12 +125,25 @@ if let Authorization::Deny(why) = actions::authorize(&cx, connect).await {
 
 A tool never asks about its own call: `Actions` did that before it ran. `web_fetch` asks this way before following a redirect to another host, as a `web_fetch` of where it goes.
 
-The bundles that answer `Authorize` (`ask`, `Approvals::ask_by`, `Policy::hooks`, `Durable::gates`) bring `actions::required()`. It stops a turn whose runner isn't `Actions` (`no_actions_runner`), since its hooks would never be asked. When a turn paused by one of them resumes in the same process, it continues the batch: `Actions` replays the calls that finished and asks about the paused one again.
+What a running tool asks goes through the same rules, and to the same person when one is there. A tool can't pause for an answer that comes later, so with `.durable(…)`, or nobody to ask, what a rule asks about is refused.
+
+When a paused turn resumes in the same process, it continues the batch: `Actions` replays the calls that finished and asks about the paused one again.
 
 ## Journals
 
 `Journal` is what `Actions` consults: `lookup`, `start` and `record`. `MemoryJournal` keeps one batch per session in memory, which is enough to resume a paused batch in the same process. `manifatura-durable`'s `Durable` keeps calls in `Storage`, for a restart. Another journal checks itself against the contract with `manifatura_testing::JournalChecks` (the `actions` feature of `manifatura-testing`).
 
+### A key for each call
+
+`CallKey::of(&cx)`, in a tool, is the session, batch and id of the call it runs for. It is the same each time the call starts, in any process, so a service that takes an idempotency key can use it to do the work once:
+
+```rust
+let charge = Tool::new("charge", "Charge the customer.").run(|c: Charge, cx| async move {
+    let key = CallKey::of(&cx).map(|k| k.to_string());   // None when detached
+    billing::charge(c, key).await
+});
+```
+
 ## Asking a person
 
-`actions::ask(names, asker)`, `ask_when(check, asker)` and `ask_by(check, scope, asker)` ask through a callback; `Approvals` keeps each question as a pending request any client can answer. See [approvals](approvals.md).
+`actions::ask(names)`, `ask_when(check)` and `ask_by(check, scope)` are rules for an app without a policy: they ask about the calls they pick. `Approvals` keeps each question as a pending request any client can answer; `.on_approval` answers through a callback. See [approvals](approvals.md). An `Approver` of your own gets the action and the questions, one of each kind, and answers them (`Asked::Answered`) or suspends the call (`Asked::Suspend`).

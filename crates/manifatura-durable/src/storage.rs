@@ -170,8 +170,7 @@ pub struct CallEntry {
     /// How many times it started, across processes.
     #[serde(default)]
     pub starts: u32,
-    /// The kinds [`Durable::gates`](crate::Durable::gates) asked for since it last started, the
-    /// one waited for last. Once that wait is allowed, so are all of them. Empty for a wait
+    /// The kinds of approval its rules asked for since it last started, the one waited for last. Once that wait is allowed, so are all of them. Empty for a wait
     /// `on_resume` asked for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asked: Vec<String>,

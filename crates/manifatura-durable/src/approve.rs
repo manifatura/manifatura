@@ -1,18 +1,15 @@
 use std::fmt;
 use std::sync::Arc;
 
-use manifatura_actions::Action;
 use manifatura_core::{SessionId, ToolResult};
-use serde_json::json;
 
-use crate::durable::{Gate, GateDecision};
 use crate::storage::{PendingWait, Storage, StorageError, WaitDecision};
 
 /// Approvals that outlive the process, kept in [`Storage`].
 ///
-/// Unlike `actions::Approvals`, whose requests wait in memory while the turn waits,
-/// `DurableApprovals` suspends the turn ([`GateDecision::Suspend`]) and keeps the request in
-/// [`Storage`]. Any process can list and answer it, then call
+/// Unlike `actions::Approvals`, whose requests wait in memory while the turn waits, a question
+/// put to [`Durable`](crate::Durable) suspends the turn and stays in [`Storage`]. Any process
+/// can list and answer it here, then call
 /// [`Session::resume`](manifatura_core::Session::resume).
 #[derive(Clone)]
 pub struct DurableApprovals {
@@ -29,25 +26,6 @@ impl DurableApprovals {
     /// Approvals kept in `storage`, the [`Durable`](crate::Durable)'s own.
     pub fn new(storage: Arc<dyn Storage>) -> Self {
         Self { storage }
-    }
-
-    /// A [`Gate`] for [`Durable::gates`](crate::Durable::gates) that suspends each call `when`
-    /// picks, waiting for `kind`, with the tool's name and input to show.
-    pub fn gate_by<F>(&self, when: F, kind: impl Into<String>) -> Gate
-    where
-        F: Fn(&Action) -> bool + Send + Sync + 'static,
-    {
-        let kind = kind.into();
-        Gate::new(move |action, _cx| {
-            if when(action) {
-                GateDecision::Suspend {
-                    kind: kind.clone(),
-                    data: json!({ "tool": action.name, "input": action.input }),
-                }
-            } else {
-                GateDecision::Allow
-            }
-        })
     }
 
     /// The pending waits, of one `session` or of all.

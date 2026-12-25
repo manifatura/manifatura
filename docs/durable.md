@@ -1,12 +1,12 @@
 # Durable execution
 
-`manifatura-durable` makes turns survive a crash and long waits, such as hours for a person's approval, and never runs a call twice unasked. It is a journal for the `Actions` runner of [`manifatura-actions`](actions.md), so core and the session's `Store` stay as they are.
+`manifatura-durable` makes turns survive a crash and long waits, such as hours for a person's approval, and never runs a call twice unasked. It adds to the `Actions` runner of [`manifatura-actions`](actions.md), so core, the session's `Store` and the app's rules stay as they are.
 
 Enable it with the `durable` feature on `manifatura`, or depend on `manifatura-durable` directly.
 
 ## Two places, two jobs
 
-- **The session's `Store`** keeps the conversation, append-only.
+- **The session's `Store`** keeps the conversation, append-only. It has to outlive the process too, as `JsonlStore` does: resuming a session with no messages stops the turn (`no_history`), and the calls and answers stay in `Storage`.
 - **`Storage`** keeps the calls of the batch in flight: started, completed (with the call's state writes and custom records), failed, or waiting for an answer (`PendingWait`).
 
 Each call is kept under its session, the entry of the assistant message that made it, and its id, with the tool and input it was recorded for: a different call under the same id is never replayed. A session keeps one batch: a call of a new batch drops the session's previous one, whose results the session has recorded by then. `Storage::clear_session` drops a session's last batch when nothing will follow.
@@ -15,33 +15,25 @@ Each call is kept under its session, the entry of the assistant message that mad
 
 ## Composing it
 
-`Durable` has two parts, each registered where it belongs, and each refuses to work without the other:
+`.durable(…)` on `Actions` keeps each call in `Storage`, and each question its rules ask:
 
 ```rust
-use std::sync::Arc;
 use manifatura::actions::Actions;
-use manifatura::durable::{Resume, Durable, DurableApprovals, FileStorage, Storage};
+use manifatura::durable::{Durable, DurableActions, FileStorage, Recovery};
+use manifatura::policy::{Effect, Policy};
+use manifatura::store::JsonlStore;
 use manifatura::{Agent, Runtime, SessionId, TurnOutcome};
-use serde_json::json;
 
-let storage: Arc<dyn Storage> = Arc::new(FileStorage::open("./durable")?);
-let approvals = DurableApprovals::new(storage.clone());
-let durable = Durable::new(storage, None, |r| async move {
-    match r.call.name.as_str() {
-        // Safe to run again after a crash; anything else waits for a person.
-        "read" | "grep" | "glob" => Resume::RunAgain,
-        _ => Resume::Suspend {
-            kind: "interrupted".into(),
-            data: json!({ "tool": r.call.name, "input": r.call.input }),
-        },
-    }
-});
+let durable = Durable::from(FileStorage::open("./durable")?)
+    // Safe to run again after a crash; anything else cut short waits for a person.
+    .recovery(Recovery::new().retry(["read", "grep", "glob"]));
+let approvals = durable.approvals();
+let policy = Policy::new().allow(["read", "grep", "glob"]).default(Effect::Ask);
 
 let rt = Runtime::builder()
     .provider(provider)
-    .runner(Actions::new().journal(durable.clone()))   // the journal
-    .hooks(durable.hooks())                            // unanswered calls go back through it
-    .hooks(durable.gates([approvals.gate_by(|a| a.name == "exec_command", "approval")]))
+    .store(JsonlStore::new("./sessions")?)
+    .runner(Actions::new().authorize(policy).durable(durable))
     .build();
 
 let session = rt.session(&Agent::new("Be helpful."), SessionId::from("job-1"));
@@ -52,55 +44,20 @@ if let TurnOutcome::Suspended(s) = session.prompt("Clean up the build").await?.w
 }
 ```
 
-- Without `durable.hooks()`, a call is suspended (`journal`) rather than run unrecorded, since unanswered calls would be interrupted after a restart.
-- Without `Actions` keeping `durable` as its journal, `durable.hooks()` stops the turn (`no_durable_journal`).
+`DurableApprovals` lists what waits (`pending`) and answers it: `allow`, `deny`, or `supply_result` to answer the call without running it. An answer covers the call: it can't yet say "always" or keep a grant, as [`Approvals`](approvals.md#pending-requests) can.
 
-With `manifatura-policy` or `actions::Approvals` too, register their hooks beside the gates, in any order: see [actions](actions.md#the-whole-composition).
+For a person at a prompt, with calls that survive a crash, use `Durable` as the journal alone: `Actions::new().authorize(policy).approvals(&approvals).journal(durable)`.
 
-### Gates decide tool calls only
+What a tool asks while it runs (`actions::authorize`), such as `web_fetch` following a redirect to another host, goes through the same rules. A tool can't pause halfway for an answer that may come tomorrow, so what a rule asks about is refused; allow by rule the hosts it may follow.
 
-A gate isn't asked about what a tool asks to authorize while it runs (`actions::authorize`), such as `web_fetch` following a redirect to another host: a tool can't pause halfway for an answer that may come tomorrow. With no other hook answering [`Authorize`](actions.md#authorize), those actions are allowed.
+## Answers
 
-`Policy::hooks` answers them, so an app that registers it beside its gates is covered. An app whose gate calls `Policy::decide` itself, to keep every question in `Storage`, needs a hook for the rest, or a `deny` rule for a host won't stop a redirect to it:
+Every rule is heard about a call, before anything waits and again once a wait is allowed:
 
-```rust
-use manifatura::actions::{Authorization, Authorize};
-use manifatura::policy::{Context, Effect};
-
-let agent = agent
-    .hooks(durable.gates([policy_gate(policy.clone())]))   // your gate, on `Policy::decide`
-    .on(move |e: Authorize, cx| {
-        let policy = policy.clone();
-        async move {
-            if e.action.is_call() {
-                return Authorization::Allow;   // the gate decides calls
-            }
-            let context = Context::new(cx.session_id()).agent(cx.agent_name());
-            match policy.decide(&e.action, context).effect {
-                Effect::Allow => Authorization::Allow,
-                Effect::Deny => Authorization::Deny("a rule denies it".into()),
-                Effect::Ask => Authorization::Deny("nobody can be asked while a tool runs".into()),
-            }
-        }
-    });
-```
-
-## Several gates
-
-Every gate is asked about a call, before anything waits and again once a wait is allowed:
-
-- **A denial wins,** whatever the other gates say and whatever was allowed: a rule that starts to deny while a call waits refuses it.
-- **An answer allows one kind of wait.** A gate that suspends for another kind waits for an answer of its own, with a new token. The call runs once every kind asked for was allowed. Gates that wait for the same kind share one answer.
-- **It holds for one start.** A call that was allowed, started and crashed is asked about again if `on_resume` runs it again.
-- **Allowing a call `on_resume` suspended** says to run it, so gates don't ask about it again. They can still deny it.
-
-```rust
-// Needs both, one after the other.
-durable.gates([
-    approvals.gate_by(|a| a.name == "deploy", "team"),
-    approvals.gate_by(|a| a.input["target"] == "production", "production"),
-])
-```
+- **A denial wins,** whatever the other rules say and whatever was allowed: a rule that starts to deny while a call waits refuses it.
+- **An answer allows one kind of approval.** A rule that asks for another [`kind`](actions.md#authorize) waits for an answer of its own, with a new token. The call runs once every kind asked for was allowed. Rules that ask for the same kind share one answer.
+- **It holds for one start.** A call that was allowed, started and crashed is asked about again if recovery runs it again.
+- **Allowing a call recovery suspended** says to run it, so nobody is asked about it again. A rule can still deny it.
 
 ## What happens on resume
 
@@ -108,42 +65,46 @@ durable.gates([
 | --- | --- |
 | nothing | Asks the `Authorize` hooks, then runs it. |
 | `Completed`, `Failed` under the same code, or with no `code` given | Replays the outcome, its state writes and custom records; the tool doesn't run. |
-| `Started`, no outcome | What `on_resume` says: `RunAgain` asks about it and runs it again; `Replay` answers `ToolFailure::Interrupted`; `Deny` refuses it; `Suspend` waits for a person, who allows it, refuses it, or gives its result; `Answer` gives the outcome the app found out, kept as the call's and replayed from then on. |
-| `Completed`, `Failed` under other code | When `Durable::new` was given a `code` and the call was kept under another: what `on_resume` says, as above, with `Replay` answering the kept outcome. |
-| `Waiting` | Suspends the turn again, with the same token, whether a gate or `on_resume` asked. |
-| `Answered` | Allowed: asked about again, as [several gates](#several-gates) says. Denied: fails `ToolFailure::Denied`. A result: answered with it, without running the tool. |
+| `Started`, no outcome | What [recovery](#recovery) says: `RunAgain` asks about it and runs it again; `Replay` answers `ToolFailure::Interrupted`; `Deny` refuses it; `Suspend` waits for a person, who allows it, refuses it, or gives its result; `Answer` gives the outcome the app found out, kept as the call's and replayed from then on. |
+| `Completed`, `Failed` under other code | When `Durable` was given a `version` and the call was kept under another: what recovery says, as above, with `Replay` answering the kept outcome. |
+| `Waiting` | Suspends the turn again, with the same token, whether a rule or recovery asked. |
+| `Answered` | Allowed: asked about again, as [answers](#answers) says. Denied: fails `ToolFailure::Denied`. A result: answered with it, without running the tool. |
 | another tool or input | Suspends the turn (`changed_call`). |
 
-`on_resume` gets a `Resuming`: the call and its `key` (session, batch and call id), whether its outcome is kept, the `code` that recorded it, and `starts`, how many times it started across processes. Give `Durable::new` a `code`, such as the app's version, to be asked about calls a deploy left finished under other code; with `None`, those are replayed. `starts` tells a call that brings the process down each time it runs, which the app can stop running again:
+## Recovery
+
+`Recovery` says what happens to a call that started and has no outcome:
 
 ```rust
-let durable = Durable::new(storage, Some(env!("CARGO_PKG_VERSION").into()), |r| async move {
-    match r.call.name.as_str() {
-        _ if r.finished => Resume::Replay,
-        "read" | "grep" if r.starts < 3 => Resume::RunAgain,
-        _ => Resume::Suspend { kind: "interrupted".into(), data: json!({ "tool": r.call.name }) },
-    }
-});
+let durable = Durable::from(storage)
+    .version(env!("CARGO_PKG_VERSION"))
+    .recovery(
+        Recovery::new()
+            .retry(["read", "grep"])   // safe to run again
+            .max_starts(3)             // but not one that brings the process down each time
+            .reconcile("open_pr", find_the_pr),
+    );
 ```
+
+Anything it doesn't name waits for a person (`interrupted`), as does everything without a `Recovery`. A finished call is always replayed, under whatever version it finished.
+
+For any other decision, `Durable::new(storage, code, on_resume)` takes a function instead. It gets a `Resuming`: the call and its `key` (session, batch and call id), whether its outcome is kept (`finished`), the `code` that recorded it, and `starts`, how many times it started across processes. With a `code`, such as the app's version, it is also asked about calls a deploy left finished under other code; with `None`, those are replayed.
 
 ### Finding out what a call did
 
-A call that started and has no outcome may have taken effect: the process asked for a pull request and stopped before the answer. Running it again may open a second one; answering `Interrupted` leaves the model to guess. `on_resume` is async, so it can ask the system the call wrote to, and answer with what it finds:
+A call that started and has no outcome may have taken effect: the process asked for a pull request and stopped before the answer. Running it again may open a second one; answering `Interrupted` leaves the model to guess. `reconcile` is async, so it can ask the system the call wrote to, and answer with what it finds:
 
 ```rust
-let durable = Durable::new(storage, Some(VERSION.into()), move |r| {
+let recovery = Recovery::new().reconcile("open_pr", move |r| {
     let forge = forge.clone();
     async move {
-        if r.finished || r.call.name != "open_pr" {
-            return Resume::Replay;
-        }
-        match timeout(Duration::from_secs(10), forge.pr_from_branch(&r.call.input)).await {
+        match timeout(Duration::from_secs(10), forge.pr_marked(&r.key.to_string())).await {
             // It took effect: its result is the pull request.
             Ok(Ok(Some(pr))) => Resume::Answer(Recorded::new(Ok(ToolResult::ok(pr.url)))),
             // It didn't: opening it is safe.
             Ok(Ok(None)) => Resume::RunAgain,
             // No way to tell: a person decides.
-            _ => Resume::Suspend { kind: "unknown_outcome".into(), data: json!({ "tool": r.call.name }) },
+            _ => Resume::suspend("unknown_outcome"),
         }
     }
 });
@@ -151,7 +112,7 @@ let durable = Durable::new(storage, Some(VERSION.into()), move |r| {
 
 - `Answer` is kept as the call's outcome under this code, with the state writes and custom records it carries, and replayed from then on; the tool doesn't run.
 - The lookup and its clients are the app's, and so is how long it may take. An aborted turn stops it; the call stays started, and the next resume asks again.
-- A tool can make the lookup exact by marking what it makes with its `key`, such as the session and call id in a pull request's body, so the lookup searches for that mark rather than guessing from the input.
+- The tool makes the lookup exact by marking what it makes with [`CallKey::of(&cx)`](actions.md#a-key-for-each-call), such as a line in the pull request's body, which is the `key` the lookup gets.
 - When the lookup has to run elsewhere or wait long, suspend instead: the app's own worker finds the wait with `pending_waits`, answers it with `WaitDecision::Result`, and resumes the session.
 
 ## What runs again on resume
@@ -162,9 +123,9 @@ Resuming runs the turn on from the session's history. The journal keeps what eac
 | --- | --- |
 | `Input` | Doesn't run: there is no new input. |
 | `SessionStart`, `TurnStart` | Run again. |
-| `UnfinishedCalls` | `durable.hooks()` answers it, sending the calls back through `Actions`; the first answer that continues wins, so hooks after it aren't asked. |
+| `UnfinishedCalls` | `Durable` answers it, sending the calls back through `Actions`; the first answer that continues wins, so hooks after it aren't asked. |
 | `ToolCall` | Runs again for every unfinished call, replayed or not. |
-| `Authorize` | Only for a call that runs: one never started, one `on_resume` runs again, one an answer allows. Not for a replayed one. |
+| `Authorize` | Only for a call that runs: one never started, one recovery runs again, one an answer allows. Not for a replayed one. |
 | `ToolResult` | Runs again for every unfinished call, on the replayed outcome too. |
 | `Step`, `Request`, `Response`, `StepEnd`, `TurnEnd` | The turn goes on to its next model call. |
 
@@ -181,8 +142,11 @@ A hook that does something outside the session, such as posting a message, does 
 | `on_resume` can answer a call with what it found out, kept and replayed, with its custom records | `on_resume_can_answer_a_started_call_with_what_it_finds`, `an_answer_replaces_what_other_code_kept` |
 | An abort while a call is looked up interrupts it | `an_abort_while_the_journal_looks_up_interrupts_the_call` (`crates/manifatura-actions/tests/actions.rs`) |
 | A wait suspends again with the same token until answered, from any process | `a_turn_survives_a_restart_and_replays_what_finished`, `an_unanswered_wait_never_runs_the_call` |
-| Every gate is asked: a denial wins, and each kind needs its own answer | `each_kind_of_wait_needs_its_own_answer`, `a_denial_wins_over_an_answer` |
-| An answer holds for one start; allowing an interrupted call covers its gates | `an_answer_holds_for_one_start`, `allowing_an_interrupted_call_covers_its_gates` |
+| Every rule is heard: a denial wins, and each kind needs its own answer | `each_kind_of_wait_needs_its_own_answer`, `a_denial_wins_over_an_answer` |
+| An answer holds for one start; allowing an interrupted call covers its rules | `an_answer_holds_for_one_start`, `allowing_an_interrupted_call_covers_its_rules` |
+| The same rules ask a person now, or one who answers after a restart | `the_same_rules_ask_live_or_across_a_restart` (`crates/manifatura/tests/composed.rs`) |
+| `Recovery` replays what finished and repeats only what it names | `recovery_replays_what_finished_and_repeats_only_what_it_names` (`crates/manifatura/tests/composed.rs`) |
+| Resuming without the session's history stops, and keeps the answer | `resuming_without_the_sessions_history_stops` |
 | An answer allows, refuses or gives the result | `a_turn_survives_a_restart_and_replays_what_finished`, `an_answer_can_refuse_a_call_or_give_its_result` |
 | Another call under a recorded id is never replayed | `a_different_call_under_a_recorded_id_is_never_replayed` |
 | A session keeps one batch, which survives a restart | `a_batch_is_kept_until_the_next_and_survives_a_restart_uncommitted` |

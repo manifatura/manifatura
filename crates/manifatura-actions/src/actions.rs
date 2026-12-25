@@ -25,8 +25,8 @@ use crate::{
 ///    writes and doesn't run; a started one does what the journal says; a changed one (another
 ///    tool or other input under the same key) suspends. A turn aborted while the journal looks
 ///    the call up stops the lookup, and the call is [`ToolFailure::Interrupted`].
-/// 2. **Authorize.** It asks the [`Authorize`] hooks about the call as it will run. A denial
-///    becomes [`ToolFailure::Denied`]; a suspension, [`ToolFailure::Suspended`]. A turn
+/// 2. **Authorize.** It asks the [`Authorize`] hooks about the call as it will run, then puts
+///    what they ask to whoever answers. A denial becomes [`ToolFailure::Denied`]; a suspension, [`ToolFailure::Suspended`]. A turn
 ///    aborted before they answer stops the hooks waiting, and the call, which never ran, is
 ///    [`ToolFailure::Interrupted`].
 /// 3. **Mark started** in the journal.
@@ -34,19 +34,28 @@ use crate::{
 /// 5. **Record** its outcome, before any `ToolResult` hook words it, with what it wrote.
 ///
 /// A journal error at any step suspends the call (`kind` `journal`) rather than run it
-/// unrecorded. Its journal is the app's choice: [`MemoryJournal`](crate::MemoryJournal) for
-/// this process, or one that survives a restart.
+/// unrecorded.
 ///
-/// Set it as the runtime's runner. The hooks that answer [`Authorize`] are registered as any
-/// hooks are, in any order:
+/// It composes three choices, each its own piece:
+///
+/// - what needs approval: [`authorize`](Self::authorize), with a policy or `Authorize` hooks;
+/// - who answers: [`approvals`](Self::approvals), [`on_approval`](Self::on_approval) or an
+///   [`approver`](Self::approver). With none, a call that needs approval is suspended
+///   (`no_approver`);
+/// - what is kept: [`journal`](Self::journal), in memory unless set.
+///
+/// Set it as the runtime's runner, or an agent's; it brings the hooks it needs.
 ///
 /// ```
-/// use manifatura_actions::{Actions, Answer, MemoryJournal};
-/// use manifatura_core::{Agent, Runtime};
+/// use manifatura_actions::{Actions, Answer, ask};
+/// use manifatura_core::Runtime;
 ///
 /// let runtime = Runtime::builder()
-///     .runner(Actions::new().journal(MemoryJournal::new()))
-///     .hooks(manifatura_actions::ask(["exec_command"], |_| async { Answer::Allow }))
+///     .runner(
+///         Actions::new()
+///             .authorize(ask(["exec_command"]))
+///             .on_approval(|_| async { Answer::Allow }),
+///     )
 ///     .build();
 /// # let _ = runtime;
 /// ```
@@ -236,8 +245,8 @@ impl ToolRunner for Actions {
     }
 }
 
-/// The hooks every bundle that relies on [`Actions`] brings, such as [`ask`](crate::ask) and a
-/// policy's: registering several of them is harmless.
+/// The hooks every bundle of rules brings, such as [`ask`](crate::ask) and a policy's, for when
+/// it is registered on an agent: registering several of them is harmless.
 ///
 /// - At the start of a turn, it stops the turn (`Error::Stopped`, kind `no_actions_runner`)
 ///   when the session's runner isn't [`Actions`]: [`Authorize`] hooks would never be asked.

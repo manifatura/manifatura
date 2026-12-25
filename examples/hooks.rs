@@ -1,7 +1,7 @@
 //! Behaviour as hooks: the loop decides nothing, the app composes what it wants.
 //!
-//! - an approval: `delete_note` asks on the terminal before it runs (`actions::ask`, with the
-//!   `Actions` runner that asks it);
+//! - an approval: `delete_note` asks on the terminal before it runs (`actions::ask`, a rule, and
+//!   the `Actions` runner that asks);
 //! - the words the model reads when a call fails, the agent's own;
 //! - an input hook: `/notes` is answered locally, without a model call;
 //! - a context meter after every step;
@@ -25,8 +25,9 @@ struct Note {
     text: String,
 }
 
-/// Your UI: asks on the terminal whether `action` may happen.
-async fn ask_on_the_terminal(action: actions::Action) -> actions::Answer {
+/// Your UI: asks on the terminal whether the action may happen.
+async fn ask_on_the_terminal(request: actions::Request) -> actions::Answer {
+    let action = request.action;
     let question = format!("\nallow {} {}? [y/N] ", action.name, action.input);
     let yes = tokio::task::spawn_blocking(move || {
         eprint!("{question}");
@@ -60,7 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let agent = Agent::new("You keep the user's notes with your tools.")
         .tools([&add, &delete])
-        .hooks(actions::ask(["delete_note"], ask_on_the_terminal))
+        .hooks(actions::ask(["delete_note"]))
         // The loop reports why a call has no result; the agent says it to the model.
         .on(|mut e: hook::ToolResult, _cx| async move {
             if let Err(failure) = &e.result {
@@ -98,7 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = Runtime::builder()
         .provider(providers::from_env()?)
         // Asks the `Authorize` hooks, such as the one `ask` added, before each call runs.
-        .runner(actions::Actions::new().journal(actions::MemoryJournal::new()))
+        .runner(actions::Actions::new().on_approval(ask_on_the_terminal))
         .build();
     let session = rt.session(&agent, SessionId::new());
     let prompt = std::env::args().skip(1).collect::<Vec<_>>().join(" ");

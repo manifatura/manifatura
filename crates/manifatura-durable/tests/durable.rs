@@ -2,13 +2,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use manifatura_actions::{Actions, MemoryJournal, Recorded};
+use manifatura_actions::{Actions, Authorization, Authorize, Question, Recorded, Request, ask};
 use manifatura_core::{
     Agent, Content, Entry, Error, Hooks, MemoryStore, Message, RECORD_VERSION, Record, Role,
     Runtime, SessionId, Store, Tool, ToolCall, ToolCx, ToolResult, TurnOutcome, new_id,
 };
 use manifatura_durable::{
-    BatchKey, CallEntry, CallRecord, Durable, DurableApprovals, FileStorage, Gate, GateDecision,
+    BatchKey, CallEntry, CallRecord, Durable, DurableActions, DurableApprovals, FileStorage,
     MemoryStorage, Resume, Resuming, Storage, WaitDecision,
 };
 use manifatura_testing::ScriptedProvider;
@@ -30,16 +30,18 @@ impl Drop for TempDir {
     }
 }
 
-/// A runtime composed for durable execution: `Actions` with `durable` as its journal, durable's
-/// hooks, and `more`.
-fn runtime(p: &ScriptedProvider, store: Arc<dyn Store>, durable: &Durable, more: Hooks) -> Runtime {
+/// A runtime over `durable`, with `rules`.
+fn runtime(
+    p: &ScriptedProvider,
+    store: Arc<dyn Store>,
+    durable: &Durable,
+    rules: Hooks,
+) -> Runtime {
     Runtime::builder()
         .provider(p.clone())
         .store(store)
         .model("m")
-        .runner(Actions::new().journal(durable.clone()))
-        .hooks(durable.hooks())
-        .hooks(more)
+        .runner(Actions::new().authorize(rules).durable(durable.clone()))
         .build()
 }
 
@@ -147,8 +149,10 @@ async fn a_turn_survives_a_restart_and_replays_what_finished() {
         let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(&tmp.0).unwrap());
         let approvals = DurableApprovals::new(storage.clone());
         let durable = Durable::new(storage, None, retry_only(&["read", "tail"]));
-        let gates = durable.gates([approvals.gate_by(|a| a.name == "exec", "approval")]);
-        (runtime(p, store.clone(), &durable, gates), approvals)
+        (
+            runtime(p, store.clone(), &durable, ask(["exec"])),
+            approvals,
+        )
     };
 
     // Process 1: [read, exec, tail]; `read` and `tail` finish, `exec` waits for approval.
@@ -230,12 +234,11 @@ async fn an_answer_can_refuse_a_call_or_give_its_result() {
     let durable = Durable::new(storage, None, retry_only(&[]));
     let runs = Arc::new(AtomicUsize::new(0));
     let agent = Agent::new("x").tool(counting_tool("danger", runs.clone(), "should-not-run"));
-    let gates = || durable.gates([approvals.gate_by(|a| a.name == "danger", "approval")]);
 
     let p = ScriptedProvider::new()
         .call("danger", json!({}))
         .text("understood");
-    let rt = runtime(&p, Arc::new(MemoryStore::new()), &durable, gates());
+    let rt = runtime(&p, Arc::new(MemoryStore::new()), &durable, ask(["danger"]));
     let s = rt.session(&agent, SessionId::from("s-deny"));
     let susp = s
         .prompt("go")
@@ -262,7 +265,7 @@ async fn an_answer_can_refuse_a_call_or_give_its_result() {
     let p2 = ScriptedProvider::new()
         .call("danger", json!({}))
         .text("got it");
-    let rt2 = runtime(&p2, Arc::new(MemoryStore::new()), &durable, gates());
+    let rt2 = runtime(&p2, Arc::new(MemoryStore::new()), &durable, ask(["danger"]));
     let s2 = rt2.session(&agent, SessionId::from("s-result"));
     let susp = s2
         .prompt("go")
@@ -548,7 +551,7 @@ async fn each_part_refuses_to_work_without_the_other() {
     let p = ScriptedProvider::new().call("t", json!({})).text("ok");
     let rt = Runtime::builder()
         .provider(p.clone())
-        .runner(Actions::new().journal(MemoryJournal::new()))
+        .runner(Actions::new())
         .hooks(durable.hooks())
         .build();
     let err = rt
@@ -723,10 +726,10 @@ async fn two_file_storages_answering_at_once_lose_nothing() {
     assert!(!lock.exists());
 }
 
-// Several gates.
+// Several rules.
 
 /// One session over the same store and storage, each `process` a new runtime with its own
-/// gates, one bundle per list.
+/// rules.
 struct Deploys {
     store: Arc<dyn Store>,
     storage: Arc<dyn Storage>,
@@ -748,10 +751,6 @@ impl Deploys {
         DurableApprovals::new(self.storage.clone())
     }
 
-    fn wait_for(&self, kind: &str) -> Gate {
-        self.approvals().gate_by(|a| a.name == "deploy", kind)
-    }
-
     async fn allow(&self, s: &manifatura_core::Suspended) {
         let token = s.data["token"].as_str().unwrap();
         self.approvals().allow(token).await.unwrap();
@@ -763,15 +762,13 @@ impl Deploys {
         p: ScriptedProvider,
         prompt: Option<&str>,
         on_resume: Resume,
-        bundles: Vec<Vec<Gate>>,
+        rules: Vec<Hooks>,
     ) -> (TurnOutcome, Vec<(String, bool)>) {
         let durable = Durable::new(self.storage.clone(), None, move |_| {
             std::future::ready(on_resume.clone())
         });
-        let hooks = bundles
-            .into_iter()
-            .fold(Hooks::new(), |h, gates| h.and(durable.gates(gates)));
-        let rt = runtime(&p, self.store.clone(), &durable, hooks);
+        let rules = rules.into_iter().fold(Hooks::new(), Hooks::and);
+        let rt = runtime(&p, self.store.clone(), &durable, rules);
         let agent = Agent::new("w").tool(counting_tool("deploy", self.runs.clone(), "deployed"));
         let s = rt.session(&agent, self.id.clone());
         let turn = match prompt {
@@ -786,22 +783,20 @@ impl Deploys {
         (outcome, results)
     }
 
-    async fn start(&self, bundles: Vec<Vec<Gate>>) -> TurnOutcome {
+    async fn start(&self, rules: Vec<Hooks>) -> TurnOutcome {
         let p = ScriptedProvider::new()
             .call("deploy", json!({}))
             .text("done");
-        self.process(p, Some("ship"), Resume::Replay, bundles)
-            .await
-            .0
+        self.process(p, Some("ship"), Resume::Replay, rules).await.0
     }
 
     async fn resume(
         &self,
         on_resume: Resume,
-        bundles: Vec<Vec<Gate>>,
+        rules: Vec<Hooks>,
     ) -> (TurnOutcome, Vec<(String, bool)>) {
         let p = ScriptedProvider::new().text("done");
-        self.process(p, None, on_resume, bundles).await
+        self.process(p, None, on_resume, rules).await
     }
 
     fn runs(&self) -> usize {
@@ -832,99 +827,95 @@ impl Deploys {
 }
 
 fn interrupted() -> Resume {
-    Resume::Suspend {
-        kind: "interrupted".into(),
-        data: json!({}),
-    }
+    Resume::suspend("interrupted")
+}
+
+/// Asks about every call, as an approval of its own `kind`.
+fn wait_for(kind: &'static str) -> Hooks {
+    Hooks::new().on(move |e: Authorize, cx| async move {
+        Authorization::ask(Question::new(Request::from_hook(&cx, e.action)).kind(kind))
+    })
+}
+
+fn deny() -> Hooks {
+    Hooks::new().on(|_: Authorize, _| async { Authorization::Deny("frozen".into()) })
 }
 
 #[tokio::test]
 async fn each_kind_of_wait_needs_its_own_answer() {
-    // In one bundle, and in one bundle each.
-    for split in [false, true] {
-        let d = Deploys::new();
-        let gates = || match split {
-            false => vec![vec![d.wait_for("team"), d.wait_for("production")]],
-            true => vec![vec![d.wait_for("team")], vec![d.wait_for("production")]],
-        };
-        let team = d.start(gates()).await.into_suspended().unwrap();
-        assert_eq!(team.kind, "team");
-        d.allow(&team).await;
+    let d = Deploys::new();
+    let rules = || vec![wait_for("team"), wait_for("production")];
+    let team = d.start(rules()).await.into_suspended().unwrap();
+    assert_eq!(team.kind, "team");
+    d.allow(&team).await;
 
-        let (out, _) = d.resume(Resume::Replay, gates()).await;
-        let production = out.into_suspended().expect("waits for the second kind");
-        assert_eq!((production.kind.as_str(), d.runs()), ("production", 0));
-        assert_ne!(production.data["token"], team.data["token"]);
-        d.allow(&production).await;
+    let (out, _) = d.resume(Resume::Replay, rules()).await;
+    let production = out.into_suspended().expect("waits for the second kind");
+    assert_eq!((production.kind.as_str(), d.runs()), ("production", 0));
+    assert_ne!(production.data["token"], team.data["token"]);
+    d.allow(&production).await;
 
-        let (_, results) = d.resume(Resume::Replay, gates()).await;
-        assert_eq!(results, [("deployed".to_string(), false)]);
-        assert_eq!(d.runs(), 1);
-    }
+    let (_, results) = d.resume(Resume::Replay, rules()).await;
+    assert_eq!(results, [("deployed".to_string(), false)]);
+    assert_eq!(d.runs(), 1);
 }
 
 #[tokio::test]
 async fn a_denial_wins_over_an_answer() {
-    let deny = || Gate::new(|_, _| GateDecision::Deny("frozen".into()));
-
-    // From the start: nobody is asked about a call another gate refuses.
+    // From the start: nobody is asked about a call another rule refuses.
     let d = Deploys::new();
-    let out = d.start(vec![vec![d.wait_for("team"), deny()]]).await;
+    let out = d.start(vec![wait_for("team"), deny()]).await;
     assert!(matches!(out, TurnOutcome::Replied(_)), "{out:?}");
     assert!(d.approvals().pending(None).await.unwrap().is_empty());
     assert_eq!(d.runs(), 0);
 
-    // A gate that started to refuse while the call waited, in the same bundle or another.
-    for split in [false, true] {
-        let d = Deploys::new();
-        let team = d.start(vec![vec![d.wait_for("team")]]).await;
-        d.allow(&team.into_suspended().unwrap()).await;
-        let gates = match split {
-            false => vec![vec![d.wait_for("team"), deny()]],
-            true => vec![vec![d.wait_for("team")], vec![deny()]],
-        };
-        let (out, results) = d.resume(Resume::Replay, gates).await;
-        assert!(matches!(out, TurnOutcome::Replied(_)), "{out:?}");
-        assert!(results[0].1, "{results:?}");
-        assert_eq!(d.runs(), 0);
-    }
+    // A rule that started to refuse while the call waited.
+    let d = Deploys::new();
+    let team = d.start(vec![wait_for("team")]).await;
+    d.allow(&team.into_suspended().unwrap()).await;
+    let (out, results) = d
+        .resume(Resume::Replay, vec![wait_for("team"), deny()])
+        .await;
+    assert!(matches!(out, TurnOutcome::Replied(_)), "{out:?}");
+    assert!(results[0].1, "{results:?}");
+    assert_eq!(d.runs(), 0);
 }
 
 #[tokio::test]
 async fn an_answer_holds_for_one_start() {
     let d = Deploys::new();
-    let gates = || vec![vec![d.wait_for("team")]];
-    let first = d.start(gates()).await.into_suspended().unwrap();
+    let rules = || vec![wait_for("team")];
+    let first = d.start(rules()).await.into_suspended().unwrap();
     d.allow(&first).await;
     d.crash_running().await;
 
-    let (out, _) = d.resume(Resume::RunAgain, gates()).await;
+    let (out, _) = d.resume(Resume::RunAgain, rules()).await;
     let again = out.into_suspended().expect("asked again");
     assert_eq!((again.kind.as_str(), d.runs()), ("team", 0));
     assert_ne!(again.data["token"], first.data["token"]);
     d.allow(&again).await;
-    d.resume(Resume::RunAgain, gates()).await;
+    d.resume(Resume::RunAgain, rules()).await;
     assert_eq!(d.runs(), 1);
 }
 
 #[tokio::test]
-async fn allowing_an_interrupted_call_covers_its_gates() {
+async fn allowing_an_interrupted_call_covers_its_rules() {
     for denied in [false, true] {
         let d = Deploys::new();
-        let gates = || vec![vec![d.wait_for("team"), d.wait_for("production")]];
-        d.start(gates()).await.into_suspended().unwrap();
+        let rules = || vec![wait_for("team"), wait_for("production")];
+        d.start(rules()).await.into_suspended().unwrap();
         d.crash_running().await;
 
-        let (out, _) = d.resume(interrupted(), gates()).await;
+        let (out, _) = d.resume(interrupted(), rules()).await;
         let wait = out.into_suspended().unwrap();
         assert_eq!(wait.kind, "interrupted");
         d.allow(&wait).await;
 
-        let mut gates = gates();
+        let mut rules = rules();
         if denied {
-            gates[0].push(Gate::new(|_, _| GateDecision::Deny("frozen".into())));
+            rules.push(deny());
         }
-        let (out, _) = d.resume(interrupted(), gates).await;
+        let (out, _) = d.resume(interrupted(), rules).await;
         assert!(matches!(out, TurnOutcome::Replied(_)), "{out:?}");
         assert_eq!(d.runs(), usize::from(!denied));
     }
@@ -933,10 +924,10 @@ async fn allowing_an_interrupted_call_covers_its_gates() {
 #[tokio::test]
 async fn an_unanswered_wait_never_runs_the_call() {
     let d = Deploys::new();
-    d.start(vec![vec![d.wait_for("team")]]).await;
+    d.start(vec![wait_for("team")]).await;
     d.crash_running().await;
 
-    // No gates: the wait is `on_resume`'s alone.
+    // Nothing asks now: the wait is `on_resume`'s alone.
     let mut tokens = Vec::new();
     for _ in 0..3 {
         let (out, _) = d.resume(interrupted(), Vec::new()).await;
@@ -960,4 +951,29 @@ fn an_entry_kept_before_asked_still_reads() {
     assert!(entry.asked.is_empty());
     // With nothing asked, it is written as it was.
     assert_eq!(serde_json::to_value(&entry).unwrap(), old);
+}
+
+/// The session's own store is gone, as when it was in memory: the turn stops rather than reply
+/// with nothing, and the answer is still there for a process that has the session.
+#[tokio::test]
+async fn resuming_without_the_sessions_history_stops() {
+    let d = Deploys::new();
+    let wait = d.start(vec![wait_for("team")]).await;
+    d.allow(&wait.into_suspended().unwrap()).await;
+
+    let durable = Durable::from(d.storage.clone());
+    let p = ScriptedProvider::new().text("hi");
+    let rt = runtime(&p, Arc::new(MemoryStore::new()), &durable, Hooks::new());
+    let s = rt.session(&Agent::new("w"), d.id.clone());
+    let err = s.resume().await.unwrap().wait().await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Stopped(s) if s.kind == "no_history"),
+        "{err:?}"
+    );
+
+    d.resume(Resume::Replay, vec![wait_for("team")]).await;
+    assert_eq!(d.runs(), 1);
+    // A first prompt isn't a resume.
+    let s = rt.session(&Agent::new("w"), SessionId::from("new"));
+    s.prompt("hi").await.unwrap().wait().await.unwrap();
 }

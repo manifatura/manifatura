@@ -1,6 +1,4 @@
-use manifatura_actions::{
-    Action, Actions, Answer, ApprovalEvent, Approvals, MemoryJournal, Request,
-};
+use manifatura_actions::{Action, Actions, Answer, ApprovalEvent, Approvals, Request};
 use manifatura_core::{SessionId, ToolCall};
 use serde_json::json;
 
@@ -173,7 +171,7 @@ async fn a_subagents_request_names_its_root() {
         .text("done");
     let rt = Runtime::builder()
         .provider(p)
-        .runner(Actions::new().journal(MemoryJournal::new()))
+        .runner(Actions::new().approvals(&approvals))
         .build();
     let parent = rt.session(&Agent::new("x"), SessionId::from("root"));
     let tool = manifatura_core::Tool::new("exec_command", "runs")
@@ -181,7 +179,7 @@ async fn a_subagents_request_names_its_root() {
     let agent = Agent::new("child")
         .name("child")
         .tool(tool)
-        .hooks(approvals.ask_by(|_| true, manifatura_actions::call_scope));
+        .hooks(manifatura_actions::ask_when(|_| true));
     let child = parent.child(&agent, SessionId::new()).await.unwrap();
     let (_, mut events) = approvals.watch();
     let turn = child.prompt("go").await.unwrap();

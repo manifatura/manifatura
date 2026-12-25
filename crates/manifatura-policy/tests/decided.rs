@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use manifatura_actions::{Action, Actions, Answer, ApprovalEvent, Approvals, MemoryJournal};
+use manifatura_actions::{Action, Actions, Answer, ApprovalEvent, Approvals};
 use manifatura_core::{Agent, Hooks, Record, Runtime, Session, SessionId, Tool};
 use manifatura_policy::{Context, Decided, Effect, Policy, Rules};
 use manifatura_testing::ScriptedProvider;
@@ -41,7 +41,7 @@ fn seeing() -> (Seen, Hooks) {
     (seen, hooks)
 }
 
-fn session(hooks: Hooks, lines: &[&str]) -> Session {
+fn session(hooks: Hooks, approvals: &Approvals, lines: &[&str]) -> Session {
     let mut p = ScriptedProvider::new();
     for line in lines {
         p = p.call("exec_command", json!({ "cmd": line }));
@@ -49,7 +49,7 @@ fn session(hooks: Hooks, lines: &[&str]) -> Session {
     let rt = Runtime::builder()
         .provider(p.text("done"))
         .model("m")
-        .runner(Actions::new().journal(MemoryJournal::new()))
+        .runner(Actions::new().approvals(approvals))
         .build();
     let exec = Tool::new("exec_command", "Runs a command.")
         .run_json(json!({"type": "object"}), |_, _| async { Ok("ran") });
@@ -97,7 +97,8 @@ async fn each_way_to_decide_is_reported_once_with_its_reason() {
     let (seen, observer) = seeing();
     let policy = policy();
     let s = session(
-        policy.hooks(&approvals).and(observer),
+        policy.hooks().and(observer),
+        &approvals,
         &[
             "rm x",
             "git status",
@@ -171,7 +172,7 @@ async fn a_question_is_reported_before_it_is_answered() {
     let approvals = Approvals::new();
     let mut events = approvals.subscribe();
     let (seen, observer) = seeing();
-    let s = session(policy().hooks(&approvals).and(observer), &["git push"]);
+    let s = session(policy().hooks().and(observer), &approvals, &["git push"]);
     let turn = s.prompt("go").await.unwrap();
     assert!(matches!(
         events.recv().await.unwrap(),
@@ -191,8 +192,9 @@ async fn picked_decisions_are_recorded_with_their_rules_and_without_the_input() 
     let policy = policy();
     let s = session(
         policy
-            .hooks(&Approvals::new())
+            .hooks()
             .and(policy.record_decisions(|d| d.verdict.effect == Effect::Allow)),
+        &Approvals::new(),
         &["rm x", "git status && cargo test"],
     );
     s.prompt("go").await.unwrap().wait().await.unwrap();

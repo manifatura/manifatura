@@ -3,18 +3,19 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use manifatura_actions::{Action, Authorization, Authorize};
+use manifatura_actions::Action;
 use manifatura_core::{Hooks, hook::HookEvent};
 use serde_json::{Value, json};
 
-use crate::{Context, Entry, Policy, Verdict};
+use crate::{Entry, Policy, Verdict};
 
 /// What the policy concluded about an action, and why: a hook event run when it decides,
 /// before the action goes ahead or is refused and before anyone is asked. [`Policy::hooks`]
-/// and [`Policy::report`] run it; every hook for it sees the same event, and is awaited.
+/// runs it; every hook for it sees the same event, and is awaited. A call asked about again, as
+/// when a suspended turn resumes, is decided again.
 ///
 /// It is the policy's conclusion, not what became of the action: a person may refuse one that
-/// asks, and another [`Authorize`] hook one that is allowed.
+/// asks, and another [`Authorize`](manifatura_actions::Authorize) hook one that is allowed.
 ///
 /// ```
 /// use manifatura_core::Agent;
@@ -57,38 +58,13 @@ impl HookEvent for Decided {
 }
 
 impl Policy {
-    /// [`Authorize`] hooks that run [`Decided`] for each action and allow it: for an app that
-    /// calls [`decide`](Self::decide) and asks in its own way, such as a durable gate, where
-    /// [`hooks`](Self::hooks) would ask through `Approvals`. On its own it enforces nothing.
-    ///
-    /// Register it before the hooks that answer, since the first that refuses or suspends ends
-    /// the event, and not beside [`hooks`](Self::hooks), which run [`Decided`] themselves. A
-    /// call asked about again, as when a suspended turn resumes, is reported again.
-    pub fn report(&self) -> Hooks {
-        let policy = self.clone();
-        Hooks::new().on(move |e: Authorize, cx| {
-            let action = policy.action_of(e);
-            let context = Context::new(cx.session_id()).agent(cx.agent_name());
-            let verdict = policy.decide(&action, context);
-            async move {
-                cx.run(Decided {
-                    action,
-                    verdict,
-                    always: false,
-                })
-                .await;
-                Authorization::Allow
-            }
-        })
-    }
-
     /// Hooks that record each decision `which` picks in the session, as a custom `policy`
     /// record the model never sees: the action's name, the call's id when it is a tool call,
     /// the effect, whether an "always" covers it, the guard, and the rule for the action and
     /// for each of its resources, with the agent and source it names. The input is left out;
     /// the resources, such as the commands of a line, are in it.
     ///
-    /// It needs [`hooks`](Self::hooks) or [`report`](Self::report) to run [`Decided`]. The
+    /// It needs [`hooks`](Self::hooks) to run [`Decided`]. The
     /// session saves records once the batch of calls is over, so a crash in between can lose
     /// them. To keep a decision before its action runs, write it from a [`Decided`] hook.
     ///
