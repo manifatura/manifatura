@@ -22,7 +22,7 @@ manifatura stays small on purpose. The loop holds mechanism; policy belongs in h
 - Anything that touches files, processes or the clock in the core or `kit` goes through `Env`, `Store` or `Provider`, or is passed in by the app.
 - Public items need docs; CI denies warnings.
 - New behaviour needs a test. `manifatura::testing::ScriptedProvider` (`testing` feature) scripts a model's replies and records its requests.
-- Changes users will notice go in [CHANGELOG.md](CHANGELOG.md).
+- Changes users will notice go in the changelog of each crate they change, `crates/<name>/CHANGELOG.md`, under `## Unreleased` ([`.github/release-notes.md`](.github/release-notes.md)). Each crate has its own version, and a release bumps only the crates that changed.
 
 ## Licence
 
