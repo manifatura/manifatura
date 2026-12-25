@@ -237,10 +237,19 @@ impl Durable {
             })
     }
 
-    /// [`Authorize`] hooks asking `gates`, in order, about each tool call before it runs: the
-    /// first that refuses or suspends decides. A suspension is kept in [`Storage`] as a
-    /// [`PendingWait`]; once answered ([`answer`](Self::answer)), resuming the session runs
-    /// the call, refuses it, or answers it with the result given. Gates decide tool calls
+    /// [`Authorize`] hooks asking every one of `gates` about each tool call before it runs. One
+    /// that refuses decides, whatever the others say; otherwise the first that suspends does.
+    /// A suspension is kept in [`Storage`] as a [`PendingWait`]; once answered
+    /// ([`answer`](Self::answer)), resuming the session refuses the call, answers it with the
+    /// result given, or, when it was allowed, asks the gates again. A gate that refuses now
+    /// still does. One that suspends for a kind already allowed lets the call pass; one that
+    /// suspends for another kind waits for an answer of its own. So gates that wait for the
+    /// same kind share one answer.
+    ///
+    /// Allowing a call that `on_resume` suspended ([`Resume::Suspend`]) allows every kind. What
+    /// was allowed holds for one start: a call run again after a crash is asked about again.
+    ///
+    /// Gates decide tool calls
     /// only, not what a tool asks about while it runs. They include
     /// [`manifatura_actions::required`].
     pub fn gates(&self, gates: impl IntoIterator<Item = Gate>) -> Hooks {
@@ -354,11 +363,17 @@ impl Journal for Durable {
         }
         let kept = finished(&entry.record);
         match (&entry.record, &kept) {
-            // Allowed: asked about again, where the gate that waited allows it. Still waiting:
-            // the gate that waits suspends it again.
-            (CallRecord::Answered { .. } | CallRecord::Waiting { .. }, None) => {
-                return Ok(Found::New);
+            // Still waiting: suspended again on the same wait, whoever asked for it.
+            (CallRecord::Waiting { token, kind, data }, _) => {
+                return Ok(Found::Started(Restart::Answer(Err(
+                    ToolFailure::Suspended {
+                        kind: kind.clone(),
+                        data: wait_payload(token, call, data),
+                    },
+                ))));
             }
+            // Allowed: asked about again, so what refuses it now still does.
+            (CallRecord::Answered { .. }, None) => return Ok(Found::New),
             // Finished under this code, or with no identity to compare: replayed.
             (_, Some(r)) if self.code.is_none() || entry.code == self.code => {
                 return Ok(Found::Completed(r.clone()));
@@ -467,41 +482,51 @@ async fn gate(
         Err(e) => return suspend_on(e),
     };
     let starts = kept.as_ref().map_or(0, |e| e.starts);
-    match kept.map(|e| e.record) {
-        Some(CallRecord::Answered {
+    // The kinds allowed since the call last started; `None` when nothing was.
+    let allowed = kept.and_then(|e| match e.record {
+        CallRecord::Answered {
             decision: WaitDecision::Allow,
             ..
-        }) => return Authorization::Allow,
-        Some(CallRecord::Waiting { token, kind, data }) => {
-            return Authorization::Suspend {
-                kind,
-                data: wait_payload(&token, &call, &data),
-            };
-        }
-        _ => {}
-    }
+        } => Some(e.asked),
+        _ => None,
+    });
+    // An allowed wait with no kinds is `on_resume`'s, which covers them all.
+    let passes = |kind: &String| {
+        allowed
+            .as_ref()
+            .is_some_and(|kinds| kinds.is_empty() || kinds.contains(kind))
+    };
+    // Every gate is asked before anything waits, so nobody is asked about a refused call.
+    let mut wait = None;
     for gate in gates {
         match (gate.f)(action, cx) {
             GateDecision::Allow => {}
             GateDecision::Deny(reason) => return Authorization::Deny(reason),
             GateDecision::Suspend { kind, data } => {
-                let token = new_id();
-                let payload = wait_payload(&token, &call, &data);
-                let waiting = CallRecord::Waiting {
-                    token,
-                    kind: kind.clone(),
-                    data,
-                };
-                let entry = CallEntry::new(&call, waiting, code, starts);
-                if let Err(e) = storage.record_call(&batch, &call.id, entry).await {
-                    return suspend_on(e);
+                if wait.is_none() && !passes(&kind) {
+                    wait = Some((kind, data));
                 }
-                return Authorization::Suspend {
-                    kind,
-                    data: payload,
-                };
             }
         }
     }
-    Authorization::Allow
+    let Some((kind, data)) = wait else {
+        return Authorization::Allow;
+    };
+    let token = new_id();
+    let payload = wait_payload(&token, &call, &data);
+    let waiting = CallRecord::Waiting {
+        token,
+        kind: kind.clone(),
+        data,
+    };
+    let mut entry = CallEntry::new(&call, waiting, code, starts);
+    entry.asked = allowed.unwrap_or_default();
+    entry.asked.push(kind.clone());
+    if let Err(e) = storage.record_call(&batch, &call.id, entry).await {
+        return suspend_on(e);
+    }
+    Authorization::Suspend {
+        kind,
+        data: payload,
+    }
 }

@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 use manifatura_actions::{Actions, MemoryJournal, Recorded};
 use manifatura_core::{
     Agent, Content, Entry, Error, Hooks, MemoryStore, Message, RECORD_VERSION, Record, Role,
-    Runtime, SessionId, Store, Tool, ToolCall, ToolCx, ToolResult, new_id,
+    Runtime, SessionId, Store, Tool, ToolCall, ToolCx, ToolResult, TurnOutcome, new_id,
 };
 use manifatura_durable::{
-    BatchKey, CallEntry, CallRecord, Durable, DurableApprovals, FileStorage, MemoryStorage, Resume,
-    Resuming, Storage, WaitDecision,
+    BatchKey, CallEntry, CallRecord, Durable, DurableApprovals, FileStorage, Gate, GateDecision,
+    MemoryStorage, Resume, Resuming, Storage, WaitDecision,
 };
 use manifatura_testing::ScriptedProvider;
 use serde_json::{Value, json};
@@ -724,4 +724,243 @@ async fn two_file_storages_answering_at_once_lose_nothing() {
     assert!(lock.exists());
     b.clear_session(&session).await.unwrap();
     assert!(!lock.exists());
+}
+
+// Several gates.
+
+/// One session over the same store and storage, each `process` a new runtime with its own
+/// gates, one bundle per list.
+struct Deploys {
+    store: Arc<dyn Store>,
+    storage: Arc<dyn Storage>,
+    id: SessionId,
+    runs: Arc<AtomicUsize>,
+}
+
+impl Deploys {
+    fn new() -> Self {
+        Self {
+            store: Arc::new(MemoryStore::new()),
+            storage: Arc::new(MemoryStorage::new()),
+            id: SessionId::from("deploys"),
+            runs: Arc::default(),
+        }
+    }
+
+    fn approvals(&self) -> DurableApprovals {
+        DurableApprovals::new(self.storage.clone())
+    }
+
+    fn wait_for(&self, kind: &str) -> Gate {
+        self.approvals().gate_by(|a| a.name == "deploy", kind)
+    }
+
+    async fn allow(&self, s: &manifatura_core::Suspended) {
+        let token = s.data["token"].as_str().unwrap();
+        self.approvals().allow(token).await.unwrap();
+    }
+
+    /// Prompts or resumes in a new process, where a started call does what `on_resume` says.
+    async fn process(
+        &self,
+        p: ScriptedProvider,
+        prompt: Option<&str>,
+        on_resume: Resume,
+        bundles: Vec<Vec<Gate>>,
+    ) -> (TurnOutcome, Vec<(String, bool)>) {
+        let durable = Durable::new(self.storage.clone(), None, move |_| {
+            std::future::ready(on_resume.clone())
+        });
+        let hooks = bundles
+            .into_iter()
+            .fold(Hooks::new(), |h, gates| h.and(durable.gates(gates)));
+        let rt = runtime(&p, self.store.clone(), &durable, hooks);
+        let agent = Agent::new("w").tool(counting_tool("deploy", self.runs.clone(), "deployed"));
+        let s = rt.session(&agent, self.id.clone());
+        let turn = match prompt {
+            Some(text) => s.prompt(text).await.unwrap(),
+            None => s.resume().await.unwrap(),
+        };
+        let outcome = turn.wait().await.unwrap();
+        let results = match &outcome {
+            TurnOutcome::Replied(_) => last_results(&p),
+            _ => Vec::new(),
+        };
+        (outcome, results)
+    }
+
+    async fn start(&self, bundles: Vec<Vec<Gate>>) -> TurnOutcome {
+        let p = ScriptedProvider::new()
+            .call("deploy", json!({}))
+            .text("done");
+        self.process(p, Some("ship"), Resume::Replay, bundles)
+            .await
+            .0
+    }
+
+    async fn resume(
+        &self,
+        on_resume: Resume,
+        bundles: Vec<Vec<Gate>>,
+    ) -> (TurnOutcome, Vec<(String, bool)>) {
+        let p = ScriptedProvider::new().text("done");
+        self.process(p, None, on_resume, bundles).await
+    }
+
+    fn runs(&self) -> usize {
+        self.runs.load(Ordering::SeqCst)
+    }
+
+    /// Keeps the session's one call as a crash while it ran would.
+    async fn crash_running(&self) {
+        let (key, call) = self.call().await;
+        let mut entry = self.storage.load_batch(&key).await.unwrap()[&call].clone();
+        entry.record = CallRecord::Started;
+        entry.starts += 1;
+        entry.asked.clear();
+        self.storage.record_call(&key, &call, entry).await.unwrap();
+    }
+
+    async fn call(&self) -> (BatchKey, String) {
+        let entries = self.store.load(&self.id).await.unwrap();
+        let message = entries
+            .iter()
+            .rev()
+            .find(|e| matches!(&e.record, Record::Message { message, .. } if message.role == Role::Assistant))
+            .unwrap();
+        let key = BatchKey::new(self.id.clone(), message.id.clone());
+        let calls = self.storage.load_batch(&key).await.unwrap();
+        (key, calls.keys().next().unwrap().clone())
+    }
+}
+
+fn interrupted() -> Resume {
+    Resume::Suspend {
+        kind: "interrupted".into(),
+        data: json!({}),
+    }
+}
+
+#[tokio::test]
+async fn each_kind_of_wait_needs_its_own_answer() {
+    // In one bundle, and in one bundle each.
+    for split in [false, true] {
+        let d = Deploys::new();
+        let gates = || match split {
+            false => vec![vec![d.wait_for("team"), d.wait_for("production")]],
+            true => vec![vec![d.wait_for("team")], vec![d.wait_for("production")]],
+        };
+        let team = d.start(gates()).await.into_suspended().unwrap();
+        assert_eq!(team.kind, "team");
+        d.allow(&team).await;
+
+        let (out, _) = d.resume(Resume::Replay, gates()).await;
+        let production = out.into_suspended().expect("waits for the second kind");
+        assert_eq!((production.kind.as_str(), d.runs()), ("production", 0));
+        assert_ne!(production.data["token"], team.data["token"]);
+        d.allow(&production).await;
+
+        let (_, results) = d.resume(Resume::Replay, gates()).await;
+        assert_eq!(results, [("deployed".to_string(), false)]);
+        assert_eq!(d.runs(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_denial_wins_over_an_answer() {
+    let deny = || Gate::new(|_, _| GateDecision::Deny("frozen".into()));
+
+    // From the start: nobody is asked about a call another gate refuses.
+    let d = Deploys::new();
+    let out = d.start(vec![vec![d.wait_for("team"), deny()]]).await;
+    assert!(matches!(out, TurnOutcome::Replied(_)), "{out:?}");
+    assert!(d.approvals().pending(None).await.unwrap().is_empty());
+    assert_eq!(d.runs(), 0);
+
+    // A gate that started to refuse while the call waited, in the same bundle or another.
+    for split in [false, true] {
+        let d = Deploys::new();
+        let team = d.start(vec![vec![d.wait_for("team")]]).await;
+        d.allow(&team.into_suspended().unwrap()).await;
+        let gates = match split {
+            false => vec![vec![d.wait_for("team"), deny()]],
+            true => vec![vec![d.wait_for("team")], vec![deny()]],
+        };
+        let (out, results) = d.resume(Resume::Replay, gates).await;
+        assert!(matches!(out, TurnOutcome::Replied(_)), "{out:?}");
+        assert!(results[0].1, "{results:?}");
+        assert_eq!(d.runs(), 0);
+    }
+}
+
+#[tokio::test]
+async fn an_answer_holds_for_one_start() {
+    let d = Deploys::new();
+    let gates = || vec![vec![d.wait_for("team")]];
+    let first = d.start(gates()).await.into_suspended().unwrap();
+    d.allow(&first).await;
+    d.crash_running().await;
+
+    let (out, _) = d.resume(Resume::RunAgain, gates()).await;
+    let again = out.into_suspended().expect("asked again");
+    assert_eq!((again.kind.as_str(), d.runs()), ("team", 0));
+    assert_ne!(again.data["token"], first.data["token"]);
+    d.allow(&again).await;
+    d.resume(Resume::RunAgain, gates()).await;
+    assert_eq!(d.runs(), 1);
+}
+
+#[tokio::test]
+async fn allowing_an_interrupted_call_covers_its_gates() {
+    for denied in [false, true] {
+        let d = Deploys::new();
+        let gates = || vec![vec![d.wait_for("team"), d.wait_for("production")]];
+        d.start(gates()).await.into_suspended().unwrap();
+        d.crash_running().await;
+
+        let (out, _) = d.resume(interrupted(), gates()).await;
+        let wait = out.into_suspended().unwrap();
+        assert_eq!(wait.kind, "interrupted");
+        d.allow(&wait).await;
+
+        let mut gates = gates();
+        if denied {
+            gates[0].push(Gate::new(|_, _| GateDecision::Deny("frozen".into())));
+        }
+        let (out, _) = d.resume(interrupted(), gates).await;
+        assert!(matches!(out, TurnOutcome::Replied(_)), "{out:?}");
+        assert_eq!(d.runs(), usize::from(!denied));
+    }
+}
+
+#[tokio::test]
+async fn an_unanswered_wait_never_runs_the_call() {
+    let d = Deploys::new();
+    d.start(vec![vec![d.wait_for("team")]]).await;
+    d.crash_running().await;
+
+    // No gates: the wait is `on_resume`'s alone.
+    let mut tokens = Vec::new();
+    for _ in 0..3 {
+        let (out, _) = d.resume(interrupted(), Vec::new()).await;
+        let wait = out.into_suspended().expect("still waits");
+        assert_eq!((wait.kind.as_str(), d.runs()), ("interrupted", 0));
+        tokens.push(wait.data["token"].clone());
+    }
+    assert_eq!(tokens[0], tokens[1]);
+    assert_eq!(tokens[1], tokens[2]);
+}
+
+#[test]
+fn an_entry_kept_before_asked_still_reads() {
+    let old = json!({
+        "tool": "deploy",
+        "input": {},
+        "record": { "state": "answered", "token": "t", "decision": { "decision": "allow" } },
+        "starts": 1,
+    });
+    let entry: CallEntry = serde_json::from_value(old.clone()).unwrap();
+    assert!(entry.asked.is_empty());
+    // With nothing asked, it is written as it was.
+    assert_eq!(serde_json::to_value(&entry).unwrap(), old);
 }

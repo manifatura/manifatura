@@ -85,6 +85,23 @@ let agent = agent
     });
 ```
 
+## Several gates
+
+Every gate is asked about a call, before anything waits and again once a wait is allowed:
+
+- **A denial wins,** whatever the other gates say and whatever was allowed: a rule that starts to deny while a call waits refuses it.
+- **An answer allows one kind of wait.** A gate that suspends for another kind waits for an answer of its own, with a new token. The call runs once every kind asked for was allowed. Gates that wait for the same kind share one answer.
+- **It holds for one start.** A call that was allowed, started and crashed is asked about again if `on_resume` runs it again.
+- **Allowing a call `on_resume` suspended** says to run it, so gates don't ask about it again. They can still deny it.
+
+```rust
+// Needs both, one after the other.
+durable.gates([
+    approvals.gate_by(|a| a.name == "deploy", "team"),
+    approvals.gate_by(|a| a.input["target"] == "production", "production"),
+])
+```
+
 ## What happens on resume
 
 | Kept for the call | What `Actions` does |
@@ -93,8 +110,8 @@ let agent = agent
 | `Completed`, `Failed` under the same code, or with no `code` given | Replays the outcome, its state writes and custom records; the tool doesn't run. |
 | `Started`, no outcome | What `on_resume` says: `RunAgain` asks about it and runs it again; `Replay` answers `ToolFailure::Interrupted`; `Deny` refuses it; `Suspend` waits for a person, who allows it, refuses it, or gives its result; `Answer` gives the outcome the app found out, kept as the call's and replayed from then on. |
 | `Completed`, `Failed` under other code | When `Durable::new` was given a `code` and the call was kept under another: what `on_resume` says, as above, with `Replay` answering the kept outcome. |
-| `Waiting` | The gate that waits suspends the turn again, with the same token. |
-| `Answered` | Allowed: asked about again, and the gate allows it. Denied: fails `ToolFailure::Denied`. A result: answered with it, without running the tool. |
+| `Waiting` | Suspends the turn again, with the same token, whether a gate or `on_resume` asked. |
+| `Answered` | Allowed: asked about again, as [several gates](#several-gates) says. Denied: fails `ToolFailure::Denied`. A result: answered with it, without running the tool. |
 | another tool or input | Suspends the turn (`changed_call`). |
 
 `on_resume` gets a `Resuming`: the call and its `key` (session, batch and call id), whether its outcome is kept, the `code` that recorded it, and `starts`, how many times it started across processes. Give `Durable::new` a `code`, such as the app's version, to be asked about calls a deploy left finished under other code; with `None`, those are replayed. `starts` tells a call that brings the process down each time it runs, which the app can stop running again:
@@ -163,7 +180,9 @@ A hook that does something outside the session, such as posting a message, does 
 | Each start of a call is counted, across processes | `each_start_of_a_call_is_counted_across_processes` |
 | `on_resume` can answer a call with what it found out, kept and replayed, with its custom records | `on_resume_can_answer_a_started_call_with_what_it_finds`, `an_answer_replaces_what_other_code_kept` |
 | An abort while a call is looked up interrupts it | `an_abort_while_the_journal_looks_up_interrupts_the_call` (`crates/manifatura-actions/tests/actions.rs`) |
-| A wait suspends again with the same token until answered, from any process | `a_turn_survives_a_restart_and_replays_what_finished` |
+| A wait suspends again with the same token until answered, from any process | `a_turn_survives_a_restart_and_replays_what_finished`, `an_unanswered_wait_never_runs_the_call` |
+| Every gate is asked: a denial wins, and each kind needs its own answer | `each_kind_of_wait_needs_its_own_answer`, `a_denial_wins_over_an_answer` |
+| An answer holds for one start; allowing an interrupted call covers its gates | `an_answer_holds_for_one_start`, `allowing_an_interrupted_call_covers_its_gates` |
 | An answer allows, refuses or gives the result | `a_turn_survives_a_restart_and_replays_what_finished`, `an_answer_can_refuse_a_call_or_give_its_result` |
 | Another call under a recorded id is never replayed | `a_different_call_under_a_recorded_id_is_never_replayed` |
 | A session keeps one batch, which survives a restart | `a_batch_is_kept_until_the_next_and_survives_a_restart_uncommitted` |
