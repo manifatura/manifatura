@@ -146,7 +146,10 @@ fn audit() -> Hooks {
             e
         })
         .on(|e: hook::ToolResult, _cx| async move {
-            println!("  → {} bytes{}", e.result.output.len(), if e.result.is_error { ", failed" } else { "" });
+            match &e.result {
+                Ok(result) => println!("  → {} bytes{}", result.output.len(), if result.is_error { ", failed" } else { "" }),
+                Err(failure) => println!("  → failed: {failure}"),
+            }
             e
         })
 }

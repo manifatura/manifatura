@@ -279,7 +279,7 @@ Everything it decides is written out: there are no defaults. The rest of this se
   - `OtherHost::Stop`: it isn't followed. The call fails saying where it goes, and the model can fetch that with a call of its own, which the app's runner decides like any other.
   - `OtherHost::Authorize`: it asks first ([`actions::authorize`](actions.md#authorize)), as a `web_fetch` of where it goes, with `url` and `from` in its input (`tools::fetch::redirect`). Any hook's deny stops it, and the reason comes back to the model; an answer that would come later stops it too, since a running call can't pause. With no hooks, it is followed.
 
-With [`manifatura-policy`](approvals.md#rules), rules decide fetches by host, and a redirect as a fetch of where it goes:
+With [`manifatura-policy`](approvals.md#policy), rules decide fetches by host, and a redirect as a fetch of where it goes:
 
 ```rust
 let policy = Policy::new()

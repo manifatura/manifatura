@@ -38,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let reply = turn.wait().await?;
-    println!("\n[{} tokens in, {} out]", reply.usage.input, reply.usage.output);
+    println!("\n[{} tokens in, {} out]", reply.usage().input, reply.usage().output);
     Ok(())
 }
 ```
