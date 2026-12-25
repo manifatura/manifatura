@@ -3,7 +3,7 @@
 //! commands a shell line runs, the path a tool edits, the host a fetch connects to.
 //!
 //! ```no_run
-//! use manifatura_actions::{Actions, Approvals, MemoryJournal};
+//! use manifatura_actions::{Actions, Approvals};
 //! use manifatura_policy::{Effect, Policy, Resources, Rules};
 //!
 //! let rules: Rules = serde_json::from_str(r#"{
@@ -18,8 +18,7 @@
 //!     .default_for("read", Effect::Allow)
 //!     .default(Effect::Ask);
 //! let runtime = manifatura_core::Runtime::builder()
-//!     .runner(Actions::new(MemoryJournal::new()))
-//!     .hooks(policy.hooks(&approvals))
+//!     .runner(Actions::new().authorize(policy).approvals(&approvals))
 //!     .build();
 //! ```
 //!
@@ -44,8 +43,8 @@
 //!    [`Policy::default_for`]; then [`Policy::default`] (ask, unless set).
 //!
 //! Every action [`Actions`](manifatura_actions::Actions) asks about ([`Authorize`]), a tool
-//! call or what a tool finds while it runs, is decided by [`Policy::hooks`]. Asking goes
-//! through [`Approvals`]: the
+//! call or what a tool finds while it runs, is decided by the policy it was given. Whoever
+//! `Actions` asks, such as [`Approvals`](manifatura_actions::Approvals), answers: the
 //! request offers grants, the rules that would allow the action next time
 //! (`exec_command(git commit)`, never `rm` or `bash`; `web_fetch(docs.rs)`), which
 //! [`Answer::AllowAndRemember`] adds to the policy and hands to [`Policy::on_grant`] for the
@@ -69,7 +68,7 @@ use std::sync::{Arc, Mutex, RwLock};
 pub use decided::Decided;
 pub use manifatura_actions::Action;
 use manifatura_actions::{
-    Answer, Approvals, Authorization, Authorize, Request, approval_key, name_matches, record,
+    Answer, Authorization, Authorize, Question, Request, approval_key, name_matches,
 };
 use manifatura_core::{HookCx, Hooks, SessionId, Tool, hook};
 pub use resources::Resources;
@@ -490,6 +489,27 @@ impl Policy {
         self
     }
 
+    /// Allows the actions called `names`, as whole actions.
+    pub fn allow<S: Into<String>>(self, names: impl IntoIterator<Item = S>) -> Self {
+        self.named(names, Effect::Allow)
+    }
+
+    /// Asks about the actions called `names`.
+    pub fn ask<S: Into<String>>(self, names: impl IntoIterator<Item = S>) -> Self {
+        self.named(names, Effect::Ask)
+    }
+
+    /// Refuses the actions called `names`.
+    pub fn deny<S: Into<String>>(self, names: impl IntoIterator<Item = S>) -> Self {
+        self.named(names, Effect::Deny)
+    }
+
+    fn named<S: Into<String>>(self, names: impl IntoIterator<Item = S>, effect: Effect) -> Self {
+        names
+            .into_iter()
+            .fold(self, |p, name| p.rule(Rule::action(name), effect))
+    }
+
     /// Adds a rule for every agent.
     pub fn rule(self, rule: Rule, effect: Effect) -> Self {
         self.entry(Entry::new(rule, effect))
@@ -853,38 +873,41 @@ impl Policy {
         })
     }
 
-    /// The hooks applying the policy to every [`Action`] the session's
+    /// The policy as rules for every [`Action`] a session's
     /// [`Actions`](manifatura_actions::Actions) asks about ([`Authorize`]): each tool call as it
     /// will run, named by its tool with the tool's alias, and whatever a tool finds while it
     /// runs ([`authorize`](manifatura_actions::authorize)), such as `web_fetch`'s redirects.
-    /// Allowed actions happen, denied ones are refused with the rule that refused them, and
-    /// the rest ask through `approvals`. Rules for one agent apply in sessions of an agent with
-    /// that name. The request's reason is the guard or rule that asks, or the input's
+    ///
+    /// It allows, refuses with the rule that refused, or asks; `Actions` puts the question to
+    /// whoever answers, and the policy keeps what the answer grants. Give it to
+    /// [`Actions::authorize`](manifatura_actions::Actions::authorize), which takes the policy
+    /// itself, or register it on an agent. Rules for one agent apply in sessions of an agent
+    /// with that name. The question's reason is the guard or rule that asks, or the input's
     /// `justification` field when it has one (as an `exec_command` asking to leave the
-    /// sandbox does). Each decision is a [`Decided`] event. Answers are recorded in the session
-    /// (custom `approval` records). They include [`manifatura_actions::required`].
+    /// sandbox does). Each decision is a [`Decided`] event. They include
+    /// [`manifatura_actions::required`].
     ///
     /// ```no_run
     /// # use manifatura_core::Runtime;
-    /// use manifatura_actions::{Actions, Approvals, MemoryJournal};
+    /// use manifatura_actions::{Actions, Approvals};
     /// use manifatura_policy::{Policy, Resources};
     ///
     /// let approvals = Approvals::new();
     /// let policy = Policy::new().resources("web_fetch", Resources::host("url"));
     /// let runtime = Runtime::builder()
-    ///     .runner(Actions::new(MemoryJournal::new()))
-    ///     .hooks(policy.hooks(&approvals))
+    ///     .runner(Actions::new().authorize(policy).approvals(&approvals))
     ///     .build();
     /// ```
-    pub fn hooks(&self, approvals: &Approvals) -> Hooks {
-        let (policy, approvals) = (self.clone(), approvals.clone());
+    pub fn hooks(&self) -> Hooks {
+        let policy = self.clone();
         Hooks::new()
             .on(move |e: Authorize, cx| {
                 let action = policy.action_of(e);
-                let (policy, approvals) = (policy.clone(), approvals.clone());
+                let policy = policy.clone();
                 async move {
-                    match policy.settle(&approvals, action, &cx).await {
-                        Ok(()) => Authorization::Allow,
+                    match policy.judge(action, &cx).await {
+                        Ok(None) => Authorization::Allow,
+                        Ok(Some(question)) => Authorization::ask(question),
                         Err(why) => Authorization::Deny(why),
                     }
                 }
@@ -901,15 +924,10 @@ impl Policy {
         action
     }
 
-    /// Decides `action`, asking through `approvals` when it asks and keeping what the answer
-    /// grants: `Ok` when it may happen, the reason it may not otherwise.
-    async fn settle(
-        &self,
-        approvals: &Approvals,
-        action: Action,
-        cx: &HookCx,
-    ) -> Result<(), String> {
-        let policy = self;
+    /// Decides `action`: `Ok(None)` when it may happen, a question whose answer it keeps when
+    /// it asks, and the reason when it may not.
+    async fn judge(&self, action: Action, cx: &HookCx) -> Result<Option<Question>, String> {
+        let policy = self.clone();
         let tree = {
             let inner = policy.0.read().unwrap();
             match &inner.session_tree {
@@ -945,20 +963,16 @@ impl Policy {
             (None, false) => format!("`{}`", action.name),
         };
         match v.effect {
-            Effect::Allow => return Ok(()),
+            Effect::Allow => return Ok(None),
             Effect::Deny => {
                 return Err(match &v.rule {
                     Some(r) => format!("the policy denies {what} (rule {r})"),
                     None => format!("the policy denies {what}"),
                 });
             }
-            Effect::Ask if covered => return Ok(()),
+            Effect::Ask if covered => return Ok(None),
             Effect::Ask => {}
         }
-        let hold_always = |tree: String, key: String| {
-            always.lock().unwrap().insert((tree, key.clone()));
-            cx.set_state(key, true);
-        };
         let mut request = Request::from_hook(cx, action.clone())
             .scope(scope)
             .agent(cx.agent_name());
@@ -981,52 +995,60 @@ impl Policy {
             let texts: Vec<String> = grants.iter().map(Rule::to_string).collect();
             request = request.grants(texts).places(places.clone());
         }
-        let answer = approvals.ask(request).await;
-        record(cx, &action, &answer);
-        match answer {
-            Answer::Deny(reason) => Err(reason.unwrap_or_default()),
-            Answer::AllowAndRemember | Answer::AllowAndRememberIn(_) if !grants.is_empty() => {
-                let place = match &answer {
-                    Answer::AllowAndRememberIn(place) => Some(place.clone()),
-                    _ => places.first().cloned(),
-                };
-                // A place the question did not offer keeps nothing: the answer holds for the
-                // session, as "always" does.
-                if has_places && !place.as_ref().is_some_and(|p| places.contains(p)) {
-                    hold_always(tree, key);
-                    return Ok(());
-                }
-                // The grant joins as its place's source, so that source's limits hold for it
-                // now too.
-                let (save, source) = {
-                    let inner = policy.0.read().unwrap();
-                    let source = place.as_ref().and_then(|p| {
-                        inner
-                            .places
-                            .iter()
-                            .find(|(name, _)| name == p)
-                            .map(|(_, s)| s.clone())
-                    });
-                    (inner.on_grant.clone(), source)
-                };
-                for g in grants {
-                    let mut entry = Entry::new(g.clone(), Effect::Allow);
-                    if let Some(source) = &source {
-                        entry = entry.source(source.clone());
+        Ok(Some(Question::new(request).remember(move |answer, cx| {
+            let hold_always = || {
+                always.lock().unwrap().insert((tree.clone(), key.clone()));
+                cx.set_state(key.clone(), true);
+            };
+            match answer {
+                Answer::Deny(_) => {}
+                Answer::AllowAndRemember | Answer::AllowAndRememberIn(_) if !grants.is_empty() => {
+                    let place = match answer {
+                        Answer::AllowAndRememberIn(place) => Some(place.clone()),
+                        _ => places.first().cloned(),
+                    };
+                    // A place the question did not offer keeps nothing: the answer holds for the
+                    // session, as "always" does.
+                    if has_places && !place.as_ref().is_some_and(|p| places.contains(p)) {
+                        hold_always();
+                        return;
                     }
-                    policy.add_entry(entry);
-                    if let Some(save) = &save {
-                        save(&g, place.as_deref());
+                    // The grant joins as its place's source, so that source's limits hold for it
+                    // now too.
+                    let (save, source) = {
+                        let inner = policy.0.read().unwrap();
+                        let source = place.as_ref().and_then(|p| {
+                            inner
+                                .places
+                                .iter()
+                                .find(|(name, _)| name == p)
+                                .map(|(_, s)| s.clone())
+                        });
+                        (inner.on_grant.clone(), source)
+                    };
+                    for g in &grants {
+                        let mut entry = Entry::new(g.clone(), Effect::Allow);
+                        if let Some(source) = &source {
+                            entry = entry.source(source.clone());
+                        }
+                        policy.add_entry(entry);
+                        if let Some(save) = &save {
+                            save(g, place.as_deref());
+                        }
                     }
                 }
-                Ok(())
+                Answer::AllowAlways | Answer::AllowAndRemember | Answer::AllowAndRememberIn(_) => {
+                    hold_always();
+                }
+                _ => {}
             }
-            Answer::AllowAlways | Answer::AllowAndRemember | Answer::AllowAndRememberIn(_) => {
-                hold_always(tree, key);
-                Ok(())
-            }
-            _ => Ok(()),
-        }
+        })))
+    }
+}
+
+impl From<Policy> for Hooks {
+    fn from(policy: Policy) -> Self {
+        policy.hooks()
     }
 }
 

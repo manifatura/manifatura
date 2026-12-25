@@ -18,7 +18,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .tools(tools::file_tools()) // read, grep, glob, apply_patch
         .tools(exec.tools())        // exec_command, write_stdin
         .hooks(exec.hooks())
-        .hooks(actions::ask(["apply_patch", "exec_command", "write_stdin"], ask))
         // Choices, not defaults: the loop has no step limit, retries nothing and words no failure.
         .hooks(kit::max_steps(50))
         .hooks(kit::retry())
@@ -26,7 +25,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = Runtime::builder()
         .provider(providers::from_env()?) // e.g. MANIFATURA_MODEL=llamacpp/qwen3.5-9b
         .env(tools::Local::new(".")?)
-        .runner(actions::Actions::new(actions::MemoryJournal::new())) // asks the `Authorize` hooks, such as `ask`, about each call
+        .runner(
+            actions::Actions::new()
+                .authorize(actions::ask(["apply_patch", "exec_command", "write_stdin"]))
+                .on_approval(approve),
+        )
         .build();
 
     let session = rt.session(&agent, SessionId::new());
@@ -41,8 +44,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Your UI: a terminal prompt, a button in a chat, a policy.
-async fn ask(action: actions::Action) -> actions::Answer {
-    println!("\nallowing {} {}", action.name, action.input);
+async fn approve(request: actions::Request) -> actions::Answer {
+    println!("\nallowing {} {}", request.action.name, request.action.input);
     actions::Answer::Allow
 }
 ```

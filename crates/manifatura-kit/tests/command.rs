@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use manifatura_actions::{Actions, MemoryJournal};
+use manifatura_actions::Actions;
 use manifatura_core::*;
 use manifatura_kit::command::{
     CommandHook, CommandHooks, HookEnv, HookPoint, InvalidHook, Limits, OnFailure, RECORD_KIND,
@@ -79,7 +79,7 @@ fn session(
     let rt = Runtime::builder()
         .provider(p.clone())
         .store(store.clone())
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new())
         .build();
     (rt.session(&agent, SessionId::new()), store)
 }
@@ -407,7 +407,7 @@ fn runtime(p: &ScriptedProvider, store: &Arc<dyn Store>) -> Runtime {
     Runtime::builder()
         .provider(p.clone())
         .store(store.clone())
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new())
         .build()
 }
 

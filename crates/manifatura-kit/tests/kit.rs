@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use manifatura_actions::{self as actions, Actions, Answer, MemoryJournal};
+use manifatura_actions::{self as actions, Actions, Answer};
 use manifatura_core::*;
 use manifatura_kit::{self as kit, compaction};
 use manifatura_testing::{ScriptedProvider, reply};
@@ -585,16 +585,7 @@ async fn catalog_searches_and_unwraps_calls_so_approvals_see_the_real_tool() {
         .tool(echo("calendar__add_event").with_deferred(true))
         .tool(echo("shown"))
         .hooks(kit::catalog())
-        .hooks(actions::ask(
-            ["github__create_issue"],
-            move |a: actions::Action| {
-                let a2 = a2.clone();
-                async move {
-                    a2.lock().unwrap().push(a.name);
-                    Answer::Allow
-                }
-            },
-        ));
+        .hooks(actions::ask(["github__create_issue"]));
     let p = ScriptedProvider::new()
         .call(kit::SEARCH_TOOL, json!({ "query": "create an issue" }))
         .call(
@@ -605,7 +596,10 @@ async fn catalog_searches_and_unwraps_calls_so_approvals_see_the_real_tool() {
         .text("filed");
     let rt = Runtime::builder()
         .provider(kit::CatalogProvider::new(p.clone()))
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().on_approval(move |r: actions::Request| {
+            a2.lock().unwrap().push(r.action.name);
+            async { Answer::Allow }
+        }))
         .build();
     rt.session(&agent, SessionId::new())
         .prompt("file a bug")
@@ -1183,7 +1177,7 @@ async fn failed_calls_are_worded_and_a_tools_own_results_pass() {
         .hooks(kit::tool_failures());
     let rt = Runtime::builder()
         .provider(p.clone())
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new())
         .build();
     let s = rt.session(&agent, SessionId::from("s"));
     s.prompt("Go").await.unwrap().wait().await.unwrap();

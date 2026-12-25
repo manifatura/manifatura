@@ -105,7 +105,11 @@ impl Hooks {
         let last = hooks.len().saturating_sub(1);
         for (i, f) in hooks.into_iter().enumerate() {
             // The last hook's answer is final: no copy is needed for a next one.
-            let kept = if i < last { e.keep() } else { None };
+            let kept = if i < last || E::KEEP_LAST {
+                e.keep()
+            } else {
+                None
+            };
             let out = match AssertUnwindSafe(f(e, cx.clone())).catch_unwind().await {
                 Ok(out) => out,
                 Err(payload) => {

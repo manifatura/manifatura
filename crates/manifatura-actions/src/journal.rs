@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use manifatura_core::{SessionId, ToolCall, ToolFailure, ToolOutcome};
+use manifatura_core::{Hooks, SessionId, ToolCall, ToolCx, ToolFailure, ToolOutcome};
 use serde_json::Value;
 
 /// Which call a record is about: its session, its batch (the entry of the assistant message it
@@ -29,6 +29,22 @@ impl CallKey {
             batch: batch.into(),
             call: call.into(),
         }
+    }
+
+    /// The key of the call a tool is running for; `None` when detached.
+    ///
+    /// It is the same each time the call starts, in any process, so its text serves as an
+    /// idempotency key for a service that takes one. A session copied to another id has other
+    /// keys.
+    pub fn of(cx: &ToolCx) -> Option<Self> {
+        let batch = cx.message_entry()?;
+        Some(Self::new(cx.session_id().clone(), batch, cx.call_id()))
+    }
+}
+
+impl std::fmt::Display for CallKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}/{}", self.session, self.batch, self.call)
     }
 }
 
@@ -118,6 +134,12 @@ impl std::error::Error for JournalError {}
 /// - sessions, and batches of a session, are kept apart.
 #[async_trait]
 pub trait Journal: Send + Sync + 'static {
+    /// The hooks it needs in each session whose calls it keeps, which
+    /// [`Actions`](crate::Actions) brings.
+    fn hooks(&self) -> Hooks {
+        Hooks::new()
+    }
+
     /// What is recorded for `call` under `key`.
     async fn lookup(&self, key: &CallKey, call: &ToolCall) -> Result<Found, JournalError>;
     /// Records that `call` is about to run.

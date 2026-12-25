@@ -66,6 +66,11 @@ pub trait HookEvent: Sized + Send + 'static {
     /// What a hook returns.
     type Out: Send + 'static;
 
+    /// Whether [`next`](Self::next) gets a copy from the last hook too, for an event that
+    /// carries what earlier hooks said. Off, the last hook's answer is final and no copy is
+    /// made for it.
+    const KEEP_LAST: bool = false;
+
     /// A copy of the event for the next hook, for events where a hook's answer does not
     /// carry one (every hook sees the same event, or an answer may let the next hook go on).
     fn keep(&self) -> Option<Self> {

@@ -1,10 +1,9 @@
 //! Approvals: asking someone (a TUI prompt, a chat button, a policy function) before an
 //! [`Action`] happens: a tool call, or anything else an app asks about. [`ask`] and its
-//! siblings ask through a callback; [`Approvals`] keeps each question as a pending request
-//! with an id, which any client can list and answer. Both answer [`Authorize`].
+//! siblings are rules saying what needs one; [`Approvals`] keeps each question as a pending
+//! request with an id, which any client can list and answer.
 
 use std::collections::HashSet;
-use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -12,7 +11,7 @@ use manifatura_core::{HookCx, Hooks, SessionId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
 
-use crate::{Action, Authorization, Authorize};
+use crate::{Action, Authorization, Authorize, Question};
 
 /// What the person said.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,7 +21,7 @@ pub enum Answer {
     /// Allow this call only.
     Allow,
     /// Allow this call, and later calls in the same scope for the rest of the session. The
-    /// hook decides the scope: the tool for [`ask`], the exact call for [`ask_when`],
+    /// rule decides the scope: the tool for [`ask`], the exact call for [`ask_when`],
     /// whatever its `scope` function says for [`ask_by`].
     AllowAlways,
     /// Allow this call, and keep the grants the request offers ([`Request::grants`], such as
@@ -54,34 +53,27 @@ pub fn call_scope(action: &Action) -> String {
     format!("{} {}", action.name, action.input)
 }
 
-/// Asks `asker` before actions with one of these names, such as tool calls. "Always" allows
-/// the name. The hooks include [`required`](crate::required).
-pub fn ask<S, F, Fut>(names: impl IntoIterator<Item = S>, asker: F) -> Hooks
-where
-    S: Into<String>,
-    F: Fn(Action) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Answer> + Send + 'static,
-{
+/// Rules that ask about actions with one of these names, such as tool calls. "Always" allows
+/// the name.
+///
+/// They say what needs approval; [`Actions`](crate::Actions) asks whoever it was given
+/// ([`approvals`](crate::Actions::approvals), [`on_approval`](crate::Actions::on_approval)).
+/// They include [`required`](crate::required).
+pub fn ask<S: Into<String>>(names: impl IntoIterator<Item = S>) -> Hooks {
     let names: HashSet<String> = names.into_iter().map(Into::into).collect();
     ask_by(
         move |a: &Action| names.contains(&a.name),
         |a: &Action| a.name.clone(),
-        asker,
     )
 }
 
-/// Asks `asker` before actions for which `when` is true (e.g. a shell command matching a
+/// As [`ask`], about actions for which `when` is true (e.g. a shell command matching a
 /// pattern). "Always" allows only the same action again: the same name with the same input.
-pub fn ask_when<P, F, Fut>(when: P, asker: F) -> Hooks
-where
-    P: Fn(&Action) -> bool + Send + Sync + 'static,
-    F: Fn(Action) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Answer> + Send + 'static,
-{
-    ask_by(when, call_scope, asker)
+pub fn ask_when(when: impl Fn(&Action) -> bool + Send + Sync + 'static) -> Hooks {
+    ask_by(when, call_scope)
 }
 
-/// Asks `asker` before actions for which `when` is true; "always" allows later actions whose
+/// As [`ask`], about actions for which `when` is true; "always" allows later actions whose
 /// `scope` is the same. The scope is what the person agreed to, so a UI should show it:
 ///
 /// ```
@@ -94,48 +86,35 @@ where
 /// # let _ = scope;
 /// ```
 ///
-/// Each scope is kept in session state under [`approval_key`], so hooks with different
-/// scopes do not answer for each other. An aborted turn stops the wait, and
-/// [`Actions`](crate::Actions) interrupts the call.
-/// The hooks include [`required`](crate::required).
-pub fn ask_by<P, K, F, Fut>(when: P, scope: K, asker: F) -> Hooks
-where
-    P: Fn(&Action) -> bool + Send + Sync + 'static,
-    K: Fn(&Action) -> String + Send + Sync + 'static,
-    F: Fn(Action) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Answer> + Send + 'static,
-{
-    let when = Arc::new(when);
-    let scope = Arc::new(scope);
-    let asker = Arc::new(asker);
+/// Each scope is kept in session state under [`approval_key`], so rules with different scopes
+/// do not answer for each other.
+pub fn ask_by(
+    when: impl Fn(&Action) -> bool + Send + Sync + 'static,
+    scope: impl Fn(&Action) -> String + Send + Sync + 'static,
+) -> Hooks {
+    let rule = Arc::new((when, scope));
     Hooks::new()
         .on(move |e: Authorize, cx: HookCx| {
-            let (when, scope, asker) = (when.clone(), scope.clone(), asker.clone());
+            let rule = rule.clone();
             async move {
+                let (when, scope) = &*rule;
                 if !when(&e.action) {
                     return Authorization::Allow;
                 }
-                let key = approval_key(&scope(&e.action));
+                let scope = scope(&e.action);
+                let key = approval_key(&scope);
                 if cx.state::<bool>(&key) == Some(true) {
                     return Authorization::Allow;
                 }
-                let answer = asker(e.action.clone()).await;
-                settle(&cx, key, answer)
+                let request = Request::from_hook(&cx, e.action).scope(scope);
+                Authorization::ask(Question::new(request).remember(move |answer, cx| {
+                    if !matches!(answer, Answer::Allow | Answer::Deny(_)) {
+                        cx.set_state(key.clone(), true);
+                    }
+                }))
             }
         })
         .and(crate::required())
-}
-
-/// What an answer means for the action, remembering "always" under `key`.
-fn settle(cx: &HookCx, key: String, answer: Answer) -> Authorization {
-    match answer {
-        Answer::Deny(reason) => Authorization::Deny(reason.unwrap_or_default()),
-        Answer::AllowAlways | Answer::AllowAndRemember | Answer::AllowAndRememberIn(_) => {
-            cx.set_state(key, true);
-            Authorization::Allow
-        }
-        _ => Authorization::Allow,
-    }
 }
 
 /// A question waiting for an answer: which action, in which session, and what an answer covers.
@@ -267,17 +246,21 @@ pub enum ApprovalEvent {
 }
 
 /// Pending approval requests, answerable from anywhere: a terminal prompt, a web page, another
-/// person's client. A hook asks through it and waits; clients see each request through
-/// [`watch`](Self::watch) and answer it by id with [`answer`](Self::answer). Cheap to clone; one is usually shared by a runtime's sessions.
+/// person's client. [`Actions`](crate::Actions) asks through it what the rules leave open, and
+/// waits; clients see each request through [`watch`](Self::watch) and answer it by id with
+/// [`answer`](Self::answer). Cheap to clone; one is usually shared by a runtime's sessions.
 ///
 /// ```no_run
-/// use manifatura_actions::{Action, Actions, Answer, ApprovalEvent, Approvals, MemoryJournal, call_scope};
+/// use manifatura_actions::{Actions, Answer, ApprovalEvent, Approvals, ask_when};
 /// use manifatura_core::Runtime;
 ///
 /// let approvals = Approvals::new();
 /// let runtime = Runtime::builder()
-///     .runner(Actions::new(MemoryJournal::new()))
-///     .hooks(approvals.ask_by(|a: &Action| a.name == "exec_command", call_scope))
+///     .runner(
+///         Actions::new()
+///             .authorize(ask_when(|a| a.name == "exec_command"))
+///             .approvals(&approvals),
+///     )
 ///     .build();
 ///
 /// let mut events = approvals.subscribe();
@@ -414,39 +397,6 @@ impl Approvals {
             });
         }
     }
-
-    /// [`Authorize`] hooks that ask through these approvals about actions for which `when` is
-    /// true; "always" allows later actions whose `scope` is the same, for the rest of the
-    /// session (as [`ask_by`]). Each answer is recorded in the session as a custom `approval`
-    /// record. They include [`required`](crate::required).
-    pub fn ask_by<P, K>(&self, when: P, scope: K) -> Hooks
-    where
-        P: Fn(&Action) -> bool + Send + Sync + 'static,
-        K: Fn(&Action) -> String + Send + Sync + 'static,
-    {
-        let approvals = self.clone();
-        let when = Arc::new(when);
-        let scope = Arc::new(scope);
-        Hooks::new()
-            .on(move |e: Authorize, cx: HookCx| {
-                let (approvals, when, scope) = (approvals.clone(), when.clone(), scope.clone());
-                async move {
-                    if !when(&e.action) {
-                        return Authorization::Allow;
-                    }
-                    let scope = scope(&e.action);
-                    let key = approval_key(&scope);
-                    if cx.state::<bool>(&key) == Some(true) {
-                        return Authorization::Allow;
-                    }
-                    let request = Request::from_hook(&cx, e.action.clone()).scope(scope);
-                    let answer = approvals.ask(request).await;
-                    record(&cx, &e.action, &answer);
-                    settle(&cx, key, answer)
-                }
-            })
-            .and(crate::required())
-    }
 }
 
 /// A request being asked: cancelled if its asker goes away before an answer.
@@ -464,7 +414,7 @@ impl Drop for Waiting<'_> {
 
 /// Records an answer in the session, as a custom `approval` record the model never sees: the
 /// action's name, the call's id when it is a tool call, and the answer.
-pub fn record(cx: &manifatura_core::HookCx, action: &Action, answer: &Answer) {
+pub(crate) fn record(cx: &manifatura_core::HookCx, action: &Action, answer: &Answer) {
     let mut data = serde_json::json!({ "action": action.name, "answer": answer });
     if let Some(id) = &action.call_id {
         data["call_id"] = id.clone().into();

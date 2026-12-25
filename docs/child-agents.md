@@ -151,7 +151,7 @@ So a child that runs out of steps still reports, instead of stopping mid-search.
 
 ### Approvals and state
 
-A child's tool calls go through its agent's hooks, so an `actions::ask` hook asks before them as it does for the caller. State keys starting with `approval.` are shared: they are copied into the child when it starts, and what the child sets of them is copied back when it ends. An "always" answer given to the parent therefore holds in the child, and one given to the child holds afterwards in the parent. `Task::share_state(prefixes)` chooses other prefixes, or none.
+A child's tool calls go through the runtime's `Actions` and its agent's hooks, so rules ask about them as they do for the caller. State keys starting with `approval.` are shared: they are copied into the child when it starts, and what the child sets of them is copied back when it ends. An "always" answer given to the parent therefore holds in the child, and one given to the child holds afterwards in the parent. `Task::share_state(prefixes)` chooses other prefixes, or none.
 
 ### Showing what a child does
 

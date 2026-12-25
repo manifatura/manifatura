@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use manifatura_actions::{Actions, Answer, ApprovalEvent, Approvals, Authorization, MemoryJournal};
+use manifatura_actions::{Actions, Answer, ApprovalEvent, Approvals, Authorization};
 use manifatura_core::{
     Agent, Content, Role, Runtime, SessionId, Tool, ToolCall, ToolFailure, ToolResult, hook,
 };
@@ -236,12 +236,12 @@ async fn run_as(
     let rt = Runtime::builder()
         .provider(p.clone())
         .model("m")
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().approvals(approvals))
         .build();
     let agent = Agent::new("t")
         .name(name)
         .tool(&tool)
-        .hooks(policy.hooks(approvals))
+        .hooks(policy.hooks())
         // The agent's own words for a denial: the policy's reason, as given.
         .on(|mut e: hook::ToolResult, _cx| async move {
             if let Err(ToolFailure::Denied { reason }) = &e.result {
@@ -593,12 +593,12 @@ async fn run_tool_in(
     let rt = Runtime::builder()
         .provider(p)
         .model("m")
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().approvals(approvals))
         .build();
     let a = Agent::new("t")
         .name(agent)
         .tool(&tool)
-        .hooks(policy.hooks(approvals));
+        .hooks(policy.hooks());
     let session = rt.session(&a, SessionId::from(session));
     session.prompt("go").await.unwrap().wait().await.unwrap();
     session
@@ -691,7 +691,7 @@ async fn offered(agent: Agent, prompts: usize, between: impl Fn(usize)) -> Vec<V
     let rt = Runtime::builder()
         .provider(p.clone())
         .model("m")
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new())
         .build();
     let session = rt.session(&agent, SessionId::from("s"));
     for i in 0..prompts {
@@ -777,7 +777,7 @@ async fn a_hidden_deferred_tool_is_left_out_of_the_catalog_in_either_order_and_c
         let rt = Runtime::builder()
             .provider(manifatura_kit::CatalogProvider::new(p.clone()))
             .model("m")
-            .runner(Actions::new(MemoryJournal::new()))
+            .runner(Actions::new())
             .build();
         let session = rt.session(&agent, SessionId::from("s"));
         session.prompt("go").await.unwrap().wait().await.unwrap();
@@ -861,9 +861,9 @@ async fn a_place_whose_rules_could_not_allow_the_call_is_not_offered() {
     let rt = Runtime::builder()
         .provider(p)
         .model("m")
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().approvals(&approvals))
         .build();
-    let agent = Agent::new("t").tool(&tool).hooks(policy.hooks(&approvals));
+    let agent = Agent::new("t").tool(&tool).hooks(policy.hooks());
     let session = rt.session(&agent, SessionId::from("s"));
     session.prompt("go").await.unwrap().wait().await.unwrap();
     let asked = asked.lock().unwrap();
@@ -918,7 +918,7 @@ async fn one_alias_serves_both_hooks() {
     let agent = Agent::new("t")
         .tools([remote("look", None), remote("grep", None)])
         .hooks(policy.hide_denied())
-        .hooks(policy.hooks(&Approvals::new()));
+        .hooks(policy.hooks());
     assert_eq!(offered(agent, 1, |_| {}).await[0], ["grep"]);
 }
 
@@ -1149,9 +1149,7 @@ async fn a_tool_is_authorized_by_rules_on_what_it_does_and_a_grant_holds_after()
         // The call itself is allowed; what it connects to is decided by the rules.
         .default_for("open", Effect::Allow)
         .on_grant(move |r, _| s.lock().unwrap().push(r.to_string()));
-    let agent = Agent::new("t")
-        .tool(connector())
-        .hooks(policy.hooks(&approvals));
+    let agent = Agent::new("t").tool(connector()).hooks(policy.hooks());
     let p = ScriptedProvider::new()
         .call("open", json!({"url": "https://db.internal/"}))
         .call("open", json!({"url": "https://docs.rs/a"}))
@@ -1159,7 +1157,7 @@ async fn a_tool_is_authorized_by_rules_on_what_it_does_and_a_grant_holds_after()
         .text("ok");
     let rt = Runtime::builder()
         .provider(Arc::new(p))
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().approvals(&approvals))
         .build();
     let session = rt.session(&agent, SessionId::new());
     let asked = answer_with(&approvals, vec![Answer::AllowAndRemember]);

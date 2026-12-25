@@ -1,19 +1,18 @@
-//! The whole composition of actions: a runner that asks before each call and keeps a journal
-//! of it in files, waits answered from any process, and rules that ask a person on the
-//! terminal. Run it twice to see a deploy waiting across processes.
+//! Actions composed: rules that say what needs a person, a runner that keeps each call in files,
+//! and answers given from any process. Run it twice to see a deploy waiting across processes.
 //!
 //! ```sh
 //! MANIFATURA_MODEL=llamacpp/qwen3.5-9b cargo run --example actions -- "Note 'ship', then deploy"
 //! cargo run --example actions -- --approve   # answers the deploy and resumes the session
 //! ```
 
-use std::io::{BufRead, Write};
-use std::sync::Arc;
+use std::io::Write;
 use std::time::Duration;
 
-use manifatura::actions::{Actions, Answer, ApprovalEvent, Approvals};
-use manifatura::durable::{Durable, DurableApprovals, FileStorage, Resume, Storage};
+use manifatura::actions::Actions;
+use manifatura::durable::{Durable, DurableActions, FileStorage, Recovery};
 use manifatura::policy::{Effect, Policy};
+use manifatura::store::JsonlStore;
 use manifatura::tools::fetch::{FetchLimits, OtherHost, PrivateHosts, WebFetch};
 use manifatura::{Agent, Event, Runtime, SessionId, Tool, TurnOutcome, providers};
 use schemars::JsonSchema;
@@ -31,37 +30,26 @@ struct Deploy {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(".manifatura-actions-example")?);
-    // After a crash, a note is written again; a deploy waits for someone to say.
-    let durable = Durable::new(storage.clone(), None, |r| async move {
-        match r.call.name.as_str() {
-            "note" => Resume::RunAgain,
-            _ => Resume::Suspend {
-                kind: "interrupted".into(),
-                data: serde_json::json!({ "tool": r.call.name, "input": r.call.input }),
-            },
-        }
-    });
-    let waits = DurableApprovals::new(storage);
-    let approvals = Approvals::new();
-    // Notes are fine; anything else asks on the terminal.
-    let policy = Policy::new()
-        .default_for("note", Effect::Allow)
-        .default(Effect::Ask);
+    // Notes are fine; anything else waits for a person.
+    let policy = Policy::new().allow(["note"]).default(Effect::Ask);
+    // After a crash, a note is written again; anything else cut short waits too.
+    let durable = Durable::from(FileStorage::open(".manifatura-actions-example/durable")?)
+        .recovery(Recovery::new().retry(["note"]));
+    let approvals = durable.approvals();
 
     let rt = Runtime::builder()
         .provider(providers::from_env()?)
-        .runner(Actions::new(durable.clone()))
-        .hooks(durable.hooks())
-        .hooks(durable.gates([waits.gate_by(|a| a.name == "deploy", "deploy approval")]))
-        .hooks(policy.hooks(&approvals))
+        // The conversation; `durable` keeps the calls in flight and the answers.
+        .store(JsonlStore::new(".manifatura-actions-example/sessions")?)
+        .runner(Actions::new().authorize(policy).durable(durable))
         .build();
 
     let note = Tool::new("note", "Write a note.")
         .run(|n: Note, _cx| async move { Ok(format!("noted: {}", n.text)) });
     let deploy = Tool::new("deploy", "Deploy to a target.")
         .run(|d: Deploy, _cx| async move { Ok(format!("deployed to {}", d.target)) });
-    // A redirect to another host is a fetch of where it goes, decided by the policy.
+    // A redirect to another host is a fetch of where it goes: the policy asks about it, and it
+    // is refused, since a running tool can't wait for a later answer.
     let fetch = WebFetch {
         other_host: OtherHost::Authorize,
         private_hosts: PrivateHosts::Refuse,
@@ -80,33 +68,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let agent = Agent::new("You take notes, read the web and deploy.").tools([note, deploy, fetch]);
     let session = rt.session(&agent, SessionId::from("actions-example"));
 
-    // Questions the policy asks, answered on the terminal.
-    let answering = approvals.clone();
-    tokio::spawn(async move {
-        let mut events = answering.subscribe();
-        while let Ok(ApprovalEvent::Requested(r)) = events.recv().await {
-            let question = format!("\nallow {} {}? [y/N] ", r.action.name, r.action.input);
-            let yes = tokio::task::spawn_blocking(move || {
-                eprint!("{question}");
-                let mut line = String::new();
-                std::io::stdin().lock().read_line(&mut line).ok();
-                line.trim().eq_ignore_ascii_case("y")
-            })
-            .await
-            .unwrap_or(false);
-            let answer = match yes {
-                true => Answer::Allow,
-                false => Answer::Deny(Some("the user declined".into())),
-            };
-            answering.answer(&r.id, answer);
-        }
-    });
-
     let args: Vec<String> = std::env::args().skip(1).collect();
     let turn = if args.first().map(String::as_str) == Some("--approve") {
-        for wait in waits.pending(None).await? {
+        for wait in approvals.pending(None).await? {
             eprintln!("approving {} {}", wait.tool, wait.data);
-            waits.allow(&wait.token).await?;
+            approvals.allow(&wait.token).await?;
         }
         session.resume().await?
     } else {
