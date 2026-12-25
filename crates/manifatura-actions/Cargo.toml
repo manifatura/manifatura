@@ -1,7 +1,7 @@
 [package]
 name = "manifatura-actions"
 description = "What a manifatura agent does, who may allow it, and what it did: the Authorize event, approvals, a call journal contract, and Actions, the tool runner that composes them in one fixed order."
-version = "0.13.0"
+version = "0.14.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
