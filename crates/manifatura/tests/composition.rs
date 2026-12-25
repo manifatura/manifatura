@@ -11,9 +11,10 @@ use manifatura::actions::{
     Journal, JournalError, MemoryJournal, Recorded,
 };
 use manifatura::durable::{
-    BatchKey, CallEntry, CallRecord, Durable, FileStorage, Resume, Resuming, Storage,
+    BatchKey, CallEntry, CallRecord, Durable, DurableApprovals, FileStorage, Gate, GateDecision,
+    MemoryStorage, Resume, Resuming, Storage,
 };
-use manifatura::policy::{Effect, Policy};
+use manifatura::policy::{Context, Decided, Effect, Policy};
 use manifatura::testing::{MemoryEnv, ScriptedProvider};
 use manifatura::{
     Agent, Content, Entry, Error, Hooks, MemoryStore, Message, RECORD_VERSION, Record, Role,
@@ -707,4 +708,78 @@ async fn which_hooks_run_again_on_resume() {
             .collect();
         assert_eq!(*log.lock().unwrap(), expected, "{kill:?}");
     }
+}
+
+// A policy asked through durable gates.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_behind_durable_gates_reports_each_decision_and_no_replay() {
+    let policy = Policy::new()
+        .default_for("read", Effect::Allow)
+        .default_for("delete", Effect::Deny)
+        .default(Effect::Ask);
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let durable = Durable::new(storage.clone(), None, |_| async { Resume::Replay });
+    let p = policy.clone();
+    let gate = Gate::new(move |action, cx| {
+        let context = Context::new(cx.session_id()).agent(cx.agent_name());
+        match p.decide(action, context).effect {
+            Effect::Allow => GateDecision::Allow,
+            Effect::Deny => GateDecision::Deny("denied".into()),
+            Effect::Ask => GateDecision::Suspend {
+                kind: "approval".into(),
+                data: json!({}),
+            },
+        }
+    });
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let decided = seen.clone();
+    let tool = |name: &str| {
+        Tool::new(name, "A tool.")
+            .run_json(json!({"type": "object"}), |_, _| async { Ok("ran") })
+            .with_sequential(true)
+    };
+    let agent = Agent::new("x")
+        .tools([tool("read"), tool("delete"), tool("deploy")])
+        .hooks(durable.hooks())
+        .hooks(policy.report())
+        .hooks(durable.gates([gate]))
+        .on(move |d: Decided, _cx| {
+            let what = (d.action.name.clone(), d.verdict.effect);
+            decided.lock().unwrap().push(what);
+            async {}
+        });
+    let rt = Runtime::builder()
+        .provider(
+            ScriptedProvider::new()
+                .calls(&[
+                    ("read", json!({})),
+                    ("delete", json!({})),
+                    ("deploy", json!({})),
+                ])
+                .text("done"),
+        )
+        .runner(Actions::new(durable))
+        .build();
+    let s = rt.session(&agent, SessionId::from("s"));
+    let turn = s.prompt("go").await.unwrap().wait().await.unwrap();
+    let wait = turn.into_suspended().expect("deploy waits");
+    let all = || std::mem::take(&mut *seen.lock().unwrap());
+    let deploy = ("deploy".to_string(), Effect::Ask);
+    let delete = ("delete".to_string(), Effect::Deny);
+    assert_eq!(
+        all(),
+        [
+            ("read".to_string(), Effect::Allow),
+            delete.clone(),
+            deploy.clone()
+        ]
+    );
+
+    let token = wait.data["token"].as_str().unwrap();
+    DurableApprovals::new(storage).allow(token).await.unwrap();
+    let turn = s.resume().await.unwrap().wait().await.unwrap();
+    assert_eq!(turn.into_reply().expect("replied").text, "done");
+    // The finished read is replayed; what never ran is asked about again.
+    assert_eq!(all(), [delete, deploy]);
 }

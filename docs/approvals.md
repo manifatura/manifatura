@@ -118,4 +118,29 @@ let rt = Runtime::builder().provider(provider).runner(Actions::new(MemoryJournal
 
 `Policy::hooks` runs the policy as an `actions::Authorize` hook, for every action `Actions` asks about: each tool call, named by its tool with its alias, and what a tool asks about while it runs (`actions::authorize`). It asks through `Approvals`. A question about an action with resources offers grants, the rules that would allow it next time, one per resource not yet allowed (`exec_command(git add), exec_command(git commit)`; `web_fetch(docs.rs)`), and none when any of them has no grant or they could not all be read. The code asking may propose its own (`Action::grant`, such as `*.github.com` for a fetch from `api.github.com`), offered when they cover every such resource. The reason shown is the action's `justification` field when it has one (as an `exec_command` asking to leave the sandbox does), or the guard or rule that asks. A denial or a question names the rule, with its agent and source. A grant kept in one session holds in every session sharing the policy. With `Policy::grant_in(place, source)`, a question offers each place to keep grants in, the first by default, and `on_grant` hears the rule and the place chosen. A grant kept in a place joins as its source at once, limits included, and a place whose source a `limit` keeps from allowing the action is not offered for it. An action without resources offers no grant, unless `Policy::grant_whole` picks it: then one that asks with no rule deciding it offers a rule for the whole action, by its alias. "Always" holds for the same input of an action with resources, and for the whole action otherwise. `Policy::defaults` lists the defaults named with `Policy::when_named` or `Policy::default_for`, with the overall default last.
 
+### Why an action was allowed
+
+Each time the policy decides an action, it runs a hook event, `policy::Decided`, before the action goes ahead or is refused and before anyone is asked. It carries the `Action`, the `Verdict` (the effect, with the rule or guard behind it, or neither when a default decided) and `always`, when an earlier "always" covers an action that would ask. `Verdict::resources` gives the rule for each resource, so a line running two commands names both. Every hook for it is awaited, and with none the policy works as it does without it.
+
+`Policy::record_decisions(which)` keeps the decisions `which` picks as custom `policy` records in the session, beside the `approval` records that keep the answers; the call's id ties the two:
+
+```rust
+use manifatura::policy::Effect;
+
+let agent = agent
+    .hooks(policy.hooks(&approvals))
+    // What ran without anyone being asked.
+    .hooks(policy.record_decisions(|d| d.always || d.verdict.effect == Effect::Allow));
+```
+
+A session saves its records once the batch of calls is over, so a crash in between can lose them. An audit that must not miss one writes it from a `Decided` hook, which finishes before the action runs. A decision is the policy's own conclusion: another `Authorize` hook may still refuse an action it allows.
+
+An app that calls `Policy::decide` in a [durable gate](durable.md) doesn't use `Policy::hooks`. `Policy::report` runs `Decided` for it and allows every action, leaving the answer to the gate. Register it before the gates, since the first hook that refuses or suspends ends the question:
+
+```rust
+let agent = agent
+    .hooks(policy.report())
+    .hooks(durable.gates([policy_gate(policy.clone())]));   // your gate, on `Policy::decide`
+```
+
 Rules are not a security boundary: a program can be renamed or reached through a script. Keep commands in a [sandbox](tools.md#a-sandbox) and let rules decide what may leave it.
