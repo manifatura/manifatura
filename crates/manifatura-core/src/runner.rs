@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::hooks::Hooks;
 use crate::tool::{Tool, ToolCx, ToolOutcome};
 use crate::types::ToolCall;
 
@@ -31,12 +32,19 @@ use crate::types::ToolCall;
 pub trait ToolRunner: Send + Sync + 'static {
     /// Runs `call` with `tool`, in the call's context.
     async fn run(&self, call: &ToolCall, tool: &Tool, cx: ToolCx) -> ToolOutcome;
+
+    /// The hooks it needs in each session that runs its calls through it, before the
+    /// runtime's and the agent's own. Read once, when it is set.
+    fn hooks(&self) -> Hooks {
+        Hooks::new()
+    }
 }
 
 /// A runner as a session holds it: callable, and findable by its type.
 #[derive(Clone)]
 pub(crate) struct Runner {
     pub(crate) run: Arc<dyn ToolRunner>,
+    pub(crate) hooks: Hooks,
     any: Arc<dyn Any + Send + Sync>,
 }
 
@@ -44,6 +52,7 @@ impl Runner {
     pub(crate) fn new<R: ToolRunner>(runner: R) -> Self {
         let r = Arc::new(runner);
         Self {
+            hooks: r.hooks(),
             run: r.clone(),
             any: r,
         }

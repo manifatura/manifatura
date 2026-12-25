@@ -98,7 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = Runtime::builder()
         .provider(providers::from_env()?)
         // Asks the `Authorize` hooks, such as the one `ask` added, before each call runs.
-        .runner(actions::Actions::new(actions::MemoryJournal::new()))
+        .runner(actions::Actions::new().journal(actions::MemoryJournal::new()))
         .build();
     let session = rt.session(&agent, SessionId::new());
     let prompt = std::env::args().skip(1).collect::<Vec<_>>().join(" ");

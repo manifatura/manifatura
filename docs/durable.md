@@ -39,7 +39,7 @@ let durable = Durable::new(storage, None, |r| async move {
 
 let rt = Runtime::builder()
     .provider(provider)
-    .runner(Actions::new(durable.clone()))   // the journal
+    .runner(Actions::new().journal(durable.clone()))   // the journal
     .hooks(durable.hooks())                            // unanswered calls go back through it
     .hooks(durable.gates([approvals.gate_by(|a| a.name == "exec_command", "approval")]))
     .build();

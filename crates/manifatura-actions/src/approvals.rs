@@ -276,7 +276,7 @@ pub enum ApprovalEvent {
 ///
 /// let approvals = Approvals::new();
 /// let runtime = Runtime::builder()
-///     .runner(Actions::new(MemoryJournal::new()))
+///     .runner(Actions::new().journal(MemoryJournal::new()))
 ///     .hooks(approvals.ask_by(|a: &Action| a.name == "exec_command", call_scope))
 ///     .build();
 ///

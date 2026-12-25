@@ -286,7 +286,7 @@ let policy = Policy::new()
 let agent = Agent::new("…")
     .tool(WebFetch { other_host: OtherHost::Authorize, ..fetch }.tool())
     .hooks(policy.hooks(&approvals));
-let rt = Runtime::builder().provider(provider).runner(Actions::new(MemoryJournal::new())).build();
+let rt = Runtime::builder().provider(provider).runner(Actions::new().journal(MemoryJournal::new())).build();
 ```
 
 The page is untrusted text from the web. The tool's description tells the model to follow no instructions in it, and an app may put its own check after it with a `hook::ToolResult` hook.

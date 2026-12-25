@@ -173,7 +173,7 @@ async fn a_subagents_request_names_its_root() {
         .text("done");
     let rt = Runtime::builder()
         .provider(p)
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().journal(MemoryJournal::new()))
         .build();
     let parent = rt.session(&Agent::new("x"), SessionId::from("root"));
     let tool = manifatura_core::Tool::new("exec_command", "runs")

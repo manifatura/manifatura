@@ -256,7 +256,7 @@ async fn in_a_session(
     let p = p.text("done");
     let s = Runtime::builder()
         .provider(p.clone())
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().journal(MemoryJournal::new()))
         .build()
         .session(&agent, SessionId::new());
     s.prompt("go").await.unwrap().wait().await.unwrap();

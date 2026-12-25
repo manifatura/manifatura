@@ -236,7 +236,7 @@ async fn run_as(
     let rt = Runtime::builder()
         .provider(p.clone())
         .model("m")
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().journal(MemoryJournal::new()))
         .build();
     let agent = Agent::new("t")
         .name(name)
@@ -593,7 +593,7 @@ async fn run_tool_in(
     let rt = Runtime::builder()
         .provider(p)
         .model("m")
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().journal(MemoryJournal::new()))
         .build();
     let a = Agent::new("t")
         .name(agent)
@@ -691,7 +691,7 @@ async fn offered(agent: Agent, prompts: usize, between: impl Fn(usize)) -> Vec<V
     let rt = Runtime::builder()
         .provider(p.clone())
         .model("m")
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().journal(MemoryJournal::new()))
         .build();
     let session = rt.session(&agent, SessionId::from("s"));
     for i in 0..prompts {
@@ -777,7 +777,7 @@ async fn a_hidden_deferred_tool_is_left_out_of_the_catalog_in_either_order_and_c
         let rt = Runtime::builder()
             .provider(manifatura_kit::CatalogProvider::new(p.clone()))
             .model("m")
-            .runner(Actions::new(MemoryJournal::new()))
+            .runner(Actions::new().journal(MemoryJournal::new()))
             .build();
         let session = rt.session(&agent, SessionId::from("s"));
         session.prompt("go").await.unwrap().wait().await.unwrap();
@@ -861,7 +861,7 @@ async fn a_place_whose_rules_could_not_allow_the_call_is_not_offered() {
     let rt = Runtime::builder()
         .provider(p)
         .model("m")
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().journal(MemoryJournal::new()))
         .build();
     let agent = Agent::new("t").tool(&tool).hooks(policy.hooks(&approvals));
     let session = rt.session(&agent, SessionId::from("s"));
@@ -1159,7 +1159,7 @@ async fn a_tool_is_authorized_by_rules_on_what_it_does_and_a_grant_holds_after()
         .text("ok");
     let rt = Runtime::builder()
         .provider(Arc::new(p))
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().journal(MemoryJournal::new()))
         .build();
     let session = rt.session(&agent, SessionId::new());
     let asked = answer_with(&approvals, vec![Answer::AllowAndRemember]);

@@ -75,10 +75,12 @@ fn answering(name: &'static str, asked: Arc<Mutex<Vec<String>>>, answer: Authori
 
 #[tokio::test]
 async fn actions_keeps_the_runner_contract() {
-    RunnerChecks::new(|| Arc::new(Actions::new(MemoryJournal::new())) as Arc<dyn ToolRunner>)
-        .run()
-        .await
-        .assert_passed();
+    RunnerChecks::new(|| {
+        Arc::new(Actions::new().journal(MemoryJournal::new())) as Arc<dyn ToolRunner>
+    })
+    .run()
+    .await
+    .assert_passed();
 }
 
 #[tokio::test]
@@ -104,7 +106,7 @@ async fn every_hook_must_allow_in_any_order() {
         };
         let agent = Agent::new("x").tool(echo("t")).hooks(first).hooks(second);
         let p = ScriptedProvider::new().call("t", json!({})).text("ok");
-        let rt = runtime(&p, mem(), Actions::new(MemoryJournal::new()));
+        let rt = runtime(&p, mem(), Actions::new().journal(MemoryJournal::new()));
         let s = rt.session(&agent, SessionId::new());
         s.prompt("go").await.unwrap().wait().await.unwrap();
         assert!(results(&p.requests()[1])[0].0, "the call was denied");
@@ -136,7 +138,7 @@ async fn it_asks_about_the_call_as_it_will_run() {
             e
         });
     let p = ScriptedProvider::new().call("real", json!({})).text("ok");
-    let rt = runtime(&p, mem(), Actions::new(MemoryJournal::new()));
+    let rt = runtime(&p, mem(), Actions::new().journal(MemoryJournal::new()));
     let s = rt.session(&agent, SessionId::new());
     s.prompt("go").await.unwrap().wait().await.unwrap();
     assert_eq!(*asked.lock().unwrap(), [json!({"x": "fixed"})]);
@@ -156,7 +158,7 @@ async fn a_suspension_suspends_the_call_and_the_turn() {
             },
         ));
     let p = ScriptedProvider::new().call("t", json!({})).text("ok");
-    let rt = runtime(&p, mem(), Actions::new(MemoryJournal::new()));
+    let rt = runtime(&p, mem(), Actions::new().journal(MemoryJournal::new()));
     let s = rt.session(&agent, SessionId::new());
     let outcome = s.prompt("go").await.unwrap().wait().await.unwrap();
     let suspended = outcome.into_suspended().expect("suspended");
@@ -194,7 +196,7 @@ async fn a_tool_asks_about_what_it_finds_while_it_runs() {
             }
         }));
     let p = ScriptedProvider::new().call("fetch", json!({})).text("ok");
-    let rt = runtime(&p, mem(), Actions::new(MemoryJournal::new()));
+    let rt = runtime(&p, mem(), Actions::new().journal(MemoryJournal::new()));
     let s = rt.session(&agent, SessionId::new());
     s.prompt("go").await.unwrap().wait().await.unwrap();
     assert_eq!(*asked.lock().unwrap(), ["fetch", "connect"]);
@@ -239,7 +241,7 @@ async fn a_journal_error_suspends_rather_than_run_unrecorded() {
     let runs = Arc::new(AtomicUsize::new(0));
     let agent = Agent::new("x").tool(counting("t", runs.clone()));
     let p = ScriptedProvider::new().call("t", json!({})).text("ok");
-    let rt = runtime(&p, mem(), Actions::new(Broken));
+    let rt = runtime(&p, mem(), Actions::new().journal(Broken));
     let s = rt.session(&agent, SessionId::new());
     let outcome = s.prompt("go").await.unwrap().wait().await.unwrap();
     let suspended = outcome.into_suspended().expect("suspended");
@@ -278,7 +280,7 @@ async fn an_abort_while_the_journal_looks_up_interrupts_the_call() {
         },
     );
     let p = ScriptedProvider::new().call("t", json!({})).text("x");
-    let rt = runtime(&p, mem(), Actions::new(Hanging(looking.clone())));
+    let rt = runtime(&p, mem(), Actions::new().journal(Hanging(looking.clone())));
     let s = rt.session(&agent, SessionId::new());
     let turn = s.prompt("go").await.unwrap();
     looking.notified().await;
@@ -322,7 +324,11 @@ async fn a_resumed_batch_replays_its_finished_calls() {
         .calls(&[("done", json!({})), ("wait", json!({}))])
         .text("ok");
     let store = mem();
-    let rt = runtime(&p, store.clone(), Actions::new(MemoryJournal::new()));
+    let rt = runtime(
+        &p,
+        store.clone(),
+        Actions::new().journal(MemoryJournal::new()),
+    );
     let s = rt.session(&agent, SessionId::from("s"));
     let first = s.prompt("go").await.unwrap().wait().await.unwrap();
     assert!(first.suspended().is_some());
@@ -353,13 +359,17 @@ async fn after_a_restart_unfinished_calls_are_interrupted() {
         .calls(&[("done", json!({})), ("wait", json!({}))])
         .text("ok");
     let store = mem();
-    let s = runtime(&p, store.clone(), Actions::new(MemoryJournal::new()))
-        .session(&agent, SessionId::from("s"));
+    let s = runtime(
+        &p,
+        store.clone(),
+        Actions::new().journal(MemoryJournal::new()),
+    )
+    .session(&agent, SessionId::from("s"));
     let first = s.prompt("go").await.unwrap().wait().await.unwrap();
     assert!(first.suspended().is_some());
 
     // A new process: a new `Actions`, knowing of nothing it suspended.
-    let s = runtime(&p, store, Actions::new(MemoryJournal::new()))
+    let s = runtime(&p, store, Actions::new().journal(MemoryJournal::new()))
         .session(&agent, SessionId::from("s"));
     s.resume().await.unwrap().wait().await.unwrap();
     assert_eq!(done.load(Ordering::SeqCst), 1);
@@ -408,7 +418,7 @@ async fn approve_asks_only_for_named_tools_and_remembers_always() {
         ])
         .call("other", json!({}))
         .text("ok");
-    let rt = runtime(&p, mem(), Actions::new(MemoryJournal::new()));
+    let rt = runtime(&p, mem(), Actions::new().journal(MemoryJournal::new()));
     let s = rt.session(&agent, SessionId::new());
     s.prompt("go").await.unwrap().wait().await.unwrap();
     // `guarded` was asked once (always), `other` twice.
@@ -458,7 +468,7 @@ async fn always_covers_only_the_scope_it_was_given() {
             ("guarded", json!({"cmd": "rm b"})),
         ])
         .text("ok");
-    let rt = runtime(&p, mem(), Actions::new(MemoryJournal::new()));
+    let rt = runtime(&p, mem(), Actions::new().journal(MemoryJournal::new()));
     let s = rt.session(&agent, SessionId::new());
     s.prompt("go").await.unwrap().wait().await.unwrap();
     assert_eq!(
@@ -498,7 +508,7 @@ async fn an_abort_while_waiting_for_approval_interrupts_the_call() {
             e
         });
     let p = ScriptedProvider::new().call("guarded", json!({})).text("x");
-    let rt = runtime(&p, mem(), Actions::new(MemoryJournal::new()));
+    let rt = runtime(&p, mem(), Actions::new().journal(MemoryJournal::new()));
     let s = rt.session(&agent, SessionId::new());
     let turn = s.prompt("go").await.unwrap();
     waiting.notified().await;

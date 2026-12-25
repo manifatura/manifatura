@@ -20,7 +20,7 @@
 //! use manifatura_core::{Agent, Runtime};
 //!
 //! let runtime = Runtime::builder()
-//!     .runner(Actions::new(MemoryJournal::new()))
+//!     .runner(Actions::new().journal(MemoryJournal::new()))
 //!     .hooks(actions::ask(["exec_command"], |_action| async { Answer::Allow }))
 //!     .build();
 //! # let _ = runtime;
@@ -32,6 +32,7 @@
 mod action;
 mod actions;
 mod approvals;
+mod asking;
 mod authorize;
 mod journal;
 mod names;
@@ -42,6 +43,7 @@ pub use approvals::{
     Answer, ApprovalEvent, Approvals, Request, approval_key, ask, ask_by, ask_when, call_scope,
     record,
 };
+pub use asking::{Approver, Asked, Question};
 pub use authorize::{Authorization, Authorize, authorize};
 pub use journal::{CallKey, Found, Journal, JournalError, MemoryJournal, Recorded, Restart};
 pub use names::{name_matches, tool_alias, tool_matches};

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use manifatura_core::{SessionId, ToolCall, ToolFailure, ToolOutcome};
+use manifatura_core::{Hooks, SessionId, ToolCall, ToolFailure, ToolOutcome};
 use serde_json::Value;
 
 /// Which call a record is about: its session, its batch (the entry of the assistant message it
@@ -118,6 +118,12 @@ impl std::error::Error for JournalError {}
 /// - sessions, and batches of a session, are kept apart.
 #[async_trait]
 pub trait Journal: Send + Sync + 'static {
+    /// The hooks it needs in each session whose calls it keeps, which
+    /// [`Actions`](crate::Actions) brings.
+    fn hooks(&self) -> Hooks {
+        Hooks::new()
+    }
+
     /// What is recorded for `call` under `key`.
     async fn lookup(&self, key: &CallKey, call: &ToolCall) -> Result<Found, JournalError>;
     /// Records that `call` is about to run.

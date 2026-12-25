@@ -37,7 +37,7 @@ fn runtime(p: &ScriptedProvider, store: Arc<dyn Store>, durable: &Durable, more:
         .provider(p.clone())
         .store(store)
         .model("m")
-        .runner(Actions::new(durable.clone()))
+        .runner(Actions::new().journal(durable.clone()))
         .hooks(durable.hooks())
         .hooks(more)
         .build()
@@ -548,7 +548,7 @@ async fn each_part_refuses_to_work_without_the_other() {
     let p = ScriptedProvider::new().call("t", json!({})).text("ok");
     let rt = Runtime::builder()
         .provider(p.clone())
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().journal(MemoryJournal::new()))
         .hooks(durable.hooks())
         .build();
     let err = rt
@@ -563,11 +563,11 @@ async fn each_part_refuses_to_work_without_the_other() {
         "{err:?}"
     );
 
-    // Durable as the journal without its hooks: the call is suspended, not run unrecorded.
+    // Durable as the journal brings its hooks: nothing is left to forget.
     let p = ScriptedProvider::new().call("t", json!({})).text("ok");
     let rt = Runtime::builder()
         .provider(p.clone())
-        .runner(Actions::new(durable.clone()))
+        .runner(Actions::new().journal(durable.clone()))
         .build();
     let outcome = rt
         .session(&agent, SessionId::new())
@@ -576,10 +576,7 @@ async fn each_part_refuses_to_work_without_the_other() {
         .unwrap()
         .wait()
         .await;
-    assert_eq!(
-        outcome.unwrap().into_suspended().expect("suspended").kind,
-        "journal"
-    );
+    assert_eq!(outcome.unwrap().into_reply().expect("replied").text, "ok");
 }
 
 /// A session whose call `c1` to `pay` finished under `code`, with its result kept and not yet

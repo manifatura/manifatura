@@ -29,7 +29,7 @@
 //!
 //! let rt = Runtime::builder()
 //!     .provider(provider)
-//!     .runner(Actions::new(durable.clone()))
+//!     .runner(Actions::new().journal(durable.clone()))
 //!     .hooks(durable.hooks())
 //!     .hooks(durable.gates([approvals.gate_by(|a| a.name == "exec_command", "approval")]))
 //!     .build();
@@ -51,7 +51,7 @@ mod storage;
 pub mod testing;
 
 pub use approve::DurableApprovals;
-pub use durable::{Durable, Gate, GateDecision, Resume, Resuming};
+pub use durable::{Durable, DurableActions, Gate, GateDecision, Recovery, Resume, Resuming};
 pub use storage::{
     BatchKey, CallEntry, CallRecord, FileStorage, MemoryStorage, PendingWait, Storage,
     StorageError, WaitDecision,

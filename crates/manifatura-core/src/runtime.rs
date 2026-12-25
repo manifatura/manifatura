@@ -324,14 +324,20 @@ fn start(
     fork: Option<Vec<Entry>>,
     inherit: Option<Inherit>,
 ) -> Session {
-    let hooks = rt.hooks.clone().and(agent.hooks.clone());
     let (env, runner) = match inherit {
         Some(i) => (i.env, i.runner),
         None => (rt.env.clone(), rt.runner.clone()),
     };
+    let runner = agent.runner.clone().or(runner);
+    let hooks = runner
+        .as_ref()
+        .map(|r| r.hooks.clone())
+        .unwrap_or_default()
+        .and(rt.hooks.clone())
+        .and(agent.hooks.clone());
     let shared = Arc::new(Shared {
         env: agent.env.clone().unwrap_or(env),
-        runner: agent.runner.clone().or(runner),
+        runner,
         status: Mutex::default(),
         leaf: Mutex::default(),
         id: id.clone(),

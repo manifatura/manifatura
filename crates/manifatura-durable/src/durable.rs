@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use manifatura_actions::{
-    Action, Actions, Authorization, Authorize, CallKey, Found, Journal, JournalError, Recorded,
-    Restart,
+    Action, Actions, Answer, Approver, Asked, Authorization, Authorize, CallKey, Found, Journal,
+    JournalError, Question, Recorded, Restart,
 };
 use manifatura_core::{HookCx, Hooks, SessionId, ToolCall, ToolFailure, hook, new_id};
 use serde_json::{Value, json};
@@ -353,6 +353,10 @@ fn finished(record: &CallRecord) -> Option<Recorded> {
 
 #[async_trait]
 impl Journal for Durable {
+    fn hooks(&self) -> Hooks {
+        Durable::hooks(self)
+    }
+
     async fn lookup(&self, key: &CallKey, call: &ToolCall) -> Result<Found, JournalError> {
         let batch = self.batch(key)?;
         let Some(entry) = self.entry(&batch, call).await? else {
@@ -464,9 +468,36 @@ async fn gate(
     action: &Action,
     cx: &HookCx,
 ) -> Authorization {
+    if !action.is_call() {
+        return Authorization::Allow;
+    }
+    // Every gate is asked before anything waits, so nobody is asked about a refused call.
+    let mut waits = Vec::new();
+    for gate in gates {
+        match (gate.f)(action, cx) {
+            GateDecision::Allow => {}
+            GateDecision::Deny(reason) => return Authorization::Deny(reason),
+            GateDecision::Suspend { kind, data } => waits.push((kind, data)),
+        }
+    }
+    hold(waits, storage, code, action, cx).await
+}
+
+/// Allows the call `action` when every kind in `waits` was allowed since it last started, and
+/// otherwise keeps a wait for the first that wasn't.
+async fn hold(
+    waits: Vec<(String, Value)>,
+    storage: &dyn Storage,
+    code: Option<String>,
+    action: &Action,
+    cx: &HookCx,
+) -> Authorization {
     let (Some(id), Some(entry)) = (&action.call_id, cx.last_message_entry()) else {
         return Authorization::Allow;
     };
+    if waits.is_empty() {
+        return Authorization::Allow;
+    }
     let call = ToolCall {
         id: id.clone(),
         name: action.name.clone(),
@@ -496,20 +527,7 @@ async fn gate(
             .as_ref()
             .is_some_and(|kinds| kinds.is_empty() || kinds.contains(kind))
     };
-    // Every gate is asked before anything waits, so nobody is asked about a refused call.
-    let mut wait = None;
-    for gate in gates {
-        match (gate.f)(action, cx) {
-            GateDecision::Allow => {}
-            GateDecision::Deny(reason) => return Authorization::Deny(reason),
-            GateDecision::Suspend { kind, data } => {
-                if wait.is_none() && !passes(&kind) {
-                    wait = Some((kind, data));
-                }
-            }
-        }
-    }
-    let Some((kind, data)) = wait else {
+    let Some((kind, data)) = waits.into_iter().find(|(kind, _)| !passes(kind)) else {
         return Authorization::Allow;
     };
     let token = new_id();
@@ -528,5 +546,151 @@ async fn gate(
     Authorization::Suspend {
         kind,
         data: payload,
+    }
+}
+
+/// Answers kept in [`Storage`]: a question about a call suspends the turn until someone
+/// answers its wait, from any process. A tool can't stop halfway to wait, so what one asks
+/// while it runs is refused.
+#[async_trait]
+impl Approver for Durable {
+    async fn ask(&self, action: &Action, questions: &[Question], cx: &HookCx) -> Asked {
+        if !action.is_call() {
+            let why = "it needs approval, and nobody can be asked while a tool runs";
+            return Asked::Answered(vec![Answer::Deny(Some(why.into()))]);
+        }
+        let waits = questions
+            .iter()
+            .map(|q| {
+                let r = &q.request;
+                let data = json!({ "tool": action.name, "input": action.input, "reason": r.reason, "agent": r.agent });
+                (q.kind.clone(), data)
+            })
+            .collect();
+        match hold(waits, self.storage.as_ref(), self.code.clone(), action, cx).await {
+            Authorization::Suspend { kind, data } => Asked::Suspend { kind, data },
+            _ => Asked::Answered(vec![Answer::Allow; questions.len()]),
+        }
+    }
+}
+
+/// `actions` over a [`Durable`]: `Actions::new().authorize(policy).durable(storage)`.
+pub trait DurableActions {
+    /// Keeps each call in `durable`, and the answers its rules wait for: what
+    /// [`Actions::journal`] and [`Actions::approver`] do, with one `Durable`.
+    fn durable(self, durable: impl Into<Durable>) -> Self;
+}
+
+impl DurableActions for Actions {
+    fn durable(self, durable: impl Into<Durable>) -> Self {
+        let durable = durable.into();
+        self.journal(durable.clone()).approver(durable)
+    }
+}
+
+impl From<Arc<dyn Storage>> for Durable {
+    /// Over `storage`, with [`Recovery::new`]: nothing cut short runs again unasked.
+    fn from(storage: Arc<dyn Storage>) -> Self {
+        Self::new(storage, None, |_| async { Resume::Replay }).recovery(Recovery::new())
+    }
+}
+
+impl From<crate::FileStorage> for Durable {
+    fn from(storage: crate::FileStorage) -> Self {
+        (Arc::new(storage) as Arc<dyn Storage>).into()
+    }
+}
+
+impl From<crate::MemoryStorage> for Durable {
+    fn from(storage: crate::MemoryStorage) -> Self {
+        (Arc::new(storage) as Arc<dyn Storage>).into()
+    }
+}
+
+impl Durable {
+    /// The identity of the code running now, as `code` of [`new`](Self::new).
+    pub fn version(mut self, version: impl Into<String>) -> Self {
+        self.code = Some(version.into());
+        self
+    }
+
+    /// What happens to calls cut short, as `on_resume` of [`new`](Self::new).
+    pub fn recovery(mut self, recovery: Recovery) -> Self {
+        let recovery = Arc::new(recovery);
+        self.on_resume = Arc::new(move |r| {
+            let recovery = recovery.clone();
+            Box::pin(async move { recovery.decide(r).await })
+        });
+        self
+    }
+
+    /// The waits kept here, to list and answer.
+    pub fn approvals(&self) -> crate::DurableApprovals {
+        crate::DurableApprovals::new(self.storage.clone())
+    }
+}
+
+/// What happens to a call a crash cut short, by its tool's name. One that finished is replayed,
+/// whatever code it finished under; one nothing here names waits for a person, as
+/// `interrupted`.
+#[derive(Clone, Default)]
+pub struct Recovery {
+    retry: HashSet<String>,
+    max_starts: Option<u32>,
+    reconcile: HashMap<String, ResumeFn>,
+}
+
+impl fmt::Debug for Recovery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Recovery")
+            .field("retry", &self.retry)
+            .field("max_starts", &self.max_starts)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Recovery {
+    /// Everything cut short waits for a person.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Runs the tools called `names` again: they are safe to repeat.
+    pub fn retry<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
+        self.retry.extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    /// Stops retrying a call that started `n` times; it waits for a person instead.
+    pub fn max_starts(mut self, n: u32) -> Self {
+        self.max_starts = Some(n);
+        self
+    }
+
+    /// Finds out what a call to `name` did, and decides.
+    pub fn reconcile<F, Fut>(mut self, name: impl Into<String>, find: F) -> Self
+    where
+        F: Fn(Resuming) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Resume> + Send + 'static,
+    {
+        let find: ResumeFn = Arc::new(move |r| Box::pin(find(r)));
+        self.reconcile.insert(name.into(), find);
+        self
+    }
+
+    async fn decide(&self, r: Resuming) -> Resume {
+        if r.finished {
+            return Resume::Replay;
+        }
+        if let Some(find) = self.reconcile.get(&r.call.name) {
+            return find(r).await;
+        }
+        if self.retry.contains(&r.call.name) && self.max_starts.is_none_or(|n| r.starts < n) {
+            return Resume::RunAgain;
+        }
+        Resume::Suspend {
+            kind: "interrupted".into(),
+            data: json!({ "tool": r.call.name, "input": r.call.input, "starts": r.starts }),
+        }
     }
 }

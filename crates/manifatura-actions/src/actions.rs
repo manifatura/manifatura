@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -10,8 +11,13 @@ use manifatura_core::{
 };
 use serde_json::json;
 
+use crate::asking::{Callback, asking};
+use crate::authorize::settled;
 use crate::journal::{CallKey, Found, Journal, JournalError, Recorded, Restart};
-use crate::{Action, Authorization, Authorize, tool_alias};
+use crate::{
+    Action, Answer, Approvals, Approver, Authorization, Authorize, MemoryJournal, Request,
+    tool_alias,
+};
 
 /// Runs each tool call the same way, in this order:
 ///
@@ -39,58 +45,102 @@ use crate::{Action, Authorization, Authorize, tool_alias};
 /// use manifatura_core::{Agent, Runtime};
 ///
 /// let runtime = Runtime::builder()
-///     .runner(Actions::new(MemoryJournal::new()))
+///     .runner(Actions::new().journal(MemoryJournal::new()))
 ///     .hooks(manifatura_actions::ask(["exec_command"], |_| async { Answer::Allow }))
 ///     .build();
 /// # let _ = runtime;
 /// ```
 #[derive(Clone)]
-pub struct Actions(Arc<Inner>);
-
-struct Inner {
+pub struct Actions {
+    /// The app's rules, in the order given.
+    rules: Hooks,
+    /// Who answers what they ask.
+    approver: Option<Arc<dyn Approver>>,
     journal: Arc<dyn Journal>,
     /// The same journal, to find by type.
     any: Arc<dyn Any + Send + Sync>,
     /// The calls it suspended, by session, until they run.
-    suspended: Mutex<HashSet<(SessionId, String)>>,
+    suspended: Arc<Mutex<HashSet<(SessionId, String)>>>,
 }
 
 impl std::fmt::Debug for Actions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Actions")
-            .field("suspended", &self.0.suspended.lock().unwrap().len())
+            .field("suspended", &self.suspended.lock().unwrap().len())
             .finish_non_exhaustive()
     }
 }
 
+impl Default for Actions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Actions {
-    /// Asks the [`Authorize`] hooks about each call, and keeps each call in `journal`:
-    /// [`MemoryJournal`](crate::MemoryJournal) for this process, or one that survives a restart.
-    pub fn new(journal: impl Journal) -> Self {
-        let journal = Arc::new(journal);
-        Self(Arc::new(Inner {
+    /// Asks the [`Authorize`] hooks about each call, and keeps each in a
+    /// [`MemoryJournal`](crate::MemoryJournal), for as long as the process runs.
+    pub fn new() -> Self {
+        let journal = Arc::new(MemoryJournal::new());
+        Self {
+            rules: Hooks::new(),
+            approver: None,
             any: journal.clone(),
             journal,
-            suspended: Mutex::default(),
-        }))
+            suspended: Arc::default(),
+        }
+    }
+
+    /// Adds rules: [`Authorize`] hooks, or what turns into them, such as a policy. Every one is
+    /// heard: any that refuses decides, and what the others ask is asked after.
+    pub fn authorize(mut self, rules: impl Into<Hooks>) -> Self {
+        self.rules.extend(rules.into());
+        self
+    }
+
+    /// Who answers what the rules ask.
+    pub fn approver(mut self, approver: impl Approver) -> Self {
+        self.approver = Some(Arc::new(approver));
+        self
+    }
+
+    /// Asks through `approvals`, whose requests any client answers.
+    pub fn approvals(self, approvals: &Approvals) -> Self {
+        self.approver(approvals.clone())
+    }
+
+    /// Asks through a callback.
+    pub fn on_approval<F, Fut>(self, ask: F) -> Self
+    where
+        F: Fn(Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Answer> + Send + 'static,
+    {
+        self.approver(Callback(ask))
+    }
+
+    /// Keeps each call in `journal`, and brings its hooks.
+    pub fn journal(mut self, journal: impl Journal) -> Self {
+        let journal = Arc::new(journal);
+        self.any = journal.clone();
+        self.journal = journal;
+        self
     }
 
     /// Its journal, when it is a `J`: for hooks that need a journal of their own kind.
     pub fn journal_as<J: Journal>(&self) -> Option<&J> {
-        self.0.any.downcast_ref()
+        self.any.downcast_ref()
     }
 
     /// Whether it suspended the call `call` of `session`, and the call hasn't run since.
     pub fn suspended(&self, session: &SessionId, call: &str) -> bool {
-        self.0
-            .suspended
+        self.suspended
             .lock()
             .unwrap()
             .contains(&(session.clone(), call.to_string()))
     }
 
     fn set_suspended(&self, session: &SessionId, call: &str, on: bool) {
-        let mut s = self.0.suspended.lock().unwrap();
+        let mut s = self.suspended.lock().unwrap();
         let key = (session.clone(), call.to_string());
         if on {
             s.insert(key);
@@ -109,8 +159,16 @@ fn journal_failure(e: JournalError) -> ToolOutcome {
 
 #[async_trait]
 impl ToolRunner for Actions {
+    fn hooks(&self) -> Hooks {
+        self.rules
+            .clone()
+            .and(asking(self.approver.clone()))
+            .and(self.journal.hooks())
+            .and(required())
+    }
+
     async fn run(&self, call: &ToolCall, tool: &Tool, cx: ToolCx) -> ToolOutcome {
-        let journal = &self.0.journal;
+        let journal = &self.journal;
         let key = CallKey::new(
             cx.session_id().clone(),
             cx.message_entry().unwrap_or_default(),
@@ -148,12 +206,13 @@ impl ToolRunner for Actions {
         action.alias = tool_alias(tool);
         // An abort ends the wait for an answer: the call never ran, so it is interrupted.
         let authorization = tokio::select! {
-            a = cx.run(Authorize::new(action).tool(tool.clone())) => a,
+            a = settled(&cx, Authorize::new(action).tool(tool.clone())) => a,
             _ = cx.abort().aborted() => return Err(ToolFailure::Interrupted),
         };
         match authorization {
             Authorization::Allow => {}
             Authorization::Deny(reason) => return Err(ToolFailure::Denied { reason }),
+            Authorization::Ask(_) => unreachable!("questions were asked"),
             Authorization::Suspend { kind, data } => {
                 self.set_suspended(cx.session_id(), &call.id, true);
                 return Err(ToolFailure::Suspended { kind, data });

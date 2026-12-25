@@ -605,7 +605,7 @@ async fn catalog_searches_and_unwraps_calls_so_approvals_see_the_real_tool() {
         .text("filed");
     let rt = Runtime::builder()
         .provider(kit::CatalogProvider::new(p.clone()))
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().journal(MemoryJournal::new()))
         .build();
     rt.session(&agent, SessionId::new())
         .prompt("file a bug")
@@ -1183,7 +1183,7 @@ async fn failed_calls_are_worded_and_a_tools_own_results_pass() {
         .hooks(kit::tool_failures());
     let rt = Runtime::builder()
         .provider(p.clone())
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().journal(MemoryJournal::new()))
         .build();
     let s = rt.session(&agent, SessionId::from("s"));
     s.prompt("Go").await.unwrap().wait().await.unwrap();

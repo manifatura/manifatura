@@ -79,7 +79,7 @@ fn session(
     let rt = Runtime::builder()
         .provider(p.clone())
         .store(store.clone())
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().journal(MemoryJournal::new()))
         .build();
     (rt.session(&agent, SessionId::new()), store)
 }
@@ -407,7 +407,7 @@ fn runtime(p: &ScriptedProvider, store: &Arc<dyn Store>) -> Runtime {
     Runtime::builder()
         .provider(p.clone())
         .store(store.clone())
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().journal(MemoryJournal::new()))
         .build()
 }
 

@@ -231,7 +231,7 @@ let agent = Agent::new("…")
             my_ui::Choice::No(reason) => Answer::Deny(reason),
         }
     }));
-let rt = Runtime::builder().provider(provider).runner(Actions::new(MemoryJournal::new())).build();
+let rt = Runtime::builder().provider(provider).runner(Actions::new().journal(MemoryJournal::new())).build();
 ```
 
 For questions answered somewhere other than where the hook runs (a web page, another person, a client that reconnects), use `actions::Approvals`, and for rules about which tools and commands may run, `manifatura-policy`: see [approvals](approvals.md).

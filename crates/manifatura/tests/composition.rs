@@ -184,7 +184,7 @@ async fn compose(order: &[Part]) -> Observed {
         .text("done");
     let rt = Runtime::builder()
         .provider(kit::CatalogProvider::new(p))
-        .runner(Actions::new(journal.clone()))
+        .runner(Actions::new().journal(journal.clone()))
         .build();
     let s = rt.session(&agent, SessionId::from("s"));
     s.prompt("go").await.unwrap().wait().await.unwrap();
@@ -277,7 +277,7 @@ fn process(
     let rt = Runtime::builder()
         .provider(p.clone())
         .store(store.clone())
-        .runner(Actions::new(durable.clone()))
+        .runner(Actions::new().journal(durable.clone()))
         .hooks(durable.hooks())
         .hooks(Hooks::new().on(move |_: Authorize, _| {
             asked.fetch_add(1, Ordering::SeqCst);
@@ -500,7 +500,7 @@ async fn a_subagent_uses_its_parents_env_and_runner() {
     let parent = Agent::new("parent")
         .tool(spawn)
         .env(MemoryEnv::new("/parent/home"))
-        .runner(Actions::new(journal.clone()));
+        .runner(Actions::new().journal(journal.clone()));
     let p = ScriptedProvider::new()
         .call("spawn", json!({}))
         .call("where", json!({}))
@@ -554,7 +554,7 @@ async fn a_composition_missing_a_piece_refuses_to_run_calls() {
     // Durable's hooks with `Actions` keeping another journal.
     let rt = Runtime::builder()
         .provider(p())
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().journal(MemoryJournal::new()))
         .hooks(durable.hooks())
         .build();
     let err = rt
@@ -569,10 +569,10 @@ async fn a_composition_missing_a_piece_refuses_to_run_calls() {
         "{err:?}"
     );
 
-    // Durable as the journal without its hooks: suspended, not run unrecorded.
+    // Durable as the journal brings its hooks: nothing is left to forget.
     let rt = Runtime::builder()
         .provider(p())
-        .runner(Actions::new(durable.clone()))
+        .runner(Actions::new().journal(durable.clone()))
         .build();
     let outcome = rt
         .session(&agent, SessionId::new())
@@ -581,10 +581,7 @@ async fn a_composition_missing_a_piece_refuses_to_run_calls() {
         .unwrap()
         .wait()
         .await;
-    assert_eq!(
-        outcome.unwrap().into_suspended().expect("suspended").kind,
-        "journal"
-    );
+    assert_eq!(outcome.unwrap().into_reply().expect("replied").text, "ok");
 }
 
 /// Hooks that log the name of each hook point they run at.
@@ -759,7 +756,7 @@ async fn a_policy_behind_durable_gates_reports_each_decision_and_no_replay() {
                 ])
                 .text("done"),
         )
-        .runner(Actions::new(durable))
+        .runner(Actions::new().journal(durable))
         .build();
     let s = rt.session(&agent, SessionId::from("s"));
     let turn = s.prompt("go").await.unwrap().wait().await.unwrap();

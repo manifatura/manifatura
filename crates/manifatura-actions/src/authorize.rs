@@ -5,7 +5,8 @@ use std::ops::ControlFlow;
 use manifatura_core::{HookEvent, Tool, ToolCx};
 use serde_json::Value;
 
-use crate::Action;
+use crate::asking::Asking;
+use crate::{Action, Question};
 
 /// Whether an [`Action`] may happen. [`Actions`](crate::Actions) asks it about every tool call,
 /// as the call will run, and a tool asks it with [`authorize`] about what it finds while it
@@ -23,6 +24,8 @@ pub struct Authorize {
     pub action: Action,
     /// The tool, when the action is a tool call.
     pub tool: Option<Tool>,
+    /// What the hooks before this one want answered.
+    pub asks: Vec<Question>,
 }
 
 impl Authorize {
@@ -31,6 +34,7 @@ impl Authorize {
         Self {
             action: action.into(),
             tool: None,
+            asks: Vec::new(),
         }
     }
 
@@ -49,6 +53,9 @@ pub enum Authorization {
     Allow,
     /// It may not: why, in the hook's words.
     Deny(String),
+    /// It may, once these are answered. A hook asks one ([`ask`](Self::ask)); the rest are
+    /// still heard, so one that refuses ends it with nobody asked.
+    Ask(Vec<Question>),
     /// Not now: the call ends [`ToolFailure::Suspended`](manifatura_core::ToolFailure::Suspended)
     /// with `kind` and `data`, and the turn pauses.
     Suspend {
@@ -59,8 +66,18 @@ pub enum Authorization {
     },
 }
 
+impl Authorization {
+    /// Asks `question` first.
+    pub fn ask(question: Question) -> Self {
+        Self::Ask(vec![question])
+    }
+}
+
 impl HookEvent for Authorize {
     type Out = Authorization;
+
+    /// The last hook's answer joins what the others asked.
+    const KEEP_LAST: bool = true;
 
     fn keep(&self) -> Option<Self> {
         Some(self.clone())
@@ -69,12 +86,19 @@ impl HookEvent for Authorize {
     fn next(out: Authorization, kept: Option<Self>) -> ControlFlow<Authorization, Self> {
         match (out, kept) {
             (Authorization::Allow, Some(e)) => ControlFlow::Continue(e),
+            (Authorization::Ask(questions), Some(mut e)) => {
+                e.asks.extend(questions);
+                ControlFlow::Continue(e)
+            }
             (out, _) => ControlFlow::Break(out),
         }
     }
 
     fn finish(self) -> Authorization {
-        Authorization::Allow
+        match self.asks.is_empty() {
+            true => Authorization::Allow,
+            false => Authorization::Ask(self.asks),
+        }
     }
 }
 
@@ -82,5 +106,14 @@ impl HookEvent for Authorize {
 /// finds while it runs: a redirect to another host, each command of a script. A tool never
 /// asks about its own call: [`Actions`](crate::Actions) has done that before it runs.
 pub async fn authorize(cx: &ToolCx, action: impl Into<Action>) -> Authorization {
-    cx.run(Authorize::new(action)).await
+    settled(cx, Authorize::new(action)).await
+}
+
+/// Asks the hooks, then whoever answers what they leave open: never [`Authorization::Ask`].
+pub(crate) async fn settled(cx: &ToolCx, event: Authorize) -> Authorization {
+    let action = event.action.clone();
+    match cx.run(event).await {
+        Authorization::Ask(questions) => cx.run(Asking { action, questions }).await,
+        answer => answer,
+    }
 }

@@ -49,7 +49,7 @@ fn session(hooks: Hooks, lines: &[&str]) -> Session {
     let rt = Runtime::builder()
         .provider(p.text("done"))
         .model("m")
-        .runner(Actions::new(MemoryJournal::new()))
+        .runner(Actions::new().journal(MemoryJournal::new()))
         .build();
     let exec = Tool::new("exec_command", "Runs a command.")
         .run_json(json!({"type": "object"}), |_, _| async { Ok("ran") });
