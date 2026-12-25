@@ -57,6 +57,34 @@ if let TurnOutcome::Suspended(s) = session.prompt("Clean up the build").await?.w
 
 With `manifatura-policy` or `actions::Approvals` too, register their hooks beside the gates, in any order: see [actions](actions.md#the-whole-composition).
 
+### Gates decide tool calls only
+
+A gate isn't asked about what a tool asks to authorize while it runs (`actions::authorize`), such as `web_fetch` following a redirect to another host: a tool can't pause halfway for an answer that may come tomorrow. With no other hook answering [`Authorize`](actions.md#authorize), those actions are allowed.
+
+`Policy::hooks` answers them, so an app that registers it beside its gates is covered. An app whose gate calls `Policy::decide` itself, to keep every question in `Storage`, needs a hook for the rest, or a `deny` rule for a host won't stop a redirect to it:
+
+```rust
+use manifatura::actions::{Authorization, Authorize};
+use manifatura::policy::{Context, Effect};
+
+let agent = agent
+    .hooks(durable.gates([policy_gate(policy.clone())]))   // your gate, on `Policy::decide`
+    .on(move |e: Authorize, cx| {
+        let policy = policy.clone();
+        async move {
+            if e.action.is_call() {
+                return Authorization::Allow;   // the gate decides calls
+            }
+            let context = Context::new(cx.session_id()).agent(cx.agent_name());
+            match policy.decide(&e.action, context).effect {
+                Effect::Allow => Authorization::Allow,
+                Effect::Deny => Authorization::Deny("a rule denies it".into()),
+                Effect::Ask => Authorization::Deny("nobody can be asked while a tool runs".into()),
+            }
+        }
+    });
+```
+
 ## What happens on resume
 
 | Kept for the call | What `Actions` does |
