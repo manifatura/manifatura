@@ -5,11 +5,11 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use manifatura_core::{HookCx, HookEvent, Hooks};
+use manifatura_core::{HookCx, HookEvent, Hooks, ToolCall};
 use serde_json::Value;
 
 use crate::approvals::record;
-use crate::{Action, Answer, Approvals, Authorization, Request};
+use crate::{Action, Answer, Approvals, Authorization, CallKey, Journal, JournalError, Request};
 
 type Remember = Arc<dyn Fn(&Answer, &HookCx) + Send + Sync>;
 
@@ -158,13 +158,33 @@ fn nobody(action: &Action) -> Authorization {
     }
 }
 
-pub(crate) fn asking(approver: Option<Arc<dyn Approver>>) -> Hooks {
+/// The answers `journal` has to `questions` about `action`, when it is a call.
+async fn kept(
+    journal: &dyn Journal,
+    action: &Action,
+    questions: &[Question],
+    cx: &HookCx,
+) -> Result<Vec<Option<Answer>>, JournalError> {
+    let (Some(id), Some(batch)) = (&action.call_id, cx.last_message_entry()) else {
+        return Ok(vec![None; questions.len()]);
+    };
+    let key = CallKey::new(cx.session_id().clone(), batch, id.clone());
+    let call = ToolCall {
+        id: id.clone(),
+        name: action.name.clone(),
+        input: action.input.clone(),
+    };
+    let mut answers = Vec::new();
+    for q in questions {
+        answers.push(journal.answer(&key, &call, q).await?);
+    }
+    Ok(answers)
+}
+
+pub(crate) fn asking(approver: Option<Arc<dyn Approver>>, journal: Arc<dyn Journal>) -> Hooks {
     Hooks::new().on(move |e: Asking, cx: HookCx| {
-        let approver = approver.clone();
+        let (approver, journal) = (approver.clone(), journal.clone());
         async move {
-            let Some(approver) = approver else {
-                return nobody(&e.action);
-            };
             // One question per kind. Asked together, they offer nothing to keep: what is shown
             // is one rule's scope, and an answer must not grant more than was shown.
             let mut groups: Vec<Vec<Question>> = Vec::new();
@@ -190,12 +210,44 @@ pub(crate) fn asking(approver: Option<Arc<dyn Approver>>) -> Hooks {
                     q
                 })
                 .collect();
-            let answers = match approver.ask(&e.action, &shown, &cx).await {
-                Asked::Suspend { kind, data } => return Authorization::Suspend { kind, data },
-                Asked::Answered(answers) => answers,
+            // What was answered while the turn was suspended isn't asked again, whoever answers
+            // now.
+            let mut answers = match kept(journal.as_ref(), &e.action, &shown, &cx).await {
+                Ok(answers) => answers,
+                Err(e) => {
+                    return Authorization::Suspend {
+                        kind: "journal".into(),
+                        data: serde_json::json!({ "error": e.to_string() }),
+                    };
+                }
             };
+            let left: Vec<Question> = shown
+                .iter()
+                .zip(&answers)
+                .filter(|(_, a)| a.is_none())
+                .map(|(q, _)| q.clone())
+                .collect();
+            if !left.is_empty() {
+                let Some(approver) = approver else {
+                    return nobody(&e.action);
+                };
+                match approver.ask(&e.action, &left, &cx).await {
+                    Asked::Suspend { kind, data } => return Authorization::Suspend { kind, data },
+                    Asked::Answered(new) => {
+                        let open = answers.iter_mut().filter(|a| a.is_none());
+                        for (slot, answer) in open.zip(new) {
+                            *slot = Some(answer);
+                        }
+                    }
+                }
+            }
             let mut refused = None;
+            let mut unanswered = false;
             for (group, answer) in groups.iter().zip(&answers) {
+                let Some(answer) = answer else {
+                    unanswered = true;
+                    continue;
+                };
                 record(&cx, &e.action, answer);
                 for (i, q) in group.iter().enumerate() {
                     // "Always" holds for the rule whose scope was shown.
@@ -211,7 +263,7 @@ pub(crate) fn asking(approver: Option<Arc<dyn Approver>>) -> Hooks {
             match refused {
                 Some(reason) => Authorization::Deny(reason),
                 // Fewer answers than questions, and none a denial: not all were allowed.
-                None if answers.len() < groups.len() => nobody(&e.action),
+                None if unanswered => nobody(&e.action),
                 None => Authorization::Allow,
             }
         }

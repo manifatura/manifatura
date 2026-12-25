@@ -182,6 +182,9 @@ async fn check_wait_answer(j: Arc<dyn Storage>) -> Result<(), String> {
     let c1 = call("c1", "exec", json!({}));
     let mut entry = CallEntry::new(&c1, waiting("tok-1"), Some("v2".into()), 3);
     entry.asked = vec!["review".into(), "approval".into()];
+    entry.answers = vec![WaitDecision::AllowAlways {
+        scope: "exec".into(),
+    }];
     j.record_call(&k1, &c1.id, entry.clone())
         .await
         .map_err(err)?;

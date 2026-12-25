@@ -171,7 +171,7 @@ impl ToolRunner for Actions {
     fn hooks(&self) -> Hooks {
         self.rules
             .clone()
-            .and(asking(self.approver.clone()))
+            .and(asking(self.approver.clone(), self.journal.clone()))
             .and(self.journal.hooks())
             .and(required())
     }

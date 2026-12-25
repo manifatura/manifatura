@@ -44,9 +44,20 @@ if let TurnOutcome::Suspended(s) = session.prompt("Clean up the build").await?.w
 }
 ```
 
-`DurableApprovals` lists what waits (`pending`) and answers it: `allow`, `deny`, or `supply_result` to answer the call without running it. An answer covers the call: it can't yet say "always" or keep a grant, as [`Approvals`](approvals.md#pending-requests) can.
+`DurableApprovals` lists what waits (`pending`) and answers it:
 
-For a person at a prompt, with calls that survive a crash, use `Durable` as the journal alone: `Actions::new().authorize(policy).approvals(&approvals).journal(durable)`.
+| Answer | Means |
+| --- | --- |
+| `allow` | This call. |
+| `allow_always` | This call, and later ones in the same scope, for the rest of the session. |
+| `allow_and_remember` | This call, and the grants the wait offers, from now on, kept in the first of its places. Where it offers none, as `allow_always`. |
+| `allow_and_remember_in(place)` | The same, kept in the named one of its places. |
+| `deny` | Refuse it; the reason goes back to the model. |
+| `supply_result` | Answer the call without running it. |
+
+A wait's `data` shows what each would cover: the `scope`, the `grants` and the `places`, beside the `tool`, `input`, `reason` and `agent`. They mean what they do for [`Approvals`](approvals.md#pending-requests).
+
+For a person at a prompt, with calls that survive a crash, use `Durable` as the journal alone: `Actions::new().authorize(policy).approvals(&approvals).journal(durable)`. A session that waited with nobody there can go on at that prompt: what was answered while it waited isn't asked again.
 
 What a tool asks while it runs (`actions::authorize`), such as `web_fetch` following a redirect to another host, goes through the same rules. A tool can't pause halfway for an answer that may come tomorrow, so what a rule asks about is refused; allow by rule the hosts it may follow.
 
@@ -57,7 +68,8 @@ Every rule is heard about a call, before anything waits and again once a wait is
 - **A denial wins,** whatever the other rules say and whatever was allowed: a rule that starts to deny while a call waits refuses it.
 - **An answer allows one kind of approval.** A rule that asks for another [`kind`](actions.md#authorize) waits for an answer of its own, with a new token. The call runs once every kind asked for was allowed. Rules that ask for the same kind share one answer.
 - **It holds for one start.** A call that was allowed, started and crashed is asked about again if recovery runs it again.
-- **Allowing a call recovery suspended** says to run it, so nobody is asked about it again. A rule can still deny it.
+- **Allowing a call recovery suspended** says to run it, so nobody is asked about it again. A rule can still deny it. It grants nothing more, even as "always".
+- **"Always" and grants cover what was shown.** They are given to the rule that asked when the call runs. If the rules changed while it waited, and the rule now offers another scope or other grants, the answer allows that call only.
 
 ## What happens on resume
 
@@ -144,6 +156,8 @@ A hook that does something outside the session, such as posting a message, does 
 | A wait suspends again with the same token until answered, from any process | `a_turn_survives_a_restart_and_replays_what_finished`, `an_unanswered_wait_never_runs_the_call` |
 | Every rule is heard: a denial wins, and each kind needs its own answer | `each_kind_of_wait_needs_its_own_answer`, `a_denial_wins_over_an_answer` |
 | An answer holds for one start; allowing an interrupted call covers its rules | `an_answer_holds_for_one_start`, `allowing_an_interrupted_call_covers_its_rules` |
+| An answer given while a call waited holds whoever answers next | `an_answer_given_while_a_call_waited_holds_on_the_screen`, `a_rule_that_refuses_now_wins_over_a_kept_answer_on_the_screen` (`crates/manifatura/tests/composed.rs`) |
+| A kept answer can hold for the session or grant a rule, and never more than was shown | `a_kept_answer_can_hold_for_the_session_or_grant_a_rule`, `a_kept_answer_never_grants_more_than_it_was_shown`, `always_for_an_interrupted_call_lets_it_run_once` (`crates/manifatura/tests/composed.rs`) |
 | The same rules ask a person now, or one who answers after a restart | `the_same_rules_ask_live_or_across_a_restart` (`crates/manifatura/tests/composed.rs`) |
 | `Recovery` replays what finished and repeats only what it names | `recovery_replays_what_finished_and_repeats_only_what_it_names` (`crates/manifatura/tests/composed.rs`) |
 | Resuming without the session's history stops, and keeps the answer | `resuming_without_the_sessions_history_stops` |
