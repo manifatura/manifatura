@@ -8,8 +8,8 @@ MCP servers' tools for [manifatura](https://crates.io/crates/manifatura), over s
 Most programs depend on [`manifatura`](https://crates.io/crates/manifatura) instead, which re-exports this crate as `manifatura::mcp` (`mcp` feature).
 
 - [API reference](https://docs.rs/manifatura-mcp)
-- Guide: [Tools](https://github.com/onatm/manifatura/blob/main/docs/tools.md#mcp-servers)
-- [manifatura's README](https://github.com/onatm/manifatura#readme)
+- Guide: [Tools](https://github.com/manifatura/manifatura/blob/main/docs/tools.md#mcp-servers)
+- [manifatura's README](https://github.com/manifatura/manifatura#readme)
 
 ## Licence
 

@@ -8,8 +8,8 @@ Approval policy for [manifatura](https://crates.io/crates/manifatura): rules tha
 Most programs depend on [`manifatura`](https://crates.io/crates/manifatura) instead, which re-exports this crate as `manifatura::policy` (`policy` feature, off by default).
 
 - [API reference](https://docs.rs/manifatura-policy)
-- Guide: [Approvals](https://github.com/onatm/manifatura/blob/main/docs/approvals.md)
-- [manifatura's README](https://github.com/onatm/manifatura#readme)
+- Guide: [Approvals](https://github.com/manifatura/manifatura/blob/main/docs/approvals.md)
+- [manifatura's README](https://github.com/manifatura/manifatura#readme)
 
 ## Licence
 

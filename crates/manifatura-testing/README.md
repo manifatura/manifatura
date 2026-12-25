@@ -8,8 +8,8 @@ Test helpers for [manifatura](https://crates.io/crates/manifatura) apps, hook bu
 Most programs depend on [`manifatura`](https://crates.io/crates/manifatura) instead, which re-exports this crate as `manifatura::testing` (`testing` feature).
 
 - [API reference](https://docs.rs/manifatura-testing)
-- Guides: [Environments](https://github.com/onatm/manifatura/blob/main/docs/environments.md#testing-an-env), [Agents and sessions](https://github.com/onatm/manifatura/blob/main/docs/sessions.md)
-- [manifatura's README](https://github.com/onatm/manifatura#readme)
+- Guides: [Environments](https://github.com/manifatura/manifatura/blob/main/docs/environments.md#testing-an-env), [Agents and sessions](https://github.com/manifatura/manifatura/blob/main/docs/sessions.md)
+- [manifatura's README](https://github.com/manifatura/manifatura#readme)
 
 ## Licence
 

@@ -8,8 +8,8 @@
 Most programs depend on [`manifatura`](https://crates.io/crates/manifatura) instead, which re-exports this crate as `manifatura::skills` (`skills` feature, on by default).
 
 - [API reference](https://docs.rs/manifatura-skills)
-- Guide: [Skills](https://github.com/onatm/manifatura/blob/main/docs/skills.md)
-- [manifatura's README](https://github.com/onatm/manifatura#readme)
+- Guide: [Skills](https://github.com/manifatura/manifatura/blob/main/docs/skills.md)
+- [manifatura's README](https://github.com/manifatura/manifatura#readme)
 
 ## Licence
 

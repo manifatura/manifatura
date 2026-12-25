@@ -8,8 +8,8 @@ Model providers for [manifatura](https://crates.io/crates/manifatura): OpenAI, O
 Most programs depend on [`manifatura`](https://crates.io/crates/manifatura) instead, which re-exports this crate as `manifatura::providers` (`providers-openai` feature, on by default; `providers-responses` for the Responses API, `providers-anthropic` for Anthropic's).
 
 - [API reference](https://docs.rs/manifatura-providers)
-- Guide: [Models](https://github.com/onatm/manifatura/blob/main/docs/models.md)
-- [manifatura's README](https://github.com/onatm/manifatura#readme)
+- Guide: [Models](https://github.com/manifatura/manifatura/blob/main/docs/models.md)
+- [manifatura's README](https://github.com/manifatura/manifatura#readme)
 
 ## Licence
 

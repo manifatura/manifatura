@@ -8,8 +8,8 @@ Session stores for [manifatura](https://crates.io/crates/manifatura): each sessi
 Most programs depend on [`manifatura`](https://crates.io/crates/manifatura) instead, which re-exports this crate as `manifatura::store` (`store-jsonl` feature, on by default).
 
 - [API reference](https://docs.rs/manifatura-store)
-- Guide: [Agents and sessions](https://github.com/onatm/manifatura/blob/main/docs/sessions.md)
-- [manifatura's README](https://github.com/onatm/manifatura#readme)
+- Guide: [Agents and sessions](https://github.com/manifatura/manifatura/blob/main/docs/sessions.md)
+- [manifatura's README](https://github.com/manifatura/manifatura#readme)
 
 ## Licence
 

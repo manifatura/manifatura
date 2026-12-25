@@ -8,8 +8,8 @@ File tools, managed shell commands (`exec_command` and `write_stdin`), and scrip
 Most programs depend on [`manifatura`](https://crates.io/crates/manifatura) instead, which re-exports this crate as `manifatura::tools` (`tools` feature, on by default).
 
 - [API reference](https://docs.rs/manifatura-tools)
-- Guide: [Tools](https://github.com/onatm/manifatura/blob/main/docs/tools.md)
-- [manifatura's README](https://github.com/onatm/manifatura#readme)
+- Guide: [Tools](https://github.com/manifatura/manifatura/blob/main/docs/tools.md)
+- [manifatura's README](https://github.com/manifatura/manifatura#readme)
 
 ## Licence
 

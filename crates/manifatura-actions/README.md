@@ -8,8 +8,8 @@ What a [manifatura](https://crates.io/crates/manifatura) agent does, who may all
 Most programs depend on [`manifatura`](https://crates.io/crates/manifatura) instead, which re-exports this crate as `manifatura::actions` (`actions` feature, on by default).
 
 - [API reference](https://docs.rs/manifatura-actions)
-- Guides: [Approvals](https://github.com/onatm/manifatura/blob/main/docs/approvals.md), [hooks](https://github.com/onatm/manifatura/blob/main/docs/hooks.md)
-- [manifatura's README](https://github.com/onatm/manifatura#readme)
+- Guides: [Approvals](https://github.com/manifatura/manifatura/blob/main/docs/approvals.md), [hooks](https://github.com/manifatura/manifatura/blob/main/docs/hooks.md)
+- [manifatura's README](https://github.com/manifatura/manifatura#readme)
 
 ## Licence
 

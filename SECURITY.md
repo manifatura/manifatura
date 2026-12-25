@@ -1,6 +1,6 @@
 # Security
 
-Please report vulnerabilities privately, through GitHub's [private vulnerability reporting](https://github.com/onatm/manifatura/security/advisories/new), not in a public issue. Include what you found, how to reproduce it and what it affects. You will get a reply within a week.
+Please report vulnerabilities privately, through GitHub's [private vulnerability reporting](https://github.com/manifatura/manifatura/security/advisories/new), not in a public issue. Include what you found, how to reproduce it and what it affects. You will get a reply within a week.
 
 Only the latest release is supported.
 
