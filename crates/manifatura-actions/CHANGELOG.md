@@ -4,7 +4,7 @@ Changes to `manifatura-actions`. It follows [Semantic Versioning](https://semver
 
 Releases up to 0.13.0, when every crate was released together at one version, are in the repository's [CHANGELOG.md](https://github.com/manifatura/manifatura/blob/main/CHANGELOG.md).
 
-## Unreleased
+## 0.14.1
 
 - `Actions` doesn't ask again what its journal already has an answer to. A call approved while its turn was suspended runs when the session goes on with someone at a prompt (`.approvals(&approvals).journal(durable)`); before, the person was asked a second time. Rules are still heard, and a denial still wins.
 - `Journal::answer`, for a journal that keeps such answers. It has a default, so a journal of your own needs no change.
