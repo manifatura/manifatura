@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "manifatura-actions"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "async-trait",
  "manifatura-core",
@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "manifatura-durable"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "async-trait",
  "manifatura-actions",

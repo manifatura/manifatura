@@ -2,7 +2,7 @@
 
 Each crate has its own changelog, `crates/<name>/CHANGELOG.md`. A change goes into the changelog of every crate it changes, under `## Unreleased`, as it lands, in the shape below.
 
-At release, only the crates with entries under `## Unreleased` get a new version: a patch for fixes, a minor for anything else (before 1.0, a minor may break). The release pull request sets each one's `version`, the requirement in the workspace's `[workspace.dependencies]`, and turns its `## Unreleased` into `## <version>`. A crate whose dependency's new version it must require gets a version too, with the entry "Requires `<crate>` <version>." After merging, each crate is published with `cargo publish -p <crate>`, dependencies first, and tagged `<crate>-v<version>`.
+At release, only the crates with entries under `## Unreleased` get a new version: a patch when nothing breaks, additions included, and a minor for a breaking change (before 1.0, Cargo takes a patch as compatible and a minor as not). The release pull request sets each one's `version`, the requirement in the workspace's `[workspace.dependencies]`, and turns its `## Unreleased` into `## <version>`. A crate whose dependency's new version it must require gets a version too, with the entry "Requires `<crate>` <version>." After merging, each crate is published with `cargo publish -p <crate>`, dependencies first, and tagged `<crate>-v<version>`.
 
 ```markdown
 ## Unreleased

@@ -4,12 +4,13 @@ Changes to `manifatura-durable`. It follows [Semantic Versioning](https://semver
 
 Releases up to 0.13.0, when every crate was released together at one version, are in the repository's [CHANGELOG.md](https://github.com/manifatura/manifatura/blob/main/CHANGELOG.md).
 
-## Unreleased
+## 0.14.1
 
 - `DurableApprovals::allow_always`, `allow_and_remember` and `allow_and_remember_in`: an answer from any process can hold for the session or keep a grant, as one at a prompt can. It covers what the wait showed: if the rules changed while the call waited, it allows that call only.
 - A wait's `data` shows its `scope`, `grants` and `places`.
 - `WaitDecision::AllowAlways` and `AllowAndRemember`, and `CallEntry::answers`, the answers to the kinds asked for before the last. Data kept by 0.14.0 still reads; 0.14.0 can't read a call answered in one of the new ways. A `Storage` of your own must keep `answers`, which `StorageChecks` checks.
 - With `Actions::journal` alone, an answer kept here holds, whoever answers now.
+- Requires `manifatura-actions` 0.14.1.
 
 ## 0.14.0
 
