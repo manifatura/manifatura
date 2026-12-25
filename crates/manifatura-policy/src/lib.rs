@@ -52,16 +52,21 @@
 //! app to save. [`Answer::AllowAlways`] allows the same action again for the rest of the
 //! session: the same input for an action with resources, the action otherwise. Rules are not a
 //! security boundary: a sandbox is.
+//!
+//! Each decision, with the rules or the guard behind it, is a [`Decided`] hook event: observe
+//! it to explain, trace or keep what ran unasked ([`Policy::record_decisions`]).
 
 #![warn(missing_debug_implementations, missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod decided;
 mod resources;
 pub mod shell;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
+pub use decided::Decided;
 pub use manifatura_actions::Action;
 use manifatura_actions::{
     Answer, Approvals, Authorization, Authorize, Request, approval_key, name_matches, record,
@@ -349,6 +354,10 @@ pub struct Verdict {
     pub grants: Vec<Rule>,
     /// The guard that asks, if one does ([`Policy::guard`]).
     pub guard: Option<String>,
+    /// For an action with resources, each one that was read, with the rule for it: a `deny`
+    /// before an `ask` before an `allow`. `None` when no rule names it. A rule for the whole
+    /// action is in [`rule`](Self::rule), and a guard asks whatever the rules here say.
+    pub resources: Vec<(String, Option<Entry>)>,
 }
 
 /// Where an action happens: the session, and the agent acting.
@@ -713,16 +722,30 @@ impl Policy {
             Some(r) => r.read(action),
             None => (Vec::new(), false),
         };
+        // Whether the rule's pattern matches `resource`.
+        let matches = |e: &Entry, resource: &str| match (&e.rule.resource, resources) {
+            (Some(pattern), Some(r)) => r.matches(pattern, resource),
+            _ => false,
+        };
+        let ruled: Vec<(String, Option<Entry>)> = found
+            .iter()
+            .map(|resource| {
+                let rule = [Effect::Deny, Effect::Ask, Effect::Allow]
+                    .into_iter()
+                    .find_map(|effect| {
+                        rules
+                            .iter()
+                            .find(|e| e.effect == effect && matches(e, resource))
+                    });
+                (resource.clone(), rule.map(|e| (*e).clone()))
+            })
+            .collect();
         let verdict = |effect, rule| Verdict {
             effect,
             rule,
             grants: Vec::new(),
             guard: None,
-        };
-        // Whether the rule's pattern matches `resource`.
-        let matches = |e: &Entry, resource: &str| match (&e.rule.resource, resources) {
-            (Some(pattern), Some(r)) => r.matches(pattern, resource),
-            _ => false,
+            resources: ruled.clone(),
         };
         // The rule of `effect` for the whole action, or for any of its resources.
         let rule_for = |effect: Effect| -> Option<Entry> {
@@ -792,14 +815,12 @@ impl Policy {
             ));
         }
         Verdict {
-            effect,
-            rule: None,
             grants: if effect == Effect::Ask {
                 grants
             } else {
                 Vec::new()
             },
-            guard: None,
+            ..verdict(effect, None)
         }
     }
 
@@ -840,8 +861,8 @@ impl Policy {
     /// the rest ask through `approvals`. Rules for one agent apply in sessions of an agent with
     /// that name. The request's reason is the guard or rule that asks, or the input's
     /// `justification` field when it has one (as an `exec_command` asking to leave the
-    /// sandbox does). Answers are recorded in the session (custom `approval` records). They
-    /// include [`manifatura_actions::required`].
+    /// sandbox does). Each decision is a [`Decided`] event. Answers are recorded in the session
+    /// (custom `approval` records). They include [`manifatura_actions::required`].
     ///
     /// ```no_run
     /// # use manifatura_core::Runtime;
@@ -859,10 +880,7 @@ impl Policy {
         let (policy, approvals) = (self.clone(), approvals.clone());
         Hooks::new()
             .on(move |e: Authorize, cx| {
-                let mut action = e.action;
-                if let Some(tool) = &e.tool {
-                    action.alias = policy.alias_of(tool);
-                }
+                let action = policy.action_of(e);
                 let (policy, approvals) = (policy.clone(), approvals.clone());
                 async move {
                     match policy.settle(&approvals, action, &cx).await {
@@ -872,6 +890,15 @@ impl Policy {
                 }
             })
             .and(manifatura_actions::required())
+    }
+
+    /// What `e` asks about, as rules see it: a tool call by its tool's alias.
+    fn action_of(&self, e: Authorize) -> Action {
+        let mut action = e.action;
+        if let Some(tool) = &e.tool {
+            action.alias = self.alias_of(tool);
+        }
+        action
     }
 
     /// Decides `action`, asking through `approvals` when it asks and keeping what the answer
@@ -892,6 +919,26 @@ impl Policy {
         };
         let context = Context::new(cx.session_id()).agent(cx.agent_name());
         let v = policy.decide(&action, context);
+        // "Always" covers the same input for an action with resources, or the whole action.
+        let has_resources = policy.0.read().unwrap().resources_for(&action).is_some();
+        let scope = match has_resources {
+            true => format!("{} {}", action.name, action.input),
+            false => action.name.clone(),
+        };
+        let key = approval_key(&scope);
+        let always = policy.0.read().unwrap().always.clone();
+        let covered = v.effect == Effect::Ask
+            && (cx.state::<bool>(&key) == Some(true)
+                || always
+                    .lock()
+                    .unwrap()
+                    .contains(&(tree.clone(), key.clone())));
+        cx.run(Decided {
+            action: action.clone(),
+            verdict: v.clone(),
+            always: covered,
+        })
+        .await;
         let what = match (&action.summary, action.is_call()) {
             (_, true) => "this call".to_owned(),
             (Some(summary), false) => summary.clone(),
@@ -905,28 +952,13 @@ impl Policy {
                     None => format!("the policy denies {what}"),
                 });
             }
+            Effect::Ask if covered => return Ok(()),
             Effect::Ask => {}
         }
-        // "Always" covers the same input for an action with resources, or the whole action.
-        let has_resources = policy.0.read().unwrap().resources_for(&action).is_some();
-        let scope = match has_resources {
-            true => format!("{} {}", action.name, action.input),
-            false => action.name.clone(),
-        };
-        let key = approval_key(&scope);
-        let always = policy.0.read().unwrap().always.clone();
         let hold_always = |tree: String, key: String| {
             always.lock().unwrap().insert((tree, key.clone()));
             cx.set_state(key, true);
         };
-        if cx.state::<bool>(&key) == Some(true)
-            || always
-                .lock()
-                .unwrap()
-                .contains(&(tree.clone(), key.clone()))
-        {
-            return Ok(());
-        }
         let mut request = Request::from_hook(cx, action.clone())
             .scope(scope)
             .agent(cx.agent_name());
