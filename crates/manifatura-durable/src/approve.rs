@@ -46,6 +46,61 @@ impl DurableApprovals {
         self.storage.answer_wait(token, WaitDecision::Allow).await
     }
 
+    /// Lets the call waiting on `token` run, and later calls in the scope the wait showed for
+    /// the rest of its session. A wait that showed none, such as an interrupted call's, is
+    /// allowed once.
+    pub async fn allow_always(&self, token: &str) -> Result<PendingWait, StorageError> {
+        let (scope, _) = self.shown(token).await?;
+        self.storage
+            .answer_wait(token, WaitDecision::AllowAlways { scope })
+            .await
+    }
+
+    /// Lets the call waiting on `token` run, and keeps the grants the wait offered beyond the
+    /// session, in the first of the places it offered. Where it offered none, it is
+    /// [`allow_always`](Self::allow_always).
+    pub async fn allow_and_remember(&self, token: &str) -> Result<PendingWait, StorageError> {
+        self.remember(token, None).await
+    }
+
+    /// As [`allow_and_remember`](Self::allow_and_remember), kept in `place`, one of the places
+    /// the wait offered.
+    pub async fn allow_and_remember_in(
+        &self,
+        token: &str,
+        place: impl Into<String>,
+    ) -> Result<PendingWait, StorageError> {
+        self.remember(token, Some(place.into())).await
+    }
+
+    async fn remember(
+        &self,
+        token: &str,
+        place: Option<String>,
+    ) -> Result<PendingWait, StorageError> {
+        let (scope, grants) = self.shown(token).await?;
+        let decision = WaitDecision::AllowAndRemember {
+            scope,
+            grants,
+            place,
+        };
+        self.storage.answer_wait(token, decision).await
+    }
+
+    /// The scope and the grants the wait `token` shows.
+    async fn shown(&self, token: &str) -> Result<(String, Vec<String>), StorageError> {
+        let wait = self.find(token).await?.ok_or_else(|| {
+            StorageError::NotFound(format!("no pending wait for token `{token}`"))
+        })?;
+        let scope = wait.data["scope"].as_str().unwrap_or_default().to_string();
+        let grants = wait.data["grants"].as_array().map_or_else(Vec::new, |g| {
+            g.iter()
+                .filter_map(|g| g.as_str().map(str::to_string))
+                .collect()
+        });
+        Ok((scope, grants))
+    }
+
     /// Refuses the call waiting on `token` with `reason`.
     pub async fn deny(
         &self,

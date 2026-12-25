@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use manifatura_actions::{Answer, Question};
 use manifatura_core::{SessionId, ToolCall, ToolFailure, ToolResult, new_id};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -95,6 +96,24 @@ impl BatchKey {
 pub enum WaitDecision {
     /// Let the call run on resume.
     Allow,
+    /// Let it run, and later calls in the same scope for the rest of the session.
+    AllowAlways {
+        /// The scope agreed to, as the wait's `data` showed it (`scope`). A rule that asks
+        /// about another by the time the session resumes takes this for [`Self::Allow`].
+        scope: String,
+    },
+    /// Let it run, and keep the grants the wait offered beyond the session.
+    AllowAndRemember {
+        /// The scope the wait's `data` showed, which holds for the session where no grant was
+        /// offered.
+        scope: String,
+        /// The grants agreed to, as the wait's `data` showed them (`grants`). A rule that
+        /// offers others by the time the session resumes takes this for [`Self::Allow`].
+        grants: Vec<String>,
+        /// Which of the `places` it showed to keep them in; the first when `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<String>,
+    },
     /// Refuse the call with `reason` on resume.
     Deny {
         /// Why the call was refused.
@@ -106,6 +125,32 @@ pub enum WaitDecision {
         #[serde(with = "tool_result_serde")]
         result: ToolResult,
     },
+}
+
+impl WaitDecision {
+    /// Whether the call may run.
+    pub fn allows(&self) -> bool {
+        !matches!(self, Self::Deny { .. } | Self::Result { .. })
+    }
+
+    /// What it answers to `question`, which may have changed since it was given: never more
+    /// than was agreed to.
+    pub(crate) fn answer(&self, question: &Question) -> Answer {
+        let r = &question.request;
+        match self {
+            Self::AllowAlways { scope } if *scope == r.scope => Answer::AllowAlways,
+            Self::AllowAndRemember {
+                scope,
+                grants,
+                place,
+            } if *scope == r.scope && *grants == r.grants => match place {
+                Some(place) => Answer::AllowAndRememberIn(place.clone()),
+                None => Answer::AllowAndRemember,
+            },
+            Self::Deny { reason } => Answer::Deny(Some(reason.clone())),
+            _ => Answer::Allow,
+        }
+    }
 }
 
 /// Where one tool call of a [`BatchKey`] stands.
@@ -170,10 +215,14 @@ pub struct CallEntry {
     /// How many times it started, across processes.
     #[serde(default)]
     pub starts: u32,
-    /// The kinds of approval its rules asked for since it last started, the one waited for last. Once that wait is allowed, so are all of them. Empty for a wait
-    /// `on_resume` asked for.
+    /// The kinds of approval its rules asked for since it last started, the one waited for
+    /// last. Once that wait is allowed, so are all of them. Empty for a wait `on_resume` asked
+    /// for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asked: Vec<String>,
+    /// The answers to all of `asked` but the last, in its order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<WaitDecision>,
 }
 
 impl CallEntry {
@@ -186,7 +235,30 @@ impl CallEntry {
             code,
             starts,
             asked: Vec::new(),
+            answers: Vec::new(),
         }
+    }
+
+    /// The answer given to `question` since the call last started, if it was allowed.
+    pub(crate) fn answer(&self, question: &Question) -> Option<Answer> {
+        let CallRecord::Answered { decision, .. } = &self.record else {
+            return None;
+        };
+        if !decision.allows() {
+            return None;
+        }
+        // A wait `on_resume` asked for: allowing it covers every rule, and grants nothing.
+        if self.asked.is_empty() {
+            return Some(Answer::Allow);
+        }
+        let i = self.asked.iter().position(|k| *k == question.kind)?;
+        Some(match i + 1 == self.asked.len() {
+            true => decision.answer(question),
+            false => self
+                .answers
+                .get(i)
+                .map_or(Answer::Allow, |d| d.answer(question)),
+        })
     }
 
     /// Whether it was recorded for `call`: the same tool, and the same input as JSON values

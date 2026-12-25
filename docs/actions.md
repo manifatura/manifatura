@@ -131,7 +131,7 @@ When a paused turn resumes in the same process, it continues the batch: `Actions
 
 ## Journals
 
-`Journal` is what `Actions` consults: `lookup`, `start` and `record`. `MemoryJournal` keeps one batch per session in memory, which is enough to resume a paused batch in the same process. `manifatura-durable`'s `Durable` keeps calls in `Storage`, for a restart. Another journal checks itself against the contract with `manifatura_testing::JournalChecks` (the `actions` feature of `manifatura-testing`).
+`Journal` is what `Actions` consults: `lookup`, `start` and `record`, and `answer`, for a journal that also keeps answers given while a call waited: `Actions` asks only what has none. `MemoryJournal` keeps one batch per session in memory, which is enough to resume a paused batch in the same process. `manifatura-durable`'s `Durable` keeps calls in `Storage`, for a restart. Another journal checks itself against the contract with `manifatura_testing::JournalChecks` (the `actions` feature of `manifatura-testing`).
 
 ### A key for each call
 

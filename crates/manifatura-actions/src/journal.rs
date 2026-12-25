@@ -8,6 +8,8 @@ use async_trait::async_trait;
 use manifatura_core::{Hooks, SessionId, ToolCall, ToolCx, ToolFailure, ToolOutcome};
 use serde_json::Value;
 
+use crate::{Answer, Question};
+
 /// Which call a record is about: its session, its batch (the entry of the assistant message it
 /// came from, [`ToolCx::message_entry`](manifatura_core::ToolCx::message_entry)) and its id.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -151,6 +153,19 @@ pub trait Journal: Send + Sync + 'static {
         call: &ToolCall,
         recorded: &Recorded,
     ) -> Result<(), JournalError>;
+
+    /// The answer it already has to `question` about `call`, since the call last started: one
+    /// given while the turn was suspended, by whoever found it waiting.
+    /// [`Actions`](crate::Actions) asks only what has none. `None` unless it keeps answers.
+    async fn answer(
+        &self,
+        key: &CallKey,
+        call: &ToolCall,
+        question: &Question,
+    ) -> Result<Option<Answer>, JournalError> {
+        let _ = (key, call, question);
+        Ok(None)
+    }
 }
 
 /// A journal in memory, for [`Actions::new`](crate::Actions::new). It lets a

@@ -502,3 +502,243 @@ async fn recovery_replays_what_finished_and_repeats_only_what_it_names() {
         (0, None, Some("found it".into()))
     );
 }
+
+// Answers given while a call waited.
+
+fn token(out: TurnOutcome) -> String {
+    let wait = out.into_suspended().expect("waits");
+    wait.data["token"].as_str().unwrap().to_string()
+}
+
+/// `Actions` with someone at a prompt, over what `storage` keeps: a session that waited in a
+/// process with nobody there, opened on a screen.
+fn on_screen(rules: impl Into<Hooks>, storage: &MemoryStorage, approvals: &Approvals) -> Actions {
+    Actions::new()
+        .authorize(rules)
+        .approvals(approvals)
+        .journal(Durable::from(storage.clone()))
+}
+
+#[tokio::test]
+async fn an_answer_given_while_a_call_waited_holds_on_the_screen() {
+    let (log, store, storage) = (Log::default(), mem(), MemoryStorage::new());
+    let p = ScriptedProvider::new().call("read", json!({})).text("done");
+    let durable = Durable::from(storage.clone());
+    let kinds = || needs("team").and(needs("production"));
+    let headless = Actions::new().authorize(kinds()).durable(durable.clone());
+    let out = prompt(
+        &build(p.clone(), store.clone(), headless),
+        &agent(&log),
+        "s",
+    )
+    .await;
+    durable.approvals().allow(&token(out)).await.unwrap();
+
+    // The kind answered isn't asked again; the other one is.
+    let (approvals, asked) = answering(Answer::Allow);
+    let rt = build(p, store, on_screen(kinds(), &storage, &approvals));
+    let out = resume(&rt, &agent(&log), "s").await;
+    assert!(matches!(out, TurnOutcome::Replied(_)), "{out:?}");
+    let reasons: Vec<_> = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.reason.clone())
+        .collect();
+    assert_eq!(reasons, [Some("production".to_string())]);
+    assert_eq!(*log.lock().unwrap(), ["read"]);
+}
+
+#[tokio::test]
+async fn a_rule_that_refuses_now_wins_over_a_kept_answer_on_the_screen() {
+    let (log, store, storage) = (Log::default(), mem(), MemoryStorage::new());
+    let p = ScriptedProvider::new().call("read", json!({})).text("done");
+    let durable = Durable::from(storage.clone());
+    let headless = Actions::new()
+        .authorize(needs("team"))
+        .durable(durable.clone());
+    let out = prompt(
+        &build(p.clone(), store.clone(), headless),
+        &agent(&log),
+        "s",
+    )
+    .await;
+    durable.approvals().allow(&token(out)).await.unwrap();
+
+    let (approvals, asked) = answering(Answer::Allow);
+    let rules = needs("team").and(deny("read"));
+    let rt = build(p, store, on_screen(rules, &storage, &approvals));
+    resume(&rt, &agent(&log), "s").await;
+    assert!(asked.lock().unwrap().is_empty());
+    assert!(log.lock().unwrap().is_empty());
+}
+
+/// How a person answers a wait.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Say {
+    Once,
+    Always,
+    Remember,
+    RememberIn(&'static str),
+}
+
+async fn say(durable: &Durable, token: &str, how: Say) {
+    let a = durable.approvals();
+    let answered = match how {
+        Say::Once => a.allow(token).await,
+        Say::Always => a.allow_always(token).await,
+        Say::Remember => a.allow_and_remember(token).await,
+        Say::RememberIn(place) => a.allow_and_remember_in(token, place).await,
+    };
+    answered.unwrap();
+}
+
+/// A policy deciding commands by what they run, and the rules it was granted, with their places.
+fn shell_policy() -> (Policy, Log) {
+    let saved = Log::default();
+    let s = saved.clone();
+    let policy = Policy::new()
+        .resources("exec_command", Resources::shell("cmd"))
+        .grant_in("here", "project")
+        .grant_in("everywhere", "user")
+        .on_grant(move |rule, place| s.lock().unwrap().push(format!("{rule} {place:?}")));
+    (policy, saved)
+}
+
+fn commit(message: &str) -> (&'static str, Value) {
+    (
+        "exec_command",
+        json!({ "cmd": format!("git commit -m {message}") }),
+    )
+}
+
+/// How often `how` leaves the agent waiting over three commands, two of them the same, with
+/// every resume in a new process on files; and what was granted.
+async fn waits_for(how: Say) -> (usize, Vec<String>) {
+    let (dir, log) = (TempDir::new(), Log::default());
+    let p = ScriptedProvider::new()
+        .calls(&[commit("a")])
+        .calls(&[commit("a")])
+        .calls(&[commit("b")])
+        .text("done");
+    let mut granted = Vec::new();
+    let mut waits = 0;
+    let mut out = None;
+    loop {
+        let (policy, saved) = shell_policy();
+        // What the app saved is loaded by the next process.
+        let policy = match granted.is_empty() {
+            true => policy,
+            false => policy.rule("exec_command(git commit)".parse().unwrap(), Effect::Allow),
+        };
+        let durable = Durable::from(FileStorage::open(dir.0.join("calls")).unwrap());
+        let store: Arc<dyn Store> = Arc::new(JsonlStore::new(dir.0.join("sessions")).unwrap());
+        let a = Actions::new().authorize(policy).durable(durable.clone());
+        let rt = build(p.clone(), store, a);
+        let now = match out.take() {
+            None => prompt(&rt, &agent(&log), "s").await,
+            Some(()) => resume(&rt, &agent(&log), "s").await,
+        };
+        granted.extend(saved.lock().unwrap().clone());
+        if matches!(now, TurnOutcome::Replied(_)) {
+            break;
+        }
+        waits += 1;
+        say(&durable, &token(now), how).await;
+        out = Some(());
+    }
+    assert_eq!(log.lock().unwrap().len(), 3, "{how:?}");
+    (waits, granted)
+}
+
+#[tokio::test]
+async fn a_kept_answer_can_hold_for_the_session_or_grant_a_rule() {
+    assert_eq!(waits_for(Say::Once).await, (3, vec![]));
+    // The same command again isn't asked about, in another process too; another one is.
+    assert_eq!(waits_for(Say::Always).await, (2, vec![]));
+    let granted = |place: &str| vec![format!("exec_command(git commit) Some({place:?})")];
+    assert_eq!(waits_for(Say::Remember).await, (1, granted("here")));
+    assert_eq!(
+        waits_for(Say::RememberIn("everywhere")).await,
+        (1, granted("everywhere"))
+    );
+}
+
+#[tokio::test]
+async fn a_kept_answer_never_grants_more_than_it_was_shown() {
+    let run = async |how: Say, later: fn(Policy) -> Hooks| {
+        let (log, store) = (Log::default(), mem());
+        let p = ScriptedProvider::new()
+            .calls(&[commit("a")])
+            .calls(&[commit("a")])
+            .text("done");
+        let durable = Durable::from(MemoryStorage::new());
+        let (policy, _) = shell_policy();
+        let a = Actions::new().authorize(policy).durable(durable.clone());
+        let out = prompt(&build(p.clone(), store.clone(), a), &agent(&log), "s").await;
+        say(&durable, &token(out), how).await;
+        // The rules changed while the call waited.
+        let (policy, saved) = shell_policy();
+        let a = Actions::new().authorize(later(policy)).durable(durable);
+        let out = resume(&build(p, store, a), &agent(&log), "s").await;
+        // Allowed that once, and asked about again.
+        assert!(out.into_suspended().is_some(), "{how:?}");
+        assert_eq!(log.lock().unwrap().len(), 1, "{how:?}");
+        assert!(saved.lock().unwrap().is_empty(), "{how:?}");
+    };
+    // The policy offers another grant than the one shown.
+    run(Say::Remember, |p| {
+        p.resources("exec_command", Resources::glob("cmd")).hooks()
+    })
+    .await;
+    // "Always" now means the whole tool, not the command shown.
+    run(Say::Always, |_| actions::ask(["exec_command"])).await;
+    // Two rules ask as one question, which offers no grant.
+    run(Say::Remember, |p| {
+        actions::ask(["exec_command"]).and(p.hooks())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn always_for_one_kind_is_kept_until_every_kind_is_answered() {
+    let (log, store) = (Log::default(), mem());
+    let p = ScriptedProvider::new()
+        .calls(&[commit("a")])
+        .calls(&[commit("a")])
+        .text("done");
+    let durable = Durable::from(MemoryStorage::new());
+    let (policy, _) = shell_policy();
+    let rules = policy.hooks().and(needs("production"));
+    let a = Actions::new().authorize(rules).durable(durable.clone());
+    let rt = build(p, store, a);
+    let mut out = prompt(&rt, &agent(&log), "s").await;
+    let mut kinds = Vec::new();
+    while let TurnOutcome::Suspended(wait) = out {
+        kinds.push(wait.kind.clone());
+        let how = match wait.kind.as_str() {
+            "approval" => Say::Always,
+            _ => Say::Once,
+        };
+        say(&durable, wait.data["token"].as_str().unwrap(), how).await;
+        out = resume(&rt, &agent(&log), "s").await;
+    }
+    assert_eq!(kinds, ["approval", "production", "production"]);
+}
+
+#[tokio::test]
+async fn always_for_an_interrupted_call_lets_it_run_once() {
+    let (store, storage) = kept("exec_command", CallRecord::Started, 1).await;
+    let durable = Durable::from(storage);
+    let log = Log::default();
+    let p = ScriptedProvider::new()
+        .call("exec_command", json!({}))
+        .text("done");
+    let a = Actions::new().authorize(policy()).durable(durable.clone());
+    let rt = build(p, store, a);
+    let out = resume(&rt, &agent(&log), "s").await;
+    say(&durable, &token(out), Say::Always).await;
+    let out = resume(&rt, &agent(&log), "s").await;
+    assert_eq!(out.into_suspended().unwrap().kind, "approval");
+    assert_eq!(*log.lock().unwrap(), ["exec_command"]);
+}

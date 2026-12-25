@@ -90,7 +90,8 @@ impl Resume {
 ///   a crash is asked about again. A running tool can't wait, so what one asks is refused.
 ///
 /// With [`Actions::journal`] alone, calls are kept here and someone else answers, such as a
-/// person at a prompt.
+/// person at a prompt. What was answered here while the call waited still holds, and isn't
+/// asked again.
 ///
 /// ```
 /// use manifatura_actions::{Actions, ask};
@@ -422,67 +423,32 @@ impl Journal for Durable {
             .await
             .map_err(error)
     }
+
+    async fn answer(
+        &self,
+        key: &CallKey,
+        call: &ToolCall,
+        question: &Question,
+    ) -> Result<Option<Answer>, JournalError> {
+        let entry = self.entry(&self.batch(key)?, call).await?;
+        Ok(entry
+            .filter(|e| e.is_for(call))
+            .and_then(|e| e.answer(question)))
+    }
 }
 
-/// `None` when every kind in `waits` was allowed since the call `action` last started;
-/// otherwise what suspends it: a wait, kept, for the first that wasn't.
-async fn hold(
-    waits: Vec<(String, Value)>,
-    storage: &dyn Storage,
-    code: Option<String>,
-    action: &Action,
-    cx: &HookCx,
-) -> Option<(String, Value)> {
-    let (Some(id), Some(entry)) = (&action.call_id, cx.last_message_entry()) else {
-        return None;
-    };
-    if waits.is_empty() {
-        return None;
-    }
-    let call = ToolCall {
-        id: id.clone(),
-        name: action.name.clone(),
-        input: action.input.clone(),
-    };
-    let batch = BatchKey::new(cx.session_id().clone(), entry);
-    let suspend_on = |e: StorageError| {
-        let data = json!({ "error": e.to_string() });
-        Some(("journal".to_string(), data))
-    };
-    let kept = match storage.load_batch(&batch).await {
-        Ok(mut calls) => calls.remove(id).filter(|e| e.is_for(&call)),
-        Err(e) => return suspend_on(e),
-    };
-    let starts = kept.as_ref().map_or(0, |e| e.starts);
-    // The kinds allowed since the call last started; `None` when nothing was.
-    let allowed = kept.and_then(|e| match e.record {
-        CallRecord::Answered {
-            decision: WaitDecision::Allow,
-            ..
-        } => Some(e.asked),
-        _ => None,
-    });
-    // An allowed wait with no kinds is `on_resume`'s, which covers them all.
-    let passes = |kind: &String| {
-        allowed
-            .as_ref()
-            .is_some_and(|kinds| kinds.is_empty() || kinds.contains(kind))
-    };
-    let (kind, data) = waits.into_iter().find(|(kind, _)| !passes(kind))?;
-    let token = new_id();
-    let payload = wait_payload(&token, &call, &data);
-    let waiting = CallRecord::Waiting {
-        token,
-        kind: kind.clone(),
-        data,
-    };
-    let mut entry = CallEntry::new(&call, waiting, code, starts);
-    entry.asked = allowed.unwrap_or_default();
-    entry.asked.push(kind.clone());
-    if let Err(e) = storage.record_call(&batch, &call.id, entry).await {
-        return suspend_on(e);
-    }
-    Some((kind, payload))
+/// What a wait shows of `question`, for whoever answers it.
+fn shown(action: &Action, question: &Question) -> Value {
+    let r = &question.request;
+    json!({
+        "tool": action.name,
+        "input": action.input,
+        "reason": r.reason,
+        "agent": r.agent,
+        "scope": r.scope,
+        "grants": r.grants,
+        "places": r.places,
+    })
 }
 
 /// Answers kept in [`Storage`]: a question about a call suspends the turn until someone
@@ -491,21 +457,75 @@ async fn hold(
 #[async_trait]
 impl Approver for Durable {
     async fn ask(&self, action: &Action, questions: &[Question], cx: &HookCx) -> Asked {
-        if !action.is_call() {
+        let (Some(id), Some(message)) = (&action.call_id, cx.last_message_entry()) else {
             let why = "it needs approval, and nobody can be asked while a tool runs";
             return Asked::Answered(vec![Answer::Deny(Some(why.into()))]);
+        };
+        let call = ToolCall {
+            id: id.clone(),
+            name: action.name.clone(),
+            input: action.input.clone(),
+        };
+        let batch = BatchKey::new(cx.session_id().clone(), message);
+        let failed = |e: StorageError| Asked::Suspend {
+            kind: "journal".into(),
+            data: json!({ "error": e.to_string() }),
+        };
+        let kept = match self.storage.load_batch(&batch).await {
+            Ok(mut calls) => calls.remove(id).filter(|e| e.is_for(&call)),
+            Err(e) => return failed(e),
+        };
+        // `Actions` asks only what its journal has no answer to; with another journal, the
+        // answers are still here.
+        let mut answers = Vec::new();
+        let mut open = None;
+        for q in questions {
+            match kept.as_ref().and_then(|e| e.answer(q)) {
+                Some(answer) => answers.push(answer),
+                None => {
+                    open = Some(q);
+                    break;
+                }
+            }
         }
-        let waits = questions
-            .iter()
-            .map(|q| {
-                let r = &q.request;
-                let data = json!({ "tool": action.name, "input": action.input, "reason": r.reason, "agent": r.agent });
-                (q.kind.clone(), data)
-            })
-            .collect();
-        match hold(waits, self.storage.as_ref(), self.code.clone(), action, cx).await {
-            Some((kind, data)) => Asked::Suspend { kind, data },
-            None => Asked::Answered(vec![Answer::Allow; questions.len()]),
+        let Some(question) = open else {
+            return Asked::Answered(answers);
+        };
+
+        let token = new_id();
+        let kind = question.kind.clone();
+        let data = shown(action, question);
+        let payload = wait_payload(&token, &call, &data);
+        let waiting = CallRecord::Waiting {
+            token,
+            kind: kind.clone(),
+            data,
+        };
+        let starts = kept.as_ref().map_or(0, |e| e.starts);
+        let mut entry = CallEntry::new(&call, waiting, self.code.clone(), starts);
+        // The kinds allowed since the call last started stay allowed, as they were answered.
+        if let Some(CallEntry {
+            record: CallRecord::Answered { decision, .. },
+            asked,
+            answers,
+            ..
+        }) = kept
+            && decision.allows()
+        {
+            entry.answers = answers;
+            entry
+                .answers
+                .resize(asked.len().saturating_sub(1), WaitDecision::Allow);
+            entry.answers.push(decision);
+            entry.asked = asked;
+        }
+        entry.asked.push(kind.clone());
+        match self.storage.record_call(&batch, id, entry).await {
+            Ok(()) => Asked::Suspend {
+                kind,
+                data: payload,
+            },
+            Err(e) => failed(e),
         }
     }
 }
