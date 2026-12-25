@@ -170,6 +170,11 @@ pub struct CallEntry {
     /// How many times it started, across processes.
     #[serde(default)]
     pub starts: u32,
+    /// The kinds [`Durable::gates`](crate::Durable::gates) asked for since it last started, the
+    /// one waited for last. Once that wait is allowed, so are all of them. Empty for a wait
+    /// `on_resume` asked for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<String>,
 }
 
 impl CallEntry {
@@ -181,6 +186,7 @@ impl CallEntry {
             record,
             code,
             starts,
+            asked: Vec::new(),
         }
     }
 
@@ -235,7 +241,8 @@ pub trait Storage: Send + Sync + 'static {
         entry: CallEntry,
     ) -> Result<(), StorageError>;
 
-    /// Answers the pending wait `token`, and gives it, with the session to resume.
+    /// Answers the pending wait `token`, and gives it, with the session to resume. Only the
+    /// call's [`record`](CallEntry::record) changes; the rest of its entry stays.
     /// [`StorageError::NotFound`] when no wait by that token is pending.
     async fn answer_wait(
         &self,

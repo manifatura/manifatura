@@ -179,14 +179,12 @@ async fn check_wait_answer(j: Arc<dyn Storage>) -> Result<(), String> {
         kind: "approval".into(),
         data: json!({}),
     };
-    put(
-        j.as_ref(),
-        &k1,
-        &call("c1", "exec", json!({})),
-        waiting("tok-1"),
-    )
-    .await
-    .map_err(err)?;
+    let c1 = call("c1", "exec", json!({}));
+    let mut entry = CallEntry::new(&c1, waiting("tok-1"), Some("v2".into()), 3);
+    entry.asked = vec!["review".into(), "approval".into()];
+    j.record_call(&k1, &c1.id, entry.clone())
+        .await
+        .map_err(err)?;
     put(
         j.as_ref(),
         &k2,
@@ -223,12 +221,14 @@ async fn check_wait_answer(j: Arc<dyn Storage>) -> Result<(), String> {
         return Err("answered wait still returned by find_wait".into());
     }
     let batch = j.load_batch(&k1).await.map_err(err)?;
-    let expected = CallRecord::Answered {
+    entry.record = CallRecord::Answered {
         token: "tok-1".into(),
         decision: WaitDecision::Allow,
     };
-    if batch.get("c1").map(|e| &e.record) != Some(&expected) {
-        return Err(format!("expected Answered in batch, got {batch:?}"));
+    if batch.get("c1") != Some(&entry) {
+        return Err(format!(
+            "expected only the record to change, to Answered: {entry:?}, got {batch:?}"
+        ));
     }
     Ok(())
 }
