@@ -10,13 +10,13 @@ use manifatura::actions::{
 };
 use manifatura::durable::{
     CallEntry, CallRecord, Durable, DurableActions, FileStorage, MemoryStorage, Recovery, Resume,
-    Storage,
+    Storage, VersionChange,
 };
 use manifatura::policy::{Effect, Policy, Resources};
 use manifatura::store::JsonlStore;
 use manifatura::{
     Agent, Content, Error, Hooks, MemoryStore, Message, Record, Role, Runtime, SessionId, Store,
-    Tool, ToolCx, TurnOutcome, new_id,
+    Tool, ToolCall, ToolCx, ToolOutcome, ToolRunner, TurnOutcome, new_id,
 };
 use manifatura_testing::ScriptedProvider;
 use serde_json::{Value, json};
@@ -895,4 +895,110 @@ async fn a_rule_added_while_a_call_waits_is_asked_about() {
     let out = resume(&rt(rules()), &agent(&log), "s").await;
     assert!(matches!(out, TurnOutcome::Replied(_)), "{out:?}");
     assert_eq!(*log.lock().unwrap(), ["read"]);
+}
+
+// Runners.
+
+/// A runner that counts the calls going through the one inside it.
+struct Counted<R>(R, Arc<Mutex<usize>>);
+
+#[async_trait::async_trait]
+impl<R: ToolRunner> ToolRunner for Counted<R> {
+    async fn run(&self, call: &ToolCall, tool: &Tool, cx: ToolCx) -> ToolOutcome {
+        *self.1.lock().unwrap() += 1;
+        self.0.run(call, tool, cx).await
+    }
+    fn hooks(&self) -> Hooks {
+        self.0.hooks()
+    }
+    fn inner(&self) -> Option<&dyn manifatura::AnyRunner> {
+        Some(&self.0)
+    }
+}
+
+#[tokio::test]
+async fn a_wrapped_runner_keeps_its_rules_waits_and_recovery() {
+    let (log, store, seen) = (Log::default(), mem(), Arc::new(Mutex::new(0)));
+    let durable = Durable::from(MemoryStorage::new());
+    let process = |p: ScriptedProvider| {
+        let actions = Actions::new().authorize(policy()).durable(durable.clone());
+        // Found through more than one.
+        let runner = Counted(Counted(actions, seen.clone()), Arc::default());
+        Runtime::builder()
+            .provider(p)
+            .model("m")
+            .store(store.clone())
+            .runner(runner)
+            .build()
+    };
+    let wait = prompt(&process(batch()), &agent(&log), "s").await;
+    say(&durable, &token(wait), Say::Once).await;
+    let rt = process(ScriptedProvider::new().text("done"));
+    let out = resume(&rt, &agent(&log), "s").await;
+    assert!(matches!(out, TurnOutcome::Replied(_)), "{out:?}");
+    assert_eq!(*log.lock().unwrap(), ["read", "exec_command"]);
+    assert!(*seen.lock().unwrap() >= 3);
+}
+
+#[tokio::test]
+async fn rules_on_the_runtime_hold_for_an_agent_with_its_own_runner() {
+    let read = || ScriptedProvider::new().call("read", json!({})).text("done");
+    let run = async |rt: manifatura::RuntimeBuilder| {
+        let log = Log::default();
+        let own = agent(&log).runner(Actions::new());
+        prompt(&rt.provider(read()).model("m").build(), &own, "s").await;
+        log.lock().unwrap().len()
+    };
+    let on_runtime = Runtime::builder()
+        .hooks(deny("read"))
+        .runner(Actions::new());
+    assert_eq!(run(on_runtime).await, 0);
+    let on_the_runner = Runtime::builder().runner(Actions::new().authorize(deny("read")));
+    assert_eq!(run(on_the_runner).await, 1, "replaced, rules and all");
+}
+
+#[tokio::test]
+async fn whoever_is_set_last_answers() {
+    let run = async |compose: fn(Actions, &Approvals) -> Actions| {
+        let (approvals, asked) = answering(Answer::Allow);
+        let a = compose(Actions::new().authorize(policy()), &approvals);
+        let out = prompt(&build(batch(), mem(), a), &agent(&Log::default()), "s").await;
+        let asked = asked.lock().unwrap().len();
+        (out.into_suspended().map(|w| w.kind), asked)
+    };
+    let live_last = run(|a, live| a.durable(MemoryStorage::new()).approvals(live)).await;
+    assert_eq!(live_last, (None, 1));
+    let durable_last = run(|a, live| a.approvals(live).durable(MemoryStorage::new())).await;
+    assert_eq!(durable_last, (Some("approval".into()), 0));
+}
+
+#[tokio::test]
+async fn a_version_change_can_send_finished_calls_through_recovery() {
+    let finished = || CallRecord::Completed {
+        result: manifatura::ToolResult::ok("old"),
+        state_writes: Vec::new(),
+        custom: Vec::new(),
+    };
+    // `kept` records it under version 1.
+    let run = async |version: &str, recovery: Recovery| {
+        let (store, storage) = kept("exec_command", finished(), 1).await;
+        let log = Log::default();
+        let d = Durable::from(storage).version(version).recovery(recovery);
+        let p = ScriptedProvider::new().text("done");
+        let rt = build(p, store, Actions::new().durable(d));
+        let out = resume(&rt, &agent(&log), "s").await;
+        let ran = log.lock().unwrap().len();
+        (out.into_suspended().map(|w| w.kind), ran)
+    };
+    let recover = || Recovery::new().on_version_change(VersionChange::Recover);
+    assert_eq!(run("2", Recovery::new()).await, (None, 0), "the default");
+    assert_eq!(run("1", recover()).await, (None, 0), "the same version");
+    let waits = (Some("changed_version".to_string()), 0);
+    assert_eq!(run("2", recover()).await, waits);
+    assert_eq!(run("2", recover().retry(["exec_command"])).await, (None, 1));
+    let found = recover().reconcile("exec_command", |r| async move {
+        assert!(r.finished);
+        Resume::Replay
+    });
+    assert_eq!(run("2", found).await, (None, 0), "it still holds");
 }

@@ -45,7 +45,7 @@ mod storage;
 pub mod testing;
 
 pub use approve::DurableApprovals;
-pub use durable::{Durable, DurableActions, Recovery, Resume, Resuming};
+pub use durable::{Durable, DurableActions, Recovery, Resume, Resuming, VersionChange};
 pub use storage::{
     BatchKey, CallEntry, CallRecord, FileStorage, MemoryStorage, PendingWait, ShownQuestion,
     Storage, StorageError, WaitDecision,

@@ -98,7 +98,9 @@ let durable = Durable::from(storage)
     );
 ```
 
-Anything it doesn't name waits for a person (`interrupted`), as does everything without a `Recovery`. A finished call is always replayed, under whatever version it finished.
+Anything it doesn't name waits for a person (`interrupted`), as does everything without a `Recovery`.
+
+A finished call is replayed, under whatever version it finished. When a new version may not accept what an old one gave, say `.on_version_change(VersionChange::Recover)`: a call that finished under another `version` is then decided as one cut short, reconciled or run again where `Recovery` names its tool, and otherwise waiting for a person (`changed_version`). Allowing it runs it again; `supply_result` answers it without.
 
 For any other decision, `Durable::new(storage, code, on_resume)` takes a function instead. It gets a `Resuming`: the call and its `key` (session, batch and call id), whether its outcome is kept (`finished`), the `code` that recorded it, and `starts`, how many times it started across processes. With a `code`, such as the app's version, it is also asked about calls a deploy left finished under other code; with `None`, those are replayed.
 
@@ -160,7 +162,7 @@ A hook that does something outside the session, such as posting a message, does 
 | An answer given while a call waited holds whoever answers next | `an_answer_given_while_a_call_waited_holds_on_the_screen`, `a_rule_that_refuses_now_wins_over_a_kept_answer_on_the_screen` (`crates/manifatura/tests/composed.rs`) |
 | A kept answer can hold for the session or grant a rule, and never more than was shown | `a_kept_answer_can_hold_for_the_session_or_grant_a_rule`, `a_kept_answer_never_grants_more_than_it_was_shown`, `an_interrupted_call_allowed_under_the_same_rules_is_not_asked_about_again` (`crates/manifatura/tests/composed.rs`) |
 | The same rules ask a person now, or one who answers after a restart | `the_same_rules_ask_live_or_across_a_restart` (`crates/manifatura/tests/composed.rs`) |
-| `Recovery` replays what finished and repeats only what it names | `recovery_replays_what_finished_and_repeats_only_what_it_names` (`crates/manifatura/tests/composed.rs`) |
+| `Recovery` replays what finished, unless told otherwise after a version change, and repeats only what it names | `recovery_replays_what_finished_and_repeats_only_what_it_names`, `a_version_change_can_send_finished_calls_through_recovery` (`crates/manifatura/tests/composed.rs`) |
 | Resuming without the session's history stops, and keeps the answer | `resuming_without_the_sessions_history_stops` |
 | An answer allows, refuses or gives the result | `a_turn_survives_a_restart_and_replays_what_finished`, `an_answer_can_refuse_a_call_or_give_its_result` |
 | Another call under a recorded id is never replayed | `a_different_call_under_a_recorded_id_is_never_replayed` |

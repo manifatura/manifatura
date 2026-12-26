@@ -51,9 +51,38 @@ let rt = Runtime::builder()
     .build();
 ```
 
-A person at a prompt, with calls that survive a crash, is `.approvals(&approvals).journal(durable)`: whoever is set last answers, and `.journal` leaves that alone.
+A person at a prompt, with calls that survive a crash, is `.approvals(&approvals).journal(durable)`.
 
-The runner brings the hooks it needs, so there is nothing else to register. It runs for every agent of the runtime; an agent with a runner of its own (`Agent::runner`) uses that one, rules included. Rules for one agent can go on the agent as hooks (`Agent::hooks(policy.hooks())`): they are heard beside the runner's. [`examples/actions.rs`](../examples/actions.rs) runs the second composition.
+Some of these add to what is there, and some replace it, so for the last kind the order matters:
+
+| Call | What it does |
+| --- | --- |
+| `Actions::authorize`, `Runtime` and `Agent` `.hooks` | Adds rules. Every one is heard. |
+| `Actions::approvals`, `on_approval`, `approver` | Replaces who answers. |
+| `Actions::journal` | Replaces what is kept. |
+| `Actions::durable` | Replaces both. |
+| `RuntimeBuilder::runner` | Replaces the runner, with its rules. |
+| `Agent::runner` | Replaces it for that agent and the sessions it starts. |
+
+`.approvals(&approvals).durable(durable)` therefore waits in `Storage`, and `.durable(durable).approvals(&approvals)` asks at the prompt.
+
+### Rules every agent follows
+
+The runner brings the hooks it needs, so there is nothing else to register. It runs for every agent of the runtime, but an agent with a runner of its own uses that one, and the rules given to the runtime's `Actions` don't reach it. Rules that must hold whatever an agent brings go on the runtime, as hooks:
+
+```rust
+let rt = Runtime::builder()
+    .provider(provider)
+    .hooks(company_policy.hooks())                 // heard for every agent
+    .runner(Actions::new().durable(durable))
+    .build();
+```
+
+An agent's own runner still chooses who answers and what is kept. If it isn't an `Actions`, nothing would ask those rules, so the turn stops (`no_actions_runner`). Rules for one agent go on the agent (`Agent::hooks(policy.hooks())`), and are heard beside the others.
+
+A runner of your own can wrap `Actions`, such as to trace calls: pass `run` and `hooks` on, and give it from `ToolRunner::inner` so it is still found.
+
+[`examples/actions.rs`](../examples/actions.rs) runs the durable composition.
 
 ## What `Actions` does with a call
 
