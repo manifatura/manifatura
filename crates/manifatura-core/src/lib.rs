@@ -54,7 +54,7 @@ pub use record::{
     Entry, Lineage, MemoryStore, Origin, RECORD_VERSION, Record, SessionId, SessionMeta, Store,
     StoreError, lineage, new_id, session_meta,
 };
-pub use runner::ToolRunner;
+pub use runner::{AnyRunner, ToolRunner};
 pub use runtime::{
     Reply, Runtime, RuntimeBuilder, Session, SessionStatus, Steered, Suspended, Turn, TurnOutcome,
 };

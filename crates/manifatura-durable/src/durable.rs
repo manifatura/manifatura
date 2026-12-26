@@ -85,9 +85,9 @@ impl Resume {
 /// - the approver ([`Actions::approver`]): a call whose rules ask suspends the turn with a wait
 ///   kept in [`Storage`], answered from any process ([`approvals`](Self::approvals)). Every
 ///   rule is heard again after an answer: one that refuses now still does, and one that asks
-///   for a kind not allowed yet waits for an answer of its own. Allowing a call that recovery
-///   suspended allows every kind. What was allowed holds for one start: a call run again after
-///   a crash is asked about again. A running tool can't wait, so what one asks is refused.
+///   something not allowed yet waits for an answer of its own. Allowing a call that recovery
+///   suspended covers what it was approved for when it started. What was allowed holds for one
+///   start: a call recovery runs again is asked about again. A running tool can't wait, so what one asks is refused.
 ///
 /// With [`Actions::journal`] alone, calls are kept here and someone else answers, such as a
 /// person at a prompt. What was answered here while the call waited still holds, and isn't
@@ -373,9 +373,10 @@ impl Journal for Durable {
                     kind: kind.clone(),
                     data,
                 };
-                let entry = CallEntry::new(call, waiting, self.code.clone(), entry.starts);
+                let mut waiting = CallEntry::new(call, waiting, self.code.clone(), entry.starts);
+                waiting.approved = entry.approved;
                 self.storage
-                    .record_call(&batch, &call.id, entry)
+                    .record_call(&batch, &call.id, waiting)
                     .await
                     .map_err(error)?;
                 Found::Started(Restart::Answer(Err(ToolFailure::Suspended {
@@ -400,9 +401,19 @@ impl Journal for Durable {
     }
 
     async fn start(&self, key: &CallKey, call: &ToolCall) -> Result<(), JournalError> {
+        self.start_approved(key, call, &[]).await
+    }
+
+    async fn start_approved(
+        &self,
+        key: &CallKey,
+        call: &ToolCall,
+        approved: &[Question],
+    ) -> Result<(), JournalError> {
         let batch = self.batch(key)?;
         let starts = self.starts(&batch, call).await? + 1;
-        let entry = CallEntry::new(call, CallRecord::Started, self.code.clone(), starts);
+        let mut entry = CallEntry::new(call, CallRecord::Started, self.code.clone(), starts);
+        entry.approved = approved.iter().map(Into::into).collect();
         self.storage
             .record_call(&batch, &call.id, entry)
             .await
@@ -416,8 +427,10 @@ impl Journal for Durable {
         recorded: &Recorded,
     ) -> Result<(), JournalError> {
         let batch = self.batch(key)?;
-        let starts = self.starts(&batch, call).await?;
-        let entry = CallEntry::new(call, outcome_record(recorded), self.code.clone(), starts);
+        let started = self.entry(&batch, call).await?.filter(|e| e.is_for(call));
+        let starts = started.as_ref().map_or(0, |e| e.starts);
+        let mut entry = CallEntry::new(call, outcome_record(recorded), self.code.clone(), starts);
+        entry.approved = started.map(|e| e.approved).unwrap_or_default();
         self.storage
             .record_call(&batch, &call.id, entry)
             .await
@@ -503,23 +516,14 @@ impl Approver for Durable {
         };
         let starts = kept.as_ref().map_or(0, |e| e.starts);
         let mut entry = CallEntry::new(&call, waiting, self.code.clone(), starts);
-        // The kinds allowed since the call last started stay allowed, as they were answered.
-        if let Some(CallEntry {
-            record: CallRecord::Answered { decision, .. },
-            asked,
-            answers,
-            ..
-        }) = kept
-            && decision.allows()
-        {
-            entry.answers = answers;
-            entry
-                .answers
-                .resize(asked.len().saturating_sub(1), WaitDecision::Allow);
-            entry.answers.push(decision);
-            entry.asked = asked;
+        // What was allowed since the call last started stays allowed, as it was answered.
+        for (shown, answer) in kept.iter().flat_map(CallEntry::allowed) {
+            entry.asked.push(shown.kind.clone());
+            entry.shown.push(shown);
+            entry.answers.push(answer);
         }
         entry.asked.push(kind.clone());
+        entry.shown.push(question.into());
         match self.storage.record_call(&batch, id, entry).await {
             Ok(()) => Asked::Suspend {
                 kind,
@@ -586,14 +590,29 @@ impl Durable {
     }
 }
 
-/// What happens to a call a crash cut short, by its tool's name. One that finished is replayed,
-/// whatever code it finished under; one nothing here names waits for a person, as
-/// `interrupted`.
+/// What a session that resumes does with a call that finished under another
+/// [`version`](Durable::version).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VersionChange {
+    /// Its outcome still holds: it is replayed.
+    #[default]
+    Replay,
+    /// Its outcome may no longer hold, such as when what the tool gives has changed. It is
+    /// decided as a call cut short: reconciled or run again where [`Recovery`] names its tool,
+    /// and otherwise it waits for a person, as `changed_version`.
+    Recover,
+}
+
+/// What happens to a call a crash cut short, by its tool's name. One nothing here names waits
+/// for a person, as `interrupted`. One that finished is replayed, unless
+/// [`on_version_change`](Self::on_version_change) says otherwise.
 #[derive(Clone, Default)]
 pub struct Recovery {
     retry: HashSet<String>,
     max_starts: Option<u32>,
     reconcile: HashMap<String, ResumeFn>,
+    version_change: VersionChange,
 }
 
 impl fmt::Debug for Recovery {
@@ -601,6 +620,7 @@ impl fmt::Debug for Recovery {
         f.debug_struct("Recovery")
             .field("retry", &self.retry)
             .field("max_starts", &self.max_starts)
+            .field("version_change", &self.version_change)
             .finish_non_exhaustive()
     }
 }
@@ -634,8 +654,19 @@ impl Recovery {
         self
     }
 
+    /// What to do with a call that finished under another version of the app, as given to
+    /// [`Durable::version`]. Unless set, it is replayed.
+    ///
+    /// Once it waits for a person, the outcome it had is no longer kept: they let it run again,
+    /// refuse it, or give its result.
+    pub fn on_version_change(mut self, change: VersionChange) -> Self {
+        self.version_change = change;
+        self
+    }
+
     async fn decide(&self, r: Resuming) -> Resume {
-        if r.finished {
+        // One asked about here finished under another version: under the same it is replayed.
+        if r.finished && self.version_change == VersionChange::Replay {
             return Resume::Replay;
         }
         if let Some(find) = self.reconcile.get(&r.call.name) {
@@ -645,7 +676,10 @@ impl Recovery {
             return Resume::RunAgain;
         }
         Resume::Suspend {
-            kind: "interrupted".into(),
+            kind: match r.finished {
+                true => "changed_version".into(),
+                false => "interrupted".into(),
+            },
             data: json!({ "tool": r.call.name, "input": r.call.input, "starts": r.starts }),
         }
     }

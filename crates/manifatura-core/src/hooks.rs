@@ -311,7 +311,7 @@ impl HookCx {
     }
 
     /// The runner the session's calls run through ([`ToolRunner`](crate::ToolRunner)), if it is
-    /// an `R`.
+    /// an `R` or wraps one ([`ToolRunner::inner`](crate::ToolRunner::inner)).
     pub fn runner<R: crate::ToolRunner>(&self) -> Option<&R> {
         self.shared
             .runner

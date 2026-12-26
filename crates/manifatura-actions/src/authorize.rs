@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use manifatura_core::{HookEvent, Tool, ToolCx};
 use serde_json::Value;
 
-use crate::asking::Asking;
+use crate::asking::{Asking, as_shown};
 use crate::{Action, Question};
 
 /// Whether an [`Action`] may happen. [`Actions`](crate::Actions) asks it about every tool call,
@@ -106,14 +106,18 @@ impl HookEvent for Authorize {
 /// finds while it runs: a redirect to another host, each command of a script. A tool never
 /// asks about its own call: [`Actions`](crate::Actions) has done that before it runs.
 pub async fn authorize(cx: &ToolCx, action: impl Into<Action>) -> Authorization {
-    settled(cx, Authorize::new(action)).await
+    settled(cx, Authorize::new(action)).await.0
 }
 
 /// Asks the hooks, then whoever answers what they leave open: never [`Authorization::Ask`].
-pub(crate) async fn settled(cx: &ToolCx, event: Authorize) -> Authorization {
+/// Gives what was asked too, as it was shown.
+pub(crate) async fn settled(cx: &ToolCx, event: Authorize) -> (Authorization, Vec<Question>) {
     let action = event.action.clone();
     match cx.run(event).await {
-        Authorization::Ask(questions) => cx.run(Asking { action, questions }).await,
-        answer => answer,
+        Authorization::Ask(questions) => {
+            let shown = as_shown(&questions);
+            (cx.run(Asking { action, questions }).await, shown)
+        }
+        answer => (answer, Vec::new()),
     }
 }

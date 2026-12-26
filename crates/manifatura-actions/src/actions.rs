@@ -214,7 +214,7 @@ impl ToolRunner for Actions {
         let mut action = Action::from(call);
         action.alias = tool_alias(tool);
         // An abort ends the wait for an answer: the call never ran, so it is interrupted.
-        let authorization = tokio::select! {
+        let (authorization, asked) = tokio::select! {
             a = settled(&cx, Authorize::new(action).tool(tool.clone())) => a,
             _ = cx.abort().aborted() => return Err(ToolFailure::Interrupted),
         };
@@ -229,7 +229,7 @@ impl ToolRunner for Actions {
         }
         self.set_suspended(cx.session_id(), &call.id, false);
 
-        if let Err(e) = journal.start(&key, call).await {
+        if let Err(e) = journal.start_approved(&key, call, &asked).await {
             return journal_failure(e);
         }
         let outcome = tool.call(call.input.clone(), cx.clone()).await;

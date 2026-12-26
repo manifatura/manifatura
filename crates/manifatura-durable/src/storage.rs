@@ -196,6 +196,30 @@ pub enum CallRecord {
     },
 }
 
+/// A question about a call as a person saw it, which tells what an answer covers: a rule that
+/// asks another one later has not been answered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ShownQuestion {
+    /// Which approval it is.
+    pub kind: String,
+    /// What "always" would have covered.
+    pub scope: String,
+    /// Why it was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl From<&Question> for ShownQuestion {
+    fn from(q: &Question) -> Self {
+        Self {
+            kind: q.kind.clone(),
+            scope: q.request.scope.clone(),
+            reason: q.request.reason.clone(),
+        }
+    }
+}
+
 /// A call as stored: the tool and input it was recorded for, so a different call under the same
 /// id is never taken for it, its [`CallRecord`], the code that recorded it, and how many times
 /// it started.
@@ -216,13 +240,19 @@ pub struct CallEntry {
     #[serde(default)]
     pub starts: u32,
     /// The kinds of approval its rules asked for since it last started, the one waited for
-    /// last. Once that wait is allowed, so are all of them. Empty for a wait `on_resume` asked
-    /// for.
+    /// last. Empty for a wait `on_resume` asked for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asked: Vec<String>,
     /// The answers to all of `asked` but the last, in its order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<WaitDecision>,
+    /// The questions behind `asked`, in its order. Fewer than `asked` in data kept by a version
+    /// without them, whose answers then hold for nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<ShownQuestion>,
+    /// What it was approved for when it last started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved: Vec<ShownQuestion>,
 }
 
 impl CallEntry {
@@ -236,29 +266,39 @@ impl CallEntry {
             starts,
             asked: Vec::new(),
             answers: Vec::new(),
+            shown: Vec::new(),
+            approved: Vec::new(),
         }
+    }
+
+    /// The questions allowed since the call last started, each with its answer. For a wait
+    /// `on_resume` asked for, what the call was approved for when it started: allowing it to run
+    /// again covers those, and nothing asked since.
+    pub(crate) fn allowed(&self) -> Vec<(ShownQuestion, WaitDecision)> {
+        let CallRecord::Answered { decision, .. } = &self.record else {
+            return Vec::new();
+        };
+        if !decision.allows() {
+            return Vec::new();
+        }
+        if self.asked.is_empty() {
+            let approved = self.approved.iter().cloned();
+            return approved.map(|q| (q, WaitDecision::Allow)).collect();
+        }
+        if self.shown.len() != self.asked.len() {
+            return Vec::new();
+        }
+        let answers = self.answers.iter().chain([decision]).cloned();
+        self.shown.iter().cloned().zip(answers).collect()
     }
 
     /// The answer given to `question` since the call last started, if it was allowed.
     pub(crate) fn answer(&self, question: &Question) -> Option<Answer> {
-        let CallRecord::Answered { decision, .. } = &self.record else {
-            return None;
-        };
-        if !decision.allows() {
-            return None;
-        }
-        // A wait `on_resume` asked for: allowing it covers every rule, and grants nothing.
-        if self.asked.is_empty() {
-            return Some(Answer::Allow);
-        }
-        let i = self.asked.iter().position(|k| *k == question.kind)?;
-        Some(match i + 1 == self.asked.len() {
-            true => decision.answer(question),
-            false => self
-                .answers
-                .get(i)
-                .map_or(Answer::Allow, |d| d.answer(question)),
-        })
+        let asked = ShownQuestion::from(question);
+        let mut allowed = self.allowed().into_iter();
+        allowed
+            .find(|(shown, _)| *shown == asked)
+            .map(|(_, decision)| decision.answer(question))
     }
 
     /// Whether it was recorded for `call`: the same tool, and the same input as JSON values

@@ -51,9 +51,38 @@ let rt = Runtime::builder()
     .build();
 ```
 
-A person at a prompt, with calls that survive a crash, is `.approvals(&approvals).journal(durable)`: whoever is set last answers, and `.journal` leaves that alone.
+A person at a prompt, with calls that survive a crash, is `.approvals(&approvals).journal(durable)`.
 
-The runner brings the hooks it needs, so there is nothing else to register. It runs for every agent of the runtime; an agent with a runner of its own (`Agent::runner`) uses that one, rules included. Rules for one agent can go on the agent as hooks (`Agent::hooks(policy.hooks())`): they are heard beside the runner's. [`examples/actions.rs`](../examples/actions.rs) runs the second composition.
+Some of these add to what is there, and some replace it, so for the last kind the order matters:
+
+| Call | What it does |
+| --- | --- |
+| `Actions::authorize`, `Runtime` and `Agent` `.hooks` | Adds rules. Every one is heard. |
+| `Actions::approvals`, `on_approval`, `approver` | Replaces who answers. |
+| `Actions::journal` | Replaces what is kept. |
+| `Actions::durable` | Replaces both. |
+| `RuntimeBuilder::runner` | Replaces the runner, with its rules. |
+| `Agent::runner` | Replaces it for that agent and the sessions it starts. |
+
+`.approvals(&approvals).durable(durable)` therefore waits in `Storage`, and `.durable(durable).approvals(&approvals)` asks at the prompt.
+
+### Rules every agent follows
+
+The runner brings the hooks it needs, so there is nothing else to register. It runs for every agent of the runtime, but an agent with a runner of its own uses that one, and the rules given to the runtime's `Actions` don't reach it. Rules that must hold whatever an agent brings go on the runtime, as hooks:
+
+```rust
+let rt = Runtime::builder()
+    .provider(provider)
+    .hooks(company_policy.hooks())                 // heard for every agent
+    .runner(Actions::new().durable(durable))
+    .build();
+```
+
+An agent's own runner still chooses who answers and what is kept. If it isn't an `Actions`, nothing would ask those rules, so the turn stops (`no_actions_runner`). Rules for one agent go on the agent (`Agent::hooks(policy.hooks())`), and are heard beside the others.
+
+A runner of your own can wrap `Actions`, such as to trace calls: pass `run` and `hooks` on, and give it from `ToolRunner::inner` so it is still found.
+
+[`examples/actions.rs`](../examples/actions.rs) runs the durable composition.
 
 ## What `Actions` does with a call
 
@@ -112,6 +141,8 @@ fn production_needs_an_operator() -> Hooks {
 }
 ```
 
+Give a rule the same reason each time it asks the same thing. An answer kept [while the call waits](durable.md#answers) holds for the question that was shown, so a reason that changes, such as a count or a time, would be asked about again each time.
+
 When several rules ask as one question, it shows the first one's scope with every reason, and offers no grant to remember: "always" is kept for the first rule only, since its scope is what was shown.
 
 A tool asks about what it finds while it runs with `actions::authorize`:
@@ -131,7 +162,7 @@ When a paused turn resumes in the same process, it continues the batch: `Actions
 
 ## Journals
 
-`Journal` is what `Actions` consults: `lookup`, `start` and `record`, and `answer`, for a journal that also keeps answers given while a call waited: `Actions` asks only what has none. `MemoryJournal` keeps one batch per session in memory, which is enough to resume a paused batch in the same process. `manifatura-durable`'s `Durable` keeps calls in `Storage`, for a restart. Another journal checks itself against the contract with `manifatura_testing::JournalChecks` (the `actions` feature of `manifatura-testing`).
+`Journal` is what `Actions` consults: `lookup`, `start` and `record`, and two with defaults, for a journal that also keeps answers: `answer` gives the one it has to a question, so `Actions` asks only what has none, and `start_approved` says what a call was approved for as it starts. `MemoryJournal` keeps one batch per session in memory, which is enough to resume a paused batch in the same process. `manifatura-durable`'s `Durable` keeps calls in `Storage`, for a restart. Another journal checks itself against the contract with `manifatura_testing::JournalChecks` (the `actions` feature of `manifatura-testing`).
 
 ### A key for each call
 

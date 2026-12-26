@@ -654,7 +654,8 @@ impl ToolCx {
         self.message_entry.as_deref()
     }
 
-    /// The runner the session's calls run through ([`ToolRunner`]), if it is an `R`.
+    /// The runner the session's calls run through ([`ToolRunner`]), if it is an `R`
+    /// or wraps one ([`ToolRunner::inner`]).
     pub fn runner<R: ToolRunner>(&self) -> Option<&R> {
         self.runner.as_ref().and_then(Runner::get)
     }

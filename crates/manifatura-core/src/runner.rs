@@ -38,14 +38,48 @@ pub trait ToolRunner: Send + Sync + 'static {
     fn hooks(&self) -> Hooks {
         Hooks::new()
     }
+
+    /// The runner inside, for one that wraps another, such as to trace it. Hooks that look for
+    /// the one inside by its type ([`HookCx::runner`](crate::HookCx::runner)) then find it.
+    /// A wrapper passes [`hooks`](Self::hooks) on too.
+    ///
+    /// ```
+    /// # use async_trait::async_trait;
+    /// # use manifatura_core::{AnyRunner, Hooks, Tool, ToolCall, ToolCx, ToolOutcome, ToolRunner};
+    /// struct Timed<R>(R);
+    ///
+    /// #[async_trait]
+    /// impl<R: ToolRunner> ToolRunner for Timed<R> {
+    ///     async fn run(&self, call: &ToolCall, tool: &Tool, cx: ToolCx) -> ToolOutcome {
+    ///         let began = std::time::Instant::now();
+    ///         let outcome = self.0.run(call, tool, cx).await;
+    ///         eprintln!("{} took {:?}", call.name, began.elapsed());
+    ///         outcome
+    ///     }
+    ///     fn hooks(&self) -> Hooks {
+    ///         self.0.hooks()
+    ///     }
+    ///     fn inner(&self) -> Option<&dyn AnyRunner> {
+    ///         Some(&self.0)
+    ///     }
+    /// }
+    /// ```
+    fn inner(&self) -> Option<&dyn AnyRunner> {
+        None
+    }
 }
+
+/// Any [`ToolRunner`], findable by its type: what [`ToolRunner::inner`] gives. Every runner is
+/// one.
+pub trait AnyRunner: ToolRunner + Any {}
+
+impl<R: ToolRunner> AnyRunner for R {}
 
 /// A runner as a session holds it: callable, and findable by its type.
 #[derive(Clone)]
 pub(crate) struct Runner {
-    pub(crate) run: Arc<dyn ToolRunner>,
+    pub(crate) run: Arc<dyn AnyRunner>,
     pub(crate) hooks: Hooks,
-    any: Arc<dyn Any + Send + Sync>,
 }
 
 impl Runner {
@@ -53,14 +87,20 @@ impl Runner {
         let r = Arc::new(runner);
         Self {
             hooks: r.hooks(),
-            run: r.clone(),
-            any: r,
+            run: r,
         }
     }
 
-    /// The runner, if it is an `R`.
+    /// The runner, or the first one inside it, that is an `R`.
     pub(crate) fn get<R: ToolRunner>(&self) -> Option<&R> {
-        self.any.downcast_ref::<R>()
+        let mut runner: &dyn AnyRunner = self.run.as_ref();
+        loop {
+            let any: &dyn Any = runner;
+            if let Some(found) = any.downcast_ref::<R>() {
+                return Some(found);
+            }
+            runner = runner.inner()?;
+        }
     }
 }
 
