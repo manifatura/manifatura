@@ -810,6 +810,8 @@ impl Deploys {
         entry.record = CallRecord::Started;
         entry.starts += 1;
         entry.asked.clear();
+        // What it waited for was allowed, or it wouldn't have started.
+        entry.approved = std::mem::take(&mut entry.shown);
         self.storage.record_call(&key, &call, entry).await.unwrap();
     }
 
@@ -903,7 +905,10 @@ async fn allowing_an_interrupted_call_covers_its_rules() {
     for denied in [false, true] {
         let d = Deploys::new();
         let rules = || vec![wait_for("team"), wait_for("production")];
-        d.start(rules()).await.into_suspended().unwrap();
+        let team = d.start(rules()).await.into_suspended().unwrap();
+        d.allow(&team).await;
+        // Both were shown by the time it started.
+        d.resume(Resume::Replay, rules()).await;
         d.crash_running().await;
 
         let (out, _) = d.resume(interrupted(), rules()).await;
@@ -951,6 +956,29 @@ fn an_entry_kept_before_asked_still_reads() {
     assert!(entry.asked.is_empty());
     // With nothing asked, it is written as it was.
     assert_eq!(serde_json::to_value(&entry).unwrap(), old);
+}
+
+/// An answer kept by a version that didn't keep the question holds for nothing: asked again.
+#[tokio::test]
+async fn an_answer_kept_without_its_question_is_asked_again() {
+    let d = Deploys::new();
+    let rules = || vec![wait_for("team")];
+    let first = d.start(rules()).await.into_suspended().unwrap();
+    d.allow(&first).await;
+    let (key, call) = d.call().await;
+    let entry = &d.storage.load_batch(&key).await.unwrap()[&call];
+    // As 0.14.1 wrote it.
+    let mut old = serde_json::to_value(entry).unwrap();
+    old.as_object_mut().unwrap().remove("shown").unwrap();
+    let old: CallEntry = serde_json::from_value(old).unwrap();
+    d.storage.record_call(&key, &call, old).await.unwrap();
+
+    let (out, _) = d.resume(Resume::Replay, rules()).await;
+    let again = out.into_suspended().expect("asked again");
+    assert_eq!((again.kind.as_str(), d.runs()), ("team", 0));
+    d.allow(&again).await;
+    d.resume(Resume::Replay, rules()).await;
+    assert_eq!(d.runs(), 1);
 }
 
 /// The session's own store is gone, as when it was in memory: the turn stops rather than reply

@@ -11,7 +11,9 @@ use std::sync::Arc;
 use manifatura_core::{SessionId, ToolCall, ToolFailure, ToolResult};
 use serde_json::json;
 
-use crate::storage::{BatchKey, CallEntry, CallRecord, Storage, StorageError, WaitDecision};
+use crate::storage::{
+    BatchKey, CallEntry, CallRecord, ShownQuestion, Storage, StorageError, WaitDecision,
+};
 
 /// One check result from [`StorageChecks::run`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,6 +187,13 @@ async fn check_wait_answer(j: Arc<dyn Storage>) -> Result<(), String> {
     entry.answers = vec![WaitDecision::AllowAlways {
         scope: "exec".into(),
     }];
+    let shown = |kind: &str| ShownQuestion {
+        kind: kind.into(),
+        scope: "exec".into(),
+        reason: Some("it asks".into()),
+    };
+    entry.shown = vec![shown("review"), shown("approval")];
+    entry.approved = vec![shown("earlier")];
     j.record_call(&k1, &c1.id, entry.clone())
         .await
         .map_err(err)?;

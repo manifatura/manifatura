@@ -154,8 +154,22 @@ pub trait Journal: Send + Sync + 'static {
         recorded: &Recorded,
     ) -> Result<(), JournalError>;
 
+    /// As [`start`](Self::start), of a call allowed after someone was asked `approved`. A
+    /// journal that keeps them can tell, when the call is allowed to run again after a crash,
+    /// what it was approved for from what nobody was asked. Unless it does, this is `start`.
+    async fn start_approved(
+        &self,
+        key: &CallKey,
+        call: &ToolCall,
+        approved: &[Question],
+    ) -> Result<(), JournalError> {
+        let _ = approved;
+        self.start(key, call).await
+    }
+
     /// The answer it already has to `question` about `call`, since the call last started: one
-    /// given while the turn was suspended, by whoever found it waiting.
+    /// given while the turn was suspended, by whoever found it waiting. An answer to another
+    /// question, such as one a rule asks differently now, is none.
     /// [`Actions`](crate::Actions) asks only what has none. `None` unless it keeps answers.
     async fn answer(
         &self,

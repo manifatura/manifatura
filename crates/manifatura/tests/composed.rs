@@ -15,8 +15,8 @@ use manifatura::durable::{
 use manifatura::policy::{Effect, Policy, Resources};
 use manifatura::store::JsonlStore;
 use manifatura::{
-    Agent, Content, Hooks, MemoryStore, Message, Record, Role, Runtime, SessionId, Store, Tool,
-    ToolCx, TurnOutcome, new_id,
+    Agent, Content, Error, Hooks, MemoryStore, Message, Record, Role, Runtime, SessionId, Store,
+    Tool, ToolCx, TurnOutcome, new_id,
 };
 use manifatura_testing::ScriptedProvider;
 use serde_json::{Value, json};
@@ -144,13 +144,34 @@ fn results(history: &[Message]) -> Vec<(String, bool)> {
 }
 
 async fn prompt(rt: &Runtime, agent: &Agent, id: &str) -> TurnOutcome {
-    let s = rt.session(agent, SessionId::from(id));
-    s.prompt("go").await.unwrap().wait().await.unwrap()
+    turn(rt, agent, id, Some("go")).await
 }
 
 async fn resume(rt: &Runtime, agent: &Agent, id: &str) -> TurnOutcome {
-    let s = rt.session(agent, SessionId::from(id));
-    s.resume().await.unwrap().wait().await.unwrap()
+    turn(rt, agent, id, None).await
+}
+
+/// One turn. A session dropped a moment ago lets go of its files in the background, so one
+/// opened again on the same files may have to wait for it, as a new process would.
+async fn turn(rt: &Runtime, agent: &Agent, id: &str, text: Option<&str>) -> TurnOutcome {
+    for _ in 0..500 {
+        let s = rt.session(agent, SessionId::from(id));
+        let turn = match text {
+            Some(text) => s.prompt(text).await,
+            None => s.resume().await,
+        };
+        let out = match turn {
+            Ok(turn) => turn.wait().await,
+            Err(e) => Err(e),
+        };
+        match out {
+            Err(Error::Store(e)) if e.is_conflict() => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            out => return out.unwrap(),
+        }
+    }
+    panic!("the session was never let go");
 }
 
 #[tokio::test]
@@ -666,7 +687,7 @@ async fn a_kept_answer_can_hold_for_the_session_or_grant_a_rule() {
 
 #[tokio::test]
 async fn a_kept_answer_never_grants_more_than_it_was_shown() {
-    let run = async |how: Say, later: fn(Policy) -> Hooks| {
+    let run = async |how: Say, ran: usize, later: fn(Policy) -> Hooks| {
         let (log, store) = (Log::default(), mem());
         let p = ScriptedProvider::new()
             .calls(&[commit("a")])
@@ -681,20 +702,20 @@ async fn a_kept_answer_never_grants_more_than_it_was_shown() {
         let (policy, saved) = shell_policy();
         let a = Actions::new().authorize(later(policy)).durable(durable);
         let out = resume(&build(p, store, a), &agent(&log), "s").await;
-        // Allowed that once, and asked about again.
+        // Allowed at most that once, and asked about again.
         assert!(out.into_suspended().is_some(), "{how:?}");
-        assert_eq!(log.lock().unwrap().len(), 1, "{how:?}");
+        assert_eq!(log.lock().unwrap().len(), ran, "{how:?}");
         assert!(saved.lock().unwrap().is_empty(), "{how:?}");
     };
-    // The policy offers another grant than the one shown.
-    run(Say::Remember, |p| {
+    // The same question, with another grant than the one shown.
+    run(Say::Remember, 1, |p| {
         p.resources("exec_command", Resources::glob("cmd")).hooks()
     })
     .await;
-    // "Always" now means the whole tool, not the command shown.
-    run(Say::Always, |_| actions::ask(["exec_command"])).await;
-    // Two rules ask as one question, which offers no grant.
-    run(Say::Remember, |p| {
+    // "Always" now means the whole tool, not the command shown: another question.
+    run(Say::Always, 0, |_| actions::ask(["exec_command"])).await;
+    // Two rules ask as one question, which offers no grant: another one too.
+    run(Say::Remember, 0, |p| {
         actions::ask(["exec_command"]).and(p.hooks())
     })
     .await;
@@ -726,19 +747,152 @@ async fn always_for_one_kind_is_kept_until_every_kind_is_answered() {
     assert_eq!(kinds, ["approval", "production", "production"]);
 }
 
+/// Rules asking for the same kind of approval, each with a reason of its own.
+fn because(reason: &'static str) -> Hooks {
+    Hooks::new().on(move |e: Authorize, cx| async move {
+        Authorization::ask(Question::new(
+            Request::from_hook(&cx, e.action).reason(reason),
+        ))
+    })
+}
+
+/// A session whose process stopped with `exec_command` running, after it was approved as
+/// `rules` ask through `actions`.
+async fn stopped_running(actions: Actions, storage: &Arc<dyn Storage>) -> Arc<dyn Store> {
+    let store = mem();
+    let p = ScriptedProvider::new().call("exec_command", json!({}));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let s = started.clone();
+    let never = Tool::new("exec_command", "test").run_json(json!({"type": "object"}), {
+        move |_, _| {
+            s.notify_one();
+            std::future::pending::<Result<&str, manifatura::ToolError>>()
+        }
+    });
+    let rt = build(p, store.clone(), actions);
+    let agent = Agent::new("w").tool(never);
+    let session = rt.session(&agent, SessionId::from("s"));
+    let turn = session.prompt("go").await.unwrap();
+    let waited = async {
+        if let Some(wait) = turn.wait().await.unwrap().into_suspended() {
+            let approvals = manifatura::durable::DurableApprovals::new(storage.clone());
+            let token = wait.data["token"].as_str().unwrap();
+            approvals.allow(token).await.unwrap();
+            let _ = session.resume().await.unwrap().wait().await;
+        }
+    };
+    tokio::select! {
+        _ = started.notified() => {}
+        _ = waited => panic!("the call never ran"),
+    }
+    // What a stopped process leaves: the call marked started, and nothing in its session after
+    // the message that made it.
+    let entries = store.load(&SessionId::from("s")).await.unwrap();
+    let kept = mem();
+    let call = entries.iter().rposition(
+        |e| matches!(&e.record, Record::Message { message } if message.role == Role::Assistant),
+    );
+    let left = &entries[..=call.unwrap()];
+    kept.append(&SessionId::from("s"), left).await.unwrap();
+    kept
+}
+
 #[tokio::test]
-async fn always_for_an_interrupted_call_lets_it_run_once() {
-    let (store, storage) = kept("exec_command", CallRecord::Started, 1).await;
-    let durable = Durable::from(storage);
-    let log = Log::default();
-    let p = ScriptedProvider::new()
-        .call("exec_command", json!({}))
-        .text("done");
-    let a = Actions::new().authorize(policy()).durable(durable.clone());
-    let rt = build(p, store, a);
-    let out = resume(&rt, &agent(&log), "s").await;
-    say(&durable, &token(out), Say::Always).await;
-    let out = resume(&rt, &agent(&log), "s").await;
-    assert_eq!(out.into_suspended().unwrap().kind, "approval");
-    assert_eq!(*log.lock().unwrap(), ["exec_command"]);
+async fn allowing_an_interrupted_call_covers_only_what_it_was_approved_for() {
+    for live in [false, true] {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let with = |rules: Hooks| {
+            let durable = Durable::from(storage.clone());
+            let a = Actions::new().authorize(rules);
+            match live {
+                true => a.on_approval(|_| async { Answer::Allow }).journal(durable),
+                false => a.durable(durable),
+            }
+        };
+        let store = stopped_running(with(because("team")), &storage).await;
+        let durable = Durable::from(storage.clone());
+        let log = Log::default();
+        let p = ScriptedProvider::new().text("done");
+
+        // From here, whoever answers does it from storage.
+        let rules = || because("team").and(because("compliance"));
+        let rt = |rules| {
+            let a = Actions::new().authorize(rules).durable(durable.clone());
+            build(p.clone(), store.clone(), a)
+        };
+        let wait = resume(&rt(rules()), &agent(&log), "s").await;
+        let wait = wait.into_suspended().unwrap();
+        assert_eq!(wait.kind, "interrupted", "live: {live}");
+        say(&durable, wait.data["token"].as_str().unwrap(), Say::Once).await;
+
+        // A rule added since it started asks, and the call doesn't run until it is answered.
+        let wait = resume(&rt(rules()), &agent(&log), "s").await;
+        let wait = wait.into_suspended().expect("nobody was asked that");
+        assert_eq!(wait.data["data"]["reason"], "team; compliance");
+        assert!(log.lock().unwrap().is_empty(), "live: {live}");
+        // With the rule it was approved under, it runs, and isn't asked about twice.
+        say(&durable, wait.data["token"].as_str().unwrap(), Say::Once).await;
+        let out = resume(&rt(rules()), &agent(&log), "s").await;
+        assert!(matches!(out, TurnOutcome::Replied(_)), "{out:?}");
+        assert_eq!(*log.lock().unwrap(), ["exec_command"]);
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_call_allowed_under_the_same_rules_is_not_asked_about_again() {
+    for live in [false, true] {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let durable = Durable::from(storage.clone());
+        let a = Actions::new().authorize(because("team").and(needs("production")));
+        let first = match live {
+            true => a
+                .clone()
+                .on_approval(|_| async { Answer::Allow })
+                .journal(durable.clone()),
+            // Two kinds would wait one after the other: one is enough here.
+            false => Actions::new()
+                .authorize(because("team"))
+                .durable(durable.clone()),
+        };
+        let rules = match live {
+            true => a,
+            false => Actions::new().authorize(because("team")),
+        };
+        let store = stopped_running(first, &storage).await;
+        let log = Log::default();
+        // The model then makes the same call again.
+        let p = ScriptedProvider::new()
+            .call("exec_command", json!({}))
+            .text("done");
+        let rt = build(p, store, rules.durable(durable.clone()));
+        let wait = resume(&rt, &agent(&log), "s").await;
+        // "Always" for an interrupted call runs it, and grants nothing more.
+        say(&durable, &token(wait), Say::Always).await;
+        let out = resume(&rt, &agent(&log), "s").await;
+        assert_eq!(out.into_suspended().unwrap().kind, "approval");
+        assert_eq!(*log.lock().unwrap(), ["exec_command"]);
+    }
+}
+
+#[tokio::test]
+async fn a_rule_added_while_a_call_waits_is_asked_about() {
+    let (log, store) = (Log::default(), mem());
+    let p = ScriptedProvider::new().call("read", json!({})).text("done");
+    let durable = Durable::from(MemoryStorage::new());
+    let rt = |rules: Hooks| {
+        let a = Actions::new().authorize(rules).durable(durable.clone());
+        build(p.clone(), store.clone(), a)
+    };
+    let out = prompt(&rt(because("team")), &agent(&log), "s").await;
+    say(&durable, &token(out), Say::Once).await;
+    // The same kind of approval, so it was once taken for the one given.
+    let rules = || because("team").and(because("compliance"));
+    let wait = resume(&rt(rules()), &agent(&log), "s").await;
+    let wait = wait.into_suspended().expect("nobody was asked that");
+    assert_eq!(wait.data["data"]["reason"], "team; compliance");
+    assert!(log.lock().unwrap().is_empty());
+    say(&durable, wait.data["token"].as_str().unwrap(), Say::Once).await;
+    let out = resume(&rt(rules()), &agent(&log), "s").await;
+    assert!(matches!(out, TurnOutcome::Replied(_)), "{out:?}");
+    assert_eq!(*log.lock().unwrap(), ["read"]);
 }

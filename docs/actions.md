@@ -112,6 +112,8 @@ fn production_needs_an_operator() -> Hooks {
 }
 ```
 
+Give a rule the same reason each time it asks the same thing. An answer kept [while the call waits](durable.md#answers) holds for the question that was shown, so a reason that changes, such as a count or a time, would be asked about again each time.
+
 When several rules ask as one question, it shows the first one's scope with every reason, and offers no grant to remember: "always" is kept for the first rule only, since its scope is what was shown.
 
 A tool asks about what it finds while it runs with `actions::authorize`:
@@ -131,7 +133,7 @@ When a paused turn resumes in the same process, it continues the batch: `Actions
 
 ## Journals
 
-`Journal` is what `Actions` consults: `lookup`, `start` and `record`, and `answer`, for a journal that also keeps answers given while a call waited: `Actions` asks only what has none. `MemoryJournal` keeps one batch per session in memory, which is enough to resume a paused batch in the same process. `manifatura-durable`'s `Durable` keeps calls in `Storage`, for a restart. Another journal checks itself against the contract with `manifatura_testing::JournalChecks` (the `actions` feature of `manifatura-testing`).
+`Journal` is what `Actions` consults: `lookup`, `start` and `record`, and two with defaults, for a journal that also keeps answers: `answer` gives the one it has to a question, so `Actions` asks only what has none, and `start_approved` says what a call was approved for as it starts. `MemoryJournal` keeps one batch per session in memory, which is enough to resume a paused batch in the same process. `manifatura-durable`'s `Durable` keeps calls in `Storage`, for a restart. Another journal checks itself against the contract with `manifatura_testing::JournalChecks` (the `actions` feature of `manifatura-testing`).
 
 ### A key for each call
 

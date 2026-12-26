@@ -85,9 +85,9 @@ impl Resume {
 /// - the approver ([`Actions::approver`]): a call whose rules ask suspends the turn with a wait
 ///   kept in [`Storage`], answered from any process ([`approvals`](Self::approvals)). Every
 ///   rule is heard again after an answer: one that refuses now still does, and one that asks
-///   for a kind not allowed yet waits for an answer of its own. Allowing a call that recovery
-///   suspended allows every kind. What was allowed holds for one start: a call run again after
-///   a crash is asked about again. A running tool can't wait, so what one asks is refused.
+///   something not allowed yet waits for an answer of its own. Allowing a call that recovery
+///   suspended covers what it was approved for when it started. What was allowed holds for one
+///   start: a call recovery runs again is asked about again. A running tool can't wait, so what one asks is refused.
 ///
 /// With [`Actions::journal`] alone, calls are kept here and someone else answers, such as a
 /// person at a prompt. What was answered here while the call waited still holds, and isn't
@@ -373,9 +373,10 @@ impl Journal for Durable {
                     kind: kind.clone(),
                     data,
                 };
-                let entry = CallEntry::new(call, waiting, self.code.clone(), entry.starts);
+                let mut waiting = CallEntry::new(call, waiting, self.code.clone(), entry.starts);
+                waiting.approved = entry.approved;
                 self.storage
-                    .record_call(&batch, &call.id, entry)
+                    .record_call(&batch, &call.id, waiting)
                     .await
                     .map_err(error)?;
                 Found::Started(Restart::Answer(Err(ToolFailure::Suspended {
@@ -400,9 +401,19 @@ impl Journal for Durable {
     }
 
     async fn start(&self, key: &CallKey, call: &ToolCall) -> Result<(), JournalError> {
+        self.start_approved(key, call, &[]).await
+    }
+
+    async fn start_approved(
+        &self,
+        key: &CallKey,
+        call: &ToolCall,
+        approved: &[Question],
+    ) -> Result<(), JournalError> {
         let batch = self.batch(key)?;
         let starts = self.starts(&batch, call).await? + 1;
-        let entry = CallEntry::new(call, CallRecord::Started, self.code.clone(), starts);
+        let mut entry = CallEntry::new(call, CallRecord::Started, self.code.clone(), starts);
+        entry.approved = approved.iter().map(Into::into).collect();
         self.storage
             .record_call(&batch, &call.id, entry)
             .await
@@ -503,23 +514,14 @@ impl Approver for Durable {
         };
         let starts = kept.as_ref().map_or(0, |e| e.starts);
         let mut entry = CallEntry::new(&call, waiting, self.code.clone(), starts);
-        // The kinds allowed since the call last started stay allowed, as they were answered.
-        if let Some(CallEntry {
-            record: CallRecord::Answered { decision, .. },
-            asked,
-            answers,
-            ..
-        }) = kept
-            && decision.allows()
-        {
-            entry.answers = answers;
-            entry
-                .answers
-                .resize(asked.len().saturating_sub(1), WaitDecision::Allow);
-            entry.answers.push(decision);
-            entry.asked = asked;
+        // What was allowed since the call last started stays allowed, as it was answered.
+        for (shown, answer) in kept.iter().flat_map(CallEntry::allowed) {
+            entry.asked.push(shown.kind.clone());
+            entry.shown.push(shown);
+            entry.answers.push(answer);
         }
         entry.asked.push(kind.clone());
+        entry.shown.push(question.into());
         match self.storage.record_call(&batch, id, entry).await {
             Ok(()) => Asked::Suspend {
                 kind,

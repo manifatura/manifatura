@@ -20,6 +20,10 @@ type Remember = Arc<dyn Fn(&Answer, &HookCx) + Send + Sync>;
 pub struct Question {
     /// Which approval it is. Questions of one kind about an action are asked as one; each kind
     /// needs its own answer.
+    ///
+    /// An answer kept while the call waited, or from before a crash, holds for the question it
+    /// was given to: the same kind, [`scope`](Request::scope) and [`reason`](Request::reason).
+    /// So a rule should give the same ones each time it asks the same thing.
     pub kind: String,
     /// What to show.
     pub request: Request,
@@ -158,6 +162,40 @@ fn nobody(action: &Action) -> Authorization {
     }
 }
 
+/// `questions`, those of one kind together.
+fn by_kind(questions: Vec<Question>) -> Vec<Vec<Question>> {
+    let mut groups: Vec<Vec<Question>> = Vec::new();
+    for q in questions {
+        match groups.iter_mut().find(|g| g[0].kind == q.kind) {
+            Some(g) => g.push(q),
+            None => groups.push(vec![q]),
+        }
+    }
+    groups
+}
+
+/// One question for each of `groups`. Asked together, they offer nothing to keep: what is
+/// shown is one rule's scope, and an answer must not grant more than was shown.
+fn merged(groups: &[Vec<Question>]) -> Vec<Question> {
+    let one = |g: &Vec<Question>| {
+        let mut q = g[0].clone();
+        if g.len() > 1 {
+            q.request.grants.clear();
+            q.request.places.clear();
+            let reasons = g.iter().filter_map(|q| q.request.reason.as_deref());
+            let reasons: Vec<&str> = reasons.collect();
+            q.request.reason = (!reasons.is_empty()).then(|| reasons.join("; "));
+        }
+        q
+    };
+    groups.iter().map(one).collect()
+}
+
+/// What is asked of a person when rules ask `questions`: one question of each kind.
+pub(crate) fn as_shown(questions: &[Question]) -> Vec<Question> {
+    merged(&by_kind(questions.to_vec()))
+}
+
 /// The answers `journal` has to `questions` about `action`, when it is a call.
 async fn kept(
     journal: &dyn Journal,
@@ -185,31 +223,8 @@ pub(crate) fn asking(approver: Option<Arc<dyn Approver>>, journal: Arc<dyn Journ
     Hooks::new().on(move |e: Asking, cx: HookCx| {
         let (approver, journal) = (approver.clone(), journal.clone());
         async move {
-            // One question per kind. Asked together, they offer nothing to keep: what is shown
-            // is one rule's scope, and an answer must not grant more than was shown.
-            let mut groups: Vec<Vec<Question>> = Vec::new();
-            for q in e.questions {
-                match groups.iter_mut().find(|g| g[0].kind == q.kind) {
-                    Some(g) => g.push(q),
-                    None => groups.push(vec![q]),
-                }
-            }
-            let shown: Vec<Question> = groups
-                .iter()
-                .map(|g| {
-                    let mut q = g[0].clone();
-                    if g.len() > 1 {
-                        q.request.grants.clear();
-                        q.request.places.clear();
-                        let reasons: Vec<&str> = g
-                            .iter()
-                            .filter_map(|q| q.request.reason.as_deref())
-                            .collect();
-                        q.request.reason = (!reasons.is_empty()).then(|| reasons.join("; "));
-                    }
-                    q
-                })
-                .collect();
+            let groups = by_kind(e.questions);
+            let shown = merged(&groups);
             // What was answered while the turn was suspended isn't asked again, whoever answers
             // now.
             let mut answers = match kept(journal.as_ref(), &e.action, &shown, &cx).await {
