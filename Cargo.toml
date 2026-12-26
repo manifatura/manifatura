@@ -30,9 +30,9 @@ categories = ["asynchronous", "development-tools"]
 
 [workspace.dependencies]
 manifatura = { version = "0.14.0", path = "crates/manifatura" }
-manifatura-actions = { version = "0.14.1", path = "crates/manifatura-actions" }
-manifatura-core = { version = "0.14.0", path = "crates/manifatura-core" }
-manifatura-durable = { version = "0.14.1", path = "crates/manifatura-durable" }
+manifatura-actions = { version = "0.14.2", path = "crates/manifatura-actions" }
+manifatura-core = { version = "0.14.1", path = "crates/manifatura-core" }
+manifatura-durable = { version = "0.14.2", path = "crates/manifatura-durable" }
 manifatura-auth = { version = "0.14.0", path = "crates/manifatura-auth" }
 manifatura-kit = { version = "0.14.0", path = "crates/manifatura-kit" }
 manifatura-mcp = { version = "0.14.0", path = "crates/manifatura-mcp" }

@@ -4,12 +4,13 @@ Changes to `manifatura-durable`. It follows [Semantic Versioning](https://semver
 
 Releases up to 0.13.0, when every crate was released together at one version, are in the repository's [CHANGELOG.md](https://github.com/manifatura/manifatura/blob/main/CHANGELOG.md).
 
-## Unreleased
+## 0.14.2
 
 - Fixed: allowing a call a crash interrupted no longer covers rules added since it started. It covers what the call was approved for then, live approvals included; anything else is asked about.
 - Fixed: an answer to a waiting call no longer covers a rule added while it waited that asks for the same kind of approval.
 - `CallEntry::shown` and `approved`, and `ShownQuestion`: what was asked, and what the call was approved for when it started. A `Storage` of your own must keep them, which `StorageChecks` checks. Data kept by 0.14.1 still reads; it doesn't say what was asked, so a call in flight then is asked about once more.
 - `Recovery::on_version_change(VersionChange::Recover)`: a call that finished under another `version` is decided as one cut short, instead of replayed. Replaying stays the default. Until now `version` had no effect with a `Recovery`.
+- Requires `manifatura-actions` 0.14.2 and `manifatura-core` 0.14.1.
 
 ## 0.14.1
 
