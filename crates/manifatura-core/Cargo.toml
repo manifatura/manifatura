@@ -1,7 +1,7 @@
 [package]
 name = "manifatura-core"
 description = "The core of manifatura: the agent loop, typed hooks, sessions as a tree, and the Provider, Env and Store traits."
-version = "0.14.0"
+version = "0.14.1"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

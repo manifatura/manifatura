@@ -4,7 +4,7 @@ Changes to `manifatura-core`. It follows [Semantic Versioning](https://semver.or
 
 Releases up to 0.13.0, when every crate was released together at one version, are in the repository's [CHANGELOG.md](https://github.com/manifatura/manifatura/blob/main/CHANGELOG.md).
 
-## Unreleased
+## 0.14.1
 
 - `ToolRunner::inner`, giving an `AnyRunner` (every runner is one), for a runner that wraps another, such as to trace it: `HookCx::runner` and `ToolCx::runner` find the one inside by its type. A wrapper of `Actions` that gives it no longer stops every turn.
 

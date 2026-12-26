@@ -69,6 +69,27 @@ cargo add tokio --features rt-multi-thread,macros
 
 manifatura needs Rust 1.91 or newer; `Local` runs commands on Linux and macOS. Each block is behind a feature, listed on [docs.rs](https://docs.rs/manifatura). [Getting started](docs/getting-started.md) builds a first agent, and [`examples`](examples) has more.
 
+## Crates
+
+`manifatura` re-exports the crates below, each behind a feature. Each has its own version and changelog.
+
+| Crate | Feature | What it does | Version |
+| --- | --- | --- | --- |
+| [`manifatura-core`](https://docs.rs/manifatura-core) | always | The agent loop, typed hooks, sessions as a tree, and the `Provider`, `Env` and `Store` traits | [![crates.io](https://img.shields.io/crates/v/manifatura-core.svg)](https://crates.io/crates/manifatura-core) |
+| [`manifatura-actions`](https://docs.rs/manifatura-actions) | `actions`, on by default | Rules, approvals and the call journal | [![crates.io](https://img.shields.io/crates/v/manifatura-actions.svg)](https://crates.io/crates/manifatura-actions) |
+| [`manifatura-kit`](https://docs.rs/manifatura-kit) | `kit`, on by default | Hook bundles: compaction, retries, step limits, subagents, a catalog of deferred tools | [![crates.io](https://img.shields.io/crates/v/manifatura-kit.svg)](https://crates.io/crates/manifatura-kit) |
+| [`manifatura-tools`](https://docs.rs/manifatura-tools) | `tools`, on by default | File tools, commands, `web_fetch` and the local environment | [![crates.io](https://img.shields.io/crates/v/manifatura-tools.svg)](https://crates.io/crates/manifatura-tools) |
+| [`manifatura-skills`](https://docs.rs/manifatura-skills) | `skills`, on by default | Agent Skills | [![crates.io](https://img.shields.io/crates/v/manifatura-skills.svg)](https://crates.io/crates/manifatura-skills) |
+| [`manifatura-store`](https://docs.rs/manifatura-store) | `store-jsonl`, on by default | Sessions in JSON lines files | [![crates.io](https://img.shields.io/crates/v/manifatura-store.svg)](https://crates.io/crates/manifatura-store) |
+| [`manifatura-providers`](https://docs.rs/manifatura-providers) | `providers-openai`, on by default; `providers-*` | OpenAI and compatible servers, Anthropic, Gemini and Vertex AI | [![crates.io](https://img.shields.io/crates/v/manifatura-providers.svg)](https://crates.io/crates/manifatura-providers) |
+| [`manifatura-policy`](https://docs.rs/manifatura-policy) | `policy` | Allow, ask and deny rules | [![crates.io](https://img.shields.io/crates/v/manifatura-policy.svg)](https://crates.io/crates/manifatura-policy) |
+| [`manifatura-durable`](https://docs.rs/manifatura-durable) | `durable` | Calls and approvals that survive a restart | [![crates.io](https://img.shields.io/crates/v/manifatura-durable.svg)](https://crates.io/crates/manifatura-durable) |
+| [`manifatura-sandbox`](https://docs.rs/manifatura-sandbox) | `sandbox` | Commands confined by Seatbelt or bubblewrap | [![crates.io](https://img.shields.io/crates/v/manifatura-sandbox.svg)](https://crates.io/crates/manifatura-sandbox) |
+| [`manifatura-snapshots`](https://docs.rs/manifatura-snapshots) | `snapshots` | The workspace's files as each turn found them, to restore | [![crates.io](https://img.shields.io/crates/v/manifatura-snapshots.svg)](https://crates.io/crates/manifatura-snapshots) |
+| [`manifatura-mcp`](https://docs.rs/manifatura-mcp) | `mcp` | Tools from MCP servers | [![crates.io](https://img.shields.io/crates/v/manifatura-mcp.svg)](https://crates.io/crates/manifatura-mcp) |
+| [`manifatura-auth`](https://docs.rs/manifatura-auth) | `auth` | Signing in to model vendors | [![crates.io](https://img.shields.io/crates/v/manifatura-auth.svg)](https://crates.io/crates/manifatura-auth) |
+| [`manifatura-testing`](https://docs.rs/manifatura-testing) | `testing` | A scripted provider, and checks for your own stores, envs and runners | [![crates.io](https://img.shields.io/crates/v/manifatura-testing.svg)](https://crates.io/crates/manifatura-testing) |
+
 ## Documentation
 
 - [Getting started](docs/getting-started.md), and [Philosophy](docs/philosophy.md): what the core is, and how to tell where a change belongs
