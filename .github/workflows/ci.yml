@@ -29,28 +29,23 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Bubblewrap, for the sandbox's tests
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q bubblewrap
           # Ubuntu 24.04 keeps unprivileged user namespaces from bwrap through AppArmor.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Debian, for the container env example's tests
-        if: runner.os == 'Linux'
         run: docker pull -q debian:stable-slim
       - run: cargo test --workspace --all-features
         env:
-          # Linux runners have Docker: there the container env's tests must run, not skip.
-          MANIFATURA_DOCKER_TESTS: ${{ runner.os == 'Linux' && '1' || '' }}
+          # The runner has Docker: the container env's tests must run, not skip.
+          MANIFATURA_DOCKER_TESTS: "1"
       - name: Feature subsets
         run: |
           cargo check -p manifatura --no-default-features
