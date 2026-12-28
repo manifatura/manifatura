@@ -297,6 +297,54 @@ async fn the_model_hears_of_a_background_exit_before_its_next_call() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_caller_can_keep_jobs_alive_through_verification() {
+    let exec = Exec::new();
+    let env = Local::new(std::env::temp_dir()).unwrap();
+    let workdir = env.temp_dir().to_path_buf();
+    let id = SessionId::new();
+    {
+        let provider = ScriptedProvider::new()
+            .call(
+                "exec_command",
+                json!({
+                    "cmd": "sleep 30 & echo $! > service.pid",
+                    "workdir": workdir,
+                    "yield_time_ms": 250,
+                }),
+            )
+            .text("Done");
+        let rt = Runtime::builder()
+            .provider(provider)
+            .env(env)
+            .model("m")
+            .build();
+        let agent = Agent::new("test").tools(exec.tools()).hooks(exec.hooks());
+        let session = rt.session(&agent, id.clone());
+        session.prompt("start").await.unwrap().wait().await.unwrap();
+    }
+
+    let jobs = exec.processes(&id);
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].background && jobs[0].exit.is_none());
+    let pid = std::fs::read_to_string(workdir.join("service.pid")).unwrap();
+    let verified = std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .status()
+        .unwrap();
+    assert!(verified.success(), "the caller still owns the job");
+
+    let mut events = exec.subscribe();
+    exec.kill_all(&id);
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(event, ExecEvent::Exited { session, id: 1, .. }
+        if session == id));
+    assert!(exec.processes(&id).is_empty());
+}
+
 #[test]
 fn escalation_adds_its_fields_only_when_on() {
     let props = |exec: &Exec| exec.tools()[0].spec().input_schema["properties"].clone();

@@ -289,6 +289,57 @@ PY"#;
     assert_ne!(code, 0, "{out}");
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_seatbelt_command_can_reach_a_background_service() {
+    let ws = Ws::new("background-net");
+    let env = ws.sandbox();
+    let out = env.temp_dir().join("server-out");
+    let script = r#"python3 - <<'PY' &
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+with open("port", "w") as f:
+    print(s.getsockname()[1], file=f)
+while True:
+    c, _ = s.accept()
+    with c:
+        c.sendall(b"ok")
+PY
+"#;
+    let mut process = env
+        .exec(ExecSpec {
+            argv: vec!["/bin/bash".into(), "-c".into(), script.into()],
+            stdout: out.clone(),
+            stderr: out,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !std::fs::read_to_string(ws.dir.join("port"))
+            .is_ok_and(|value| value.trim().parse::<u16>().is_ok())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("server did not start");
+    assert_eq!(process.wait().await.unwrap(), 0);
+    let client = r#"python3 -c 'import socket; print(socket.create_connection(("127.0.0.1", int(open("port").read())), timeout=2).recv(2).decode())'"#;
+    let (code, output) = run(&env, client, false).await;
+    assert_eq!((code, output.trim()), (0, "ok"), "{output}");
+    process.kill();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while run(&env, client, false).await.0 == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("server still reachable after stop");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn terminals_work_in_the_sandbox() {
     let ws = Ws::new("tty");
