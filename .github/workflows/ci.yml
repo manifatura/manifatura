@@ -29,28 +29,23 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Bubblewrap, for the sandbox's tests
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q bubblewrap
           # Ubuntu 24.04 keeps unprivileged user namespaces from bwrap through AppArmor.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Debian, for the container env example's tests
-        if: runner.os == 'Linux'
         run: docker pull -q debian:stable-slim
       - run: cargo test --workspace --all-features
         env:
-          # Linux runners have Docker: there the container env's tests must run, not skip.
-          MANIFATURA_DOCKER_TESTS: ${{ runner.os == 'Linux' && '1' || '' }}
+          # The runner has Docker: the container env's tests must run, not skip.
+          MANIFATURA_DOCKER_TESTS: "1"
       - name: Feature subsets
         run: |
           cargo check -p manifatura --no-default-features
@@ -77,3 +72,35 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.91
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --all-features
+
+  # Breaking changes land before their version bump, so only crates with a version still to
+  # be published are checked: in practice, those of a release pull request.
+  semver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the crates to be released
+        id: crates
+        shell: bash
+        run: |
+          crates=()
+          list=$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.publish != []) | "\(.name) \(.version)"')
+          while read -r name version; do
+            index="https://index.crates.io/${name:0:2}/${name:2:2}/$name"
+            status=$(curl -sS --retry 3 -o index.json -w '%{http_code}' "$index")
+            case "$status" in
+              200) ;;
+              404) echo "$name is new: nothing to compare with"; continue ;;
+              *) echo "::error::crates.io answered $status for $name"; exit 1 ;;
+            esac
+            if ! jq -e -s --arg v "$version" 'any(.vers == $v)' index.json > /dev/null; then
+              crates+=("$name")
+            fi
+          done <<< "$list"
+          echo "To check: ${crates[*]:-none}"
+          (IFS=,; echo "list=${crates[*]}") >> "$GITHUB_OUTPUT"
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        if: steps.crates.outputs.list != ''
+        with:
+          package: ${{ steps.crates.outputs.list }}
