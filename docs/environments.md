@@ -160,6 +160,12 @@ Dropping a `Process` stops the command and everything it started, as `kill` does
 
 For a non-terminal `Local` command, `wait_job` keeps the command tracked while children remain in the process group, even after the launcher exits. The job reports the launcher's exit code when the group is gone. A background child does not outlive the owning `Exec`. Programs that leave the process group are not tracked by this mechanism.
 
+An app that needs to check a running service after an agent turn can retain a clone of `Exec`.
+Wait for the turn, perform the check in the same environment, then call `Exec::kill_all` for
+the session while the async runtime is still running. The app must keep the service's
+environment alive through the check. This does not hand jobs off to another process when the
+app exits.
+
 The container cannot use the `docker exec` client for this. Killing the client stops the client: the command in the container keeps running. Docker gives no way to signal a process started by `docker exec`. So the wrapper records the process group's id, and `kill` signals the group from a second `docker exec`:
 
 ```sh
