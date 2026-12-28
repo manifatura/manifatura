@@ -496,7 +496,7 @@ impl Exec {
         tokio::spawn(async move {
             let code = loop {
                 tokio::select! {
-                    r = process.wait() => break r.unwrap_or(-1),
+                    r = process.wait_job() => break r.unwrap_or(-1),
                     c = control_rx.recv() => match c {
                         Some(Control::Interrupt) => process.interrupt(),
                         // Every handle is gone: the command is no longer wanted.

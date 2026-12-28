@@ -140,6 +140,12 @@ pub trait Process: Send {
     fn id(&self) -> Option<u32>;
     /// The exit code; a signal `n` is reported as `128 + n`.
     async fn wait(&mut self) -> io::Result<i32>;
+    /// Waits for the job, including children the environment still tracks after the
+    /// launcher exits. Returns the launcher's exit code. Like `wait`, it can be dropped
+    /// and started again. The default waits for the launcher alone.
+    async fn wait_job(&mut self) -> io::Result<i32> {
+        self.wait().await
+    }
     /// Kills the command and everything it started.
     fn kill(&mut self);
     /// Interrupts the command and everything it started, as Ctrl-C would (`SIGINT`). The

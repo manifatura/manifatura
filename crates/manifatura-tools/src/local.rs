@@ -236,8 +236,23 @@ impl Process for LocalProcess {
         Ok(status.code().unwrap_or(-1))
     }
 
+    async fn wait_job(&mut self) -> io::Result<i32> {
+        let code = self.wait().await?;
+        while let Some(pgid) = self.pgid {
+            // SAFETY: signal 0 checks for a process group without sending a signal.
+            if unsafe { libc::kill(-(pgid as i32), 0) } == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                self.pgid = None;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Ok(code)
+    }
+
     fn kill(&mut self) {
-        signal_group(self.pgid, libc::SIGKILL);
+        signal_group(self.pgid.take(), libc::SIGKILL);
         let _ = self.child.start_kill();
     }
 

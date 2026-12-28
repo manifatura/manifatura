@@ -63,6 +63,54 @@ async fn a_quick_command_returns_its_output_and_exit_code() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_background_child_stays_tracked_after_its_launcher_exits() {
+    let ws = Ws::new();
+    let pid_file = ws.env.temp_dir().join("background.pid");
+    let r = ws
+        .exec(json!({
+            "cmd": "sleep 30 & echo $! > background.pid",
+            "workdir": ws.env.temp_dir(),
+            "yield_time_ms": 250,
+        }))
+        .await;
+    assert!(r.contains("Process running with session ID 1\n"), "{r}");
+    let pid: u32 = std::fs::read_to_string(pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let r = ws
+        .exec(json!({"cmd": format!("kill -0 {pid} && echo alive")}))
+        .await;
+    assert_eq!(output(&r), "alive\n");
+    let jobs = ws.exec.processes(&ws.session);
+    assert_eq!((jobs.len(), jobs[0].id, jobs[0].exit), (1, 1, None));
+    let mut events = ws.exec.subscribe();
+    assert!(ws.exec.kill(&ws.session, 1));
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(event, ExecEvent::Exited { id: 1, .. }));
+    assert!(ws.exec.processes(&ws.session).is_empty());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&state.stdout);
+            if state.trim().is_empty() || state.trim_start().starts_with('Z') {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("background child was not stopped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_slow_command_keeps_running_and_is_polled_to_its_end() {
     let ws = Ws::new();
     let mut events = ws.exec.subscribe();
