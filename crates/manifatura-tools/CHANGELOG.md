@@ -4,9 +4,10 @@ Changes to `manifatura-tools`. It follows [Semantic Versioning](https://semver.o
 
 Releases up to 0.13.0, when every crate was released together at one version, are in the repository's [CHANGELOG.md](https://github.com/manifatura/manifatura/blob/main/CHANGELOG.md).
 
-## Unreleased
+## 0.14.1
 
 - Keep local non-terminal background children tracked and stoppable after their launcher exits.
+- Requires `manifatura-core` 0.14.2.
 
 ## 0.14.0
 

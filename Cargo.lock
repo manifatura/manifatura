@@ -1238,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "manifatura-core"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "manifatura-tools"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "async-trait",
  "globset",
