@@ -137,8 +137,12 @@ Use `tools::file_tools()` for the default set or `tools::by_name` to select indi
 | `grep` | A regular expression across files, respecting `.gitignore`. |
 | `glob` | Files by pattern, newest first, respecting `.gitignore`. |
 | `apply_patch` | Adds, updates, moves and deletes files with one patch in Codex format. |
+| `edit` | Replaces exact text in one file, in one or more places. Not in the default set. |
+| `write` | Creates a file or replaces all of it. Not in the default set. |
 
 `apply_patch` matches updates against the current file using the patch's context lines (exactly, then ignoring whitespace and typographic punctuation). It validates every hunk before writing any file. A context mismatch leaves all files unchanged.
+
+OpenAI's models are trained on that format. For others, offer `edit` and `write` instead: `tools::by_name(&["read", "grep", "glob", "edit", "write"])`. `edit` matches each `old_text` exactly, and it must occur once in the file; if one replacement fails, nothing is written. Offer a model one way to change files, not both.
 
 ```rust
 use manifatura::tools;

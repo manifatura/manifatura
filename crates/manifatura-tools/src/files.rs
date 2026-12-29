@@ -1,6 +1,8 @@
-//! `read` and file diagnostics shared with `apply_patch`.
+//! `read`, and what the tools that change files share: diagnostics and locks.
 
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use manifatura_core::{Env, FileKind, Stat, Tool, ToolCx, ToolError};
 use schemars::JsonSchema;
@@ -35,6 +37,30 @@ pub(crate) async fn stat_file(
         ))),
         s => Ok(s),
     }
+}
+
+/// The files being changed now, by any tool of any session.
+static LOCKS: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+/// Holds `paths` until the guards are dropped, so that two calls changing a file take turns.
+pub(crate) async fn lock(
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+    // In a fixed order, so that two calls cannot wait for each other.
+    let paths: BTreeSet<PathBuf> = paths.into_iter().collect();
+    let locks: Vec<_> = {
+        let mut all = LOCKS.lock().unwrap();
+        all.retain(|_, l| Arc::strong_count(l) > 1);
+        paths
+            .into_iter()
+            .map(|p| all.entry(p).or_default().clone())
+            .collect()
+    };
+    let mut guards = Vec::with_capacity(locks.len());
+    for l in locks {
+        guards.push(l.lock_owned().await);
+    }
+    guards
 }
 
 #[derive(Deserialize, JsonSchema)]
