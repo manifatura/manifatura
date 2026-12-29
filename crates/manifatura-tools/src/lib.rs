@@ -45,11 +45,11 @@ pub use script::ScriptTool;
 pub use search::{glob, grep};
 
 /// Names accepted by [`by_name`]: those of [`file_tools`] in its order, then [`edit`] and
-/// [`write`].
+/// [`write()`].
 pub const NAMES: &[&str] = &["read", "grep", "glob", "apply_patch", "edit", "write"];
 
 /// `read`, `grep`, `glob` and `apply_patch`. For models that do better with exact replacements
-/// than with a patch, offer [`edit`] and [`write`] in place of `apply_patch`.
+/// than with a patch, offer [`edit`] and [`write()`] in place of `apply_patch`.
 pub fn file_tools() -> Vec<Tool> {
     vec![read(), grep(), glob(), apply_patch()]
 }

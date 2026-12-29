@@ -30,7 +30,7 @@ struct Replacement {
 /// may not overlap another; if one fails, nothing is written. In a file with `\r\n` line
 /// endings, `\n` in the texts stands for them.
 ///
-/// With [`write`] it does what [`apply_patch`](crate::apply_patch) does, for models not trained
+/// With [`write()`] it does what [`apply_patch`](crate::apply_patch) does, for models not trained
 /// on that format. Offer a model one or the other.
 pub fn edit() -> Tool {
     Tool::new(
