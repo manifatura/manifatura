@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "manifatura-auth"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "base64 0.23.1",
  "google-cloud-auth",
@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "manifatura-mcp"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "manifatura-core",
  "reqwest",
@@ -1324,7 +1324,7 @@ dependencies = [
 
 [[package]]
 name = "manifatura-providers"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "futures-util",
  "manifatura-core",
@@ -1398,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "manifatura-tools"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "async-trait",
  "globset",
