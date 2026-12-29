@@ -1,4 +1,4 @@
-//! File tools (`read`, `grep`, `glob`, `apply_patch`), managed commands ([`exec`]) and, with
+//! File tools (`read`, `grep`, `glob`, `apply_patch`; `edit` and `write`), managed commands ([`exec`]) and, with
 //! the `fetch` feature, web pages (`fetch`).
 //! Each acts through the session's [`Env`], so
 //! the same tools run wherever the env points: locally, in a sandbox, or on a host that
@@ -15,6 +15,7 @@
 #![warn(missing_debug_implementations, missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod edit;
 pub mod exec;
 #[cfg(feature = "fetch")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fetch")))]
@@ -35,6 +36,7 @@ use std::path::{Path, PathBuf};
 
 use manifatura_core::{Env, Tool};
 
+pub use edit::{edit, write};
 pub use files::read;
 #[cfg(feature = "local")]
 pub use local::{Inherit, Local};
@@ -42,17 +44,20 @@ pub use patch::{GRAMMAR as PATCH_GRAMMAR, apply_patch};
 pub use script::ScriptTool;
 pub use search::{glob, grep};
 
-/// Names accepted by [`by_name`], in the order returned by [`file_tools`].
-pub const NAMES: &[&str] = &["read", "grep", "glob", "apply_patch"];
+/// Names accepted by [`by_name`]: those of [`file_tools`] in its order, then [`edit`] and
+/// [`write`].
+pub const NAMES: &[&str] = &["read", "grep", "glob", "apply_patch", "edit", "write"];
 
-/// `read`, `grep`, `glob` and `apply_patch`.
+/// `read`, `grep`, `glob` and `apply_patch`. For models that do better with exact replacements
+/// than with a patch, offer [`edit`] and [`write`] in place of `apply_patch`.
 pub fn file_tools() -> Vec<Tool> {
     vec![read(), grep(), glob(), apply_patch()]
 }
 
 /// The named file tools. For command tools, use [`exec::Exec::tools`].
 pub fn by_name<S: AsRef<str>>(names: &[S]) -> Result<Vec<Tool>, String> {
-    let tools = file_tools();
+    let mut tools = file_tools();
+    tools.extend([edit(), write()]);
     names
         .iter()
         .map(|n| {

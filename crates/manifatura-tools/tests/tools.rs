@@ -140,7 +140,8 @@ fn file_tools_offer_one_writer_and_no_shell() {
         ["read", "grep", "glob", "apply_patch"]
     );
     assert_eq!(by_name(&["read", "apply_patch"]).unwrap().len(), 2);
-    for name in ["edit", "bash", "exec_command", "write_stdin"] {
+    assert_eq!(by_name(NAMES).unwrap().len(), NAMES.len());
+    for name in ["bash", "exec_command", "write_stdin"] {
         assert!(by_name(&[name]).is_err());
     }
 }
@@ -264,6 +265,150 @@ async fn apply_patch_adds_updates_moves_and_deletes_or_changes_nothing() {
         )
         .await;
     assert!(r.is_error && r.output.contains("file not found: nope.rs"));
+}
+
+#[tokio::test]
+async fn edit_replaces_exact_text_or_changes_nothing() {
+    let ws = Ws::new("edit");
+    let edit = edit();
+    let before = "fn a() {\n    old();\n}\n\nfn b() {\n    old();\n}\n";
+    ws.file("src/a.rs", before);
+    let call = |edits: Value| ws.call(&edit, json!({"path": "src/a.rs", "edits": edits}));
+
+    // What cannot be placed is refused, and names the edit at fault.
+    for (edits, says) in [
+        (json!([]), "`edits` is empty"),
+        (
+            json!([{"old_text": "", "new_text": "x"}]),
+            "old_text is empty",
+        ),
+        (json!([{"old_text": "}", "new_text": "}"}]), "are the same"),
+        (
+            json!([{"old_text": "    old();", "new_text": "x"}]),
+            "occurs more than once in src/a.rs",
+        ),
+        (
+            json!([{"old_text": "fn a", "new_text": "fn c"}, {"old_text": "nope", "new_text": "x"}]),
+            "old_text of edit 2 was not found in src/a.rs",
+        ),
+        (
+            json!([{"old_text": "fn a() {", "new_text": "x"}, {"old_text": "a() {\n", "new_text": "y"}]),
+            "overlap",
+        ),
+    ] {
+        let r = call(edits).await;
+        assert!(
+            r.is_error && r.output.contains(says),
+            "{says}: {}",
+            r.output
+        );
+        assert_eq!(ws.text("src/a.rs"), before);
+    }
+
+    // Each is matched against the file as it was, in any order.
+    let r = call(json!([
+        {"old_text": "fn b() {\n    old();", "new_text": "fn b() {\n    a();"},
+        {"old_text": "fn a() {\n    old();\n", "new_text": "fn a() {\n"}
+    ]))
+    .await;
+    assert!(!r.is_error, "{}", r.output);
+    assert_eq!(r.output, "Edited src/a.rs in 2 places.");
+    assert_eq!(
+        ws.text("src/a.rs"),
+        "fn a() {\n}\n\nfn b() {\n    a();\n}\n"
+    );
+
+    // Text that overlaps itself is in two places.
+    ws.file("aaa.txt", "éaéaé");
+    let input = json!({"path": "aaa.txt", "edits": [{"old_text": "éaé", "new_text": "x"}]});
+    assert!(
+        ws.call(&edit, input)
+            .await
+            .output
+            .contains("more than once")
+    );
+
+    let input = json!({"path": "nope.rs", "edits": [{"old_text": "a", "new_text": "b"}]});
+    let r = ws.call(&edit, input).await;
+    assert!(
+        r.is_error
+            && r.output.contains("file not found: nope.rs")
+            && r.output.contains("use write")
+    );
+}
+
+#[tokio::test]
+async fn edit_keeps_the_files_line_endings() {
+    let ws = Ws::new("edit-crlf");
+    ws.file("a.txt", "one\r\ntwo\r\nthree");
+    let input = json!({"path": "a.txt", "edits": [{"old_text": "one\ntwo", "new_text": "1\n2"}]});
+    let r = ws.call(&edit(), input).await;
+    assert!(!r.is_error, "{}", r.output);
+    assert_eq!(ws.text("a.txt"), "1\r\n2\r\nthree");
+}
+
+#[tokio::test]
+async fn write_creates_or_replaces_a_whole_file() {
+    let ws = Ws::new("write");
+    let write = write();
+    let r = ws
+        .call(
+            &write,
+            json!({"path": "new/dir/a.txt", "content": "+ as is\n"}),
+        )
+        .await;
+    assert_eq!(r.output, "Created new/dir/a.txt (8 bytes).");
+    assert_eq!(ws.text("new/dir/a.txt"), "+ as is\n");
+    let r = ws
+        .call(&write, json!({"path": "new/dir/a.txt", "content": ""}))
+        .await;
+    assert_eq!(r.output, "Replaced new/dir/a.txt (0 bytes).");
+    assert_eq!(ws.text("new/dir/a.txt"), "");
+    let r = ws
+        .call(&write, json!({"path": "new/dir", "content": "x"}))
+        .await;
+    assert!(
+        r.is_error && r.output.contains("is a directory"),
+        "{}",
+        r.output
+    );
+}
+
+#[tokio::test]
+async fn calls_that_change_one_file_take_turns() {
+    let ws = Ws::new("edit-race");
+    let lines: String = (0..20).map(|n| format!("line {n};\n")).collect();
+    ws.file("a.txt", &lines);
+    // A tool per call, as sessions of their own would have.
+    let calls = (0..20).map(|n| {
+        let env = ws.env.clone();
+        tokio::spawn(async move {
+            let (old, new) = (format!("line {n};"), format!("done {n};"));
+            let cx = ToolCx::detached("c").with_env(env);
+            let (tool, input) = match n % 2 {
+                0 => (
+                    edit(),
+                    json!({"path": "a.txt", "edits": [{"old_text": old, "new_text": new}]}),
+                ),
+                _ => (
+                    apply_patch(),
+                    json!({"input": format!("*** Begin Patch\n*** Update File: a.txt\n@@\n-{old}\n+{new}\n*** End Patch")}),
+                ),
+            };
+            let r = tool.call(input, cx).await.unwrap();
+            assert!(!r.is_error, "{}", r.output);
+        })
+    });
+    for call in calls.collect::<Vec<_>>() {
+        call.await.unwrap();
+    }
+    assert_eq!(ws.text("a.txt"), lines.replace("line", "done"));
+}
+
+#[test]
+fn the_patch_description_holds_however_the_patch_is_sent() {
+    // Only some providers let a model write the text raw; for the rest it is a JSON field.
+    assert!(!apply_patch().spec().description.contains("JSON"));
 }
 
 #[tokio::test]

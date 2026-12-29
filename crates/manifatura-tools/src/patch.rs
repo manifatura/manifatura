@@ -5,11 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use manifatura_core::{Env, Grammar, Tool, ToolCx, ToolError};
 
-use crate::files::{display, not_found, stat_file};
+use crate::files::{display, lock, not_found, stat_file};
 
 /// The patch format as a Lark grammar, for providers that constrain the model's output.
 pub const GRAMMAR: &str = r#"start: begin_patch hunk+ end_patch
@@ -34,8 +33,7 @@ eof_line: "*** End of File" LF
 "#;
 
 const DESCRIPTION: &str = "\
-Edit files with a patch. This is a FREEFORM tool, so do not wrap the patch in JSON. The patch \
-is one envelope holding one or more file operations:
+Edit files with a patch: one envelope holding one or more file operations.
 
 *** Begin Patch
 *** Add File: <path>          (every following line starts with +: the new file's contents)
@@ -53,11 +51,9 @@ comes before it) and shows about 3 lines of unchanged context above and below th
 changes. Paths are relative to the workspace. Add File replaces a file that exists. The whole \
 patch is checked before any file changes: if one part fails, nothing is written.";
 
-type PathLocks = Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>;
-
-/// `apply_patch`: edits files with a patch in Codex's format (see [`GRAMMAR`]).
+/// `apply_patch`: edits files with a patch in Codex's format (see [`GRAMMAR`]). For models not
+/// trained on it, see [`edit`](crate::edit) and [`write`](crate::write).
 pub fn apply_patch() -> Tool {
-    let locks = Arc::new(PathLocks::default());
     Tool::new("apply_patch", DESCRIPTION)
         .guideline(
             "Change files with `apply_patch`: one patch can add, update, move and delete \
@@ -66,16 +62,13 @@ pub fn apply_patch() -> Tool {
         )
         .sequential()
         .grammar(Grammar::lark(GRAMMAR))
-        .run_text(move |text: String, cx: ToolCx| {
-            let locks = locks.clone();
-            async move { run(&text, &locks, cx.env().as_ref()).await }
-        })
+        .run_text(|text: String, cx: ToolCx| async move { run(&text, cx.env().as_ref()).await })
 }
 
-async fn run(text: &str, path_locks: &PathLocks, env: &dyn Env) -> Result<String, ToolError> {
+async fn run(text: &str, env: &dyn Env) -> Result<String, ToolError> {
     let hunks = parse(text).map_err(ToolError::msg)?;
 
-    // Every path the patch touches, locked in a fixed order.
+    // Every path the patch touches.
     let mut paths = BTreeSet::new();
     for h in &hunks {
         paths.insert(crate::resolve(env, h.path()));
@@ -86,17 +79,7 @@ async fn run(text: &str, path_locks: &PathLocks, env: &dyn Env) -> Result<String
             paths.insert(crate::resolve(env, to));
         }
     }
-    let locks: Vec<_> = {
-        let mut locks = path_locks.lock().unwrap();
-        paths
-            .into_iter()
-            .map(|p| locks.entry(p).or_default().clone())
-            .collect()
-    };
-    let mut guards = Vec::with_capacity(locks.len());
-    for l in &locks {
-        guards.push(l.lock().await);
-    }
+    let guards = lock(paths).await;
 
     // Work out every file's new contents first; nothing is written unless all of it applies.
     // `files` holds the contents as the patch leaves them (None: deleted), so a later hunk
