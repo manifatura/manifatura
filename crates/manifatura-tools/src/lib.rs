@@ -27,6 +27,8 @@ mod patch;
 mod pty;
 mod script;
 mod search;
+#[cfg(feature = "fetch")]
+mod tls;
 pub mod truncate;
 
 use std::path::{Path, PathBuf};

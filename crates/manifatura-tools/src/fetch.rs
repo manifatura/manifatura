@@ -176,17 +176,19 @@ impl Fetcher {
     fn client(&self) -> Result<reqwest::Client, ToolError> {
         self.client
             .get_or_init(|| {
-                let _ = rustls::crypto::ring::default_provider().install_default();
-                let mut builder = reqwest::Client::builder()
-                    .user_agent(&self.config.user_agent)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .no_proxy()
-                    .connect_timeout(self.config.limits.connect_timeout)
-                    .read_timeout(self.config.limits.read_timeout);
-                if self.config.private_hosts == PrivateHosts::Refuse {
-                    builder = builder.dns_resolver(Arc::new(PublicOnly));
-                }
-                builder.build().map_err(|e| e.to_string())
+                crate::tls::build(|| {
+                    let builder = reqwest::Client::builder()
+                        .user_agent(&self.config.user_agent)
+                        .redirect(reqwest::redirect::Policy::none())
+                        .no_proxy()
+                        .connect_timeout(self.config.limits.connect_timeout)
+                        .read_timeout(self.config.limits.read_timeout);
+                    match self.config.private_hosts {
+                        PrivateHosts::Refuse => builder.dns_resolver(Arc::new(PublicOnly)),
+                        _ => builder,
+                    }
+                })
+                .map_err(|e| e.to_string())
             })
             .clone()
             .map_err(|e| ToolError::msg(format!("cannot fetch: {e}")))

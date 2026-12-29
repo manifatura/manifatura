@@ -1234,6 +1234,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "url",
+ "webpki-root-certs",
 ]
 
 [[package]]
@@ -1302,6 +1303,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "webpki-root-certs",
 ]
 
 [[package]]
@@ -1332,6 +1334,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "webpki-root-certs",
 ]
 
 [[package]]
@@ -1416,6 +1419,7 @@ dependencies = [
  "strip-ansi-escapes",
  "tokio",
  "url",
+ "webpki-root-certs",
 ]
 
 [[package]]

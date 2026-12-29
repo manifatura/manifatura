@@ -51,16 +51,18 @@ impl Http {
 }
 
 fn build(connect: Option<Duration>, read: Option<Duration>) -> reqwest::Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut b = reqwest::Client::builder();
-    if let Some(d) = connect {
-        b = b.connect_timeout(d);
-    }
-    // Per read, so a long generation is fine and a stalled stream fails.
-    if let Some(d) = read {
-        b = b.read_timeout(d);
-    }
-    b.build().expect("HTTP client")
+    crate::tls::build(|| {
+        let mut b = reqwest::Client::builder();
+        if let Some(d) = connect {
+            b = b.connect_timeout(d);
+        }
+        // Per read, so a long generation is fine and a stalled stream fails.
+        if let Some(d) = read {
+            b = b.read_timeout(d);
+        }
+        b
+    })
+    .expect("HTTP client")
 }
 
 pub(crate) enum SendError {

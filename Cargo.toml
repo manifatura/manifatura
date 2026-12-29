@@ -54,6 +54,7 @@ serde_json = "1.0.154"
 serde_norway = "0.9.42"
 sha2 = "0.10"
 tokio = { version = "1.40", default-features = false }
+webpki-root-certs = "1.0.9"
 
 [profile.release]
 opt-level = "z"

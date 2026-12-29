@@ -4,6 +4,10 @@ Changes to `manifatura-tools`. It follows [Semantic Versioning](https://semver.o
 
 Releases up to 0.13.0, when every crate was released together at one version, are in the repository's [CHANGELOG.md](https://github.com/manifatura/manifatura/blob/main/CHANGELOG.md).
 
+## Unreleased
+
+- `web_fetch` works on a machine with no CA certificates: it trusts Mozilla's there, bundled.
+
 ## 0.14.2
 
 - `exec_command` returns soon after the command's shell exits, instead of waiting out `yield_time_ms`, when only what the shell started in the background is left (`server & sleep 1; check`). The result gives the session ID and the shell's exit code. A `write_stdin` poll does the same the first time.

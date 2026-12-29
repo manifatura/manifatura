@@ -4,6 +4,10 @@ Changes to `manifatura-mcp`. It follows [Semantic Versioning](https://semver.org
 
 Releases up to 0.13.0, when every crate was released together at one version, are in the repository's [CHANGELOG.md](https://github.com/manifatura/manifatura/blob/main/CHANGELOG.md).
 
+## Unreleased
+
+- Connecting to a server at a URL no longer panics on a machine with no CA certificates: it trusts Mozilla's there, bundled. Signing in to a server with OAuth still needs the system's.
+
 ## 0.14.0
 
 - Requires `manifatura-core` 0.14.0.
