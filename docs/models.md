@@ -52,11 +52,13 @@ Servers that speak Chat Completions differ in small ways. `compat::Compat` write
 |---|---|
 | `max_tokens` | `max_tokens` (default), or `max_completion_tokens`, which OpenAI's reasoning models require |
 | `effort` | `reasoning_effort` (default: `"reasoning_effort": "high"`), `object` (`"reasoning": {"effort": "high"}`), or `omit` |
-| `replay` | `none` (default), or `details`: the `reasoning_details` the server streamed go back unchanged on their assistant message, which OpenRouter needs to keep a model's reasoning across tool calls |
+| `replay` | `none` (default), or `details`: the `reasoning_details` the server streamed go back unchanged on their assistant message, which OpenRouter needs to keep a model's reasoning across tool calls; or `as_received`: those if the server streamed any, otherwise the reasoning text in the field it came in, `reasoning_content` or `reasoning` |
 | `cache` | `none` (default), `all`, or `{ for_models = ["anthropic/"] }`: `cache_control` markers on the system prompt and the latest message, for models that cache only with them |
 | `cache_ttl` | `"5m"` or `"1h"`: how long marked prompts stay cached; unset, the server's default |
 
 `OpenAi::new(key)` uses `Compat::openai()`, and `OpenAi::openrouter(key)` uses `Compat::openrouter()`: effort as an object, reasoning details sent back, and cache markers for `anthropic/` models.
+
+`OpenAi::compatible(url)` uses `Compat::default()`, which sends no reasoning back: after a tool call, a reasoning model sees what it did but not why. For a server that streams reasoning and takes it back, set `replay` to `as_received`.
 
 `Provider::models` on an `OpenAi` reads the server's `/models`. It takes what the listing says of each model: OpenRouter's name, context length, output limit, input modalities and reasoning levels (`none` is a level only where reasoning is not mandatory), vLLM's `max_model_len`, and llama.cpp's context size from its `/props`. A model named by its `.gguf` file is named by the file. What the server does not say stays unknown: no window or output limit (`None`), and reasoning levels `Unknown`. The listing is kept, and `model_info` answers from it.
 

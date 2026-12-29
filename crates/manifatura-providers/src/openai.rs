@@ -407,21 +407,9 @@ fn push_message(
                     _ => None,
                 })
                 .collect();
-            // The reasoning the server sent with this message, unchanged and in order.
-            let details: Vec<Value> = match replay {
-                ReasoningReplay::Details => m
-                    .content
-                    .iter()
-                    .filter_map(|c| match c {
-                        Content::Thinking {
-                            native: Some(n), ..
-                        } => n.data["reasoning_details"].as_array(),
-                        _ => None,
-                    })
-                    .flatten()
-                    .cloned()
-                    .collect(),
-                _ => Vec::new(),
+            let details = match replay {
+                ReasoningReplay::None => Vec::new(),
+                ReasoningReplay::Details | ReasoningReplay::AsReceived => sent_details(m),
             };
             if text.is_empty() && calls.is_empty() && details.is_empty() {
                 return Ok(());
@@ -432,6 +420,10 @@ fn push_message(
             }
             if !details.is_empty() {
                 v["reasoning_details"] = json!(details);
+            } else if replay == ReasoningReplay::AsReceived
+                && let Some((field, reasoning)) = sent_reasoning(m)
+            {
+                v[field] = json!(reasoning);
             }
             out.push(v);
         }
@@ -518,6 +510,43 @@ fn openai_media_part(media_type: &str, source: &MediaSource) -> Result<Value, Pr
     ))
 }
 
+/// The fields servers stream reasoning text in: the first with text in a chunk is the one read,
+/// as some servers fill both with the same text.
+const REASONING_FIELDS: [&str; 2] = ["reasoning_content", "reasoning"];
+
+/// The `reasoning_details` the server sent with this message, unchanged and in order.
+fn sent_details(m: &Message) -> Vec<Value> {
+    m.content
+        .iter()
+        .filter_map(|c| match c {
+            Content::Thinking {
+                native: Some(n), ..
+            } => n.data["reasoning_details"].as_array(),
+            _ => None,
+        })
+        .flatten()
+        .cloned()
+        .collect()
+}
+
+/// The reasoning text the server sent with this message, and the field it came in.
+fn sent_reasoning(m: &Message) -> Option<(&'static str, String)> {
+    let mut sent = m.content.iter().filter_map(|c| match c {
+        Content::Thinking {
+            text,
+            native: Some(n),
+        } if !text.is_empty() => {
+            let name = n.data["reasoning_field"].as_str()?;
+            let field = REASONING_FIELDS.into_iter().find(|f| *f == name)?;
+            Some((field, text.as_str()))
+        }
+        _ => None,
+    });
+    let (field, first) = sent.next()?;
+    let text = sent.fold(first.to_owned(), |all, (_, t)| all + "\n" + t);
+    Some((field, text))
+}
+
 /// Folds a streamed `reasoning_details` item into those so far: a piece of an item already
 /// started (same `index`) extends its text, the rest are new items.
 fn merge_detail(details: &mut Vec<Value>, item: &Value) {
@@ -587,6 +616,8 @@ impl OpenAi {
         let mut acc = Acc::default();
         let mut tools: HashMap<u64, usize> = HashMap::new();
         let mut details: Vec<Value> = Vec::new();
+        // The field the server streams its reasoning text in.
+        let mut field = None;
         let mut failure = None;
         let mut done = false;
         let end = sse::read(resp, &abort, &tx, |e, deltas| {
@@ -635,7 +666,11 @@ impl OpenAi {
             }
             let c = &v["choices"][0];
             let d = &c["delta"];
-            let plain = d["reasoning_content"].as_str().or(d["reasoning"].as_str());
+            let plain = REASONING_FIELDS.into_iter().find_map(|f| {
+                let text = d[f].as_str().filter(|t| !t.is_empty())?;
+                field.get_or_insert(f);
+                Some(text)
+            });
             let mut reasoning = plain.unwrap_or_default().to_string();
             if let Some(items) = d["reasoning_details"].as_array() {
                 for item in items {
@@ -698,7 +733,7 @@ impl OpenAi {
         })
         .await;
         // Reasoning the server needs back rides on the reply's first reasoning block.
-        if self.compat.replay == ReasoningReplay::Details && !details.is_empty() {
+        if self.compat.replay != ReasoningReplay::None && !details.is_empty() {
             let state = Some(json!({ "reasoning_details": details }));
             match acc
                 .blocks
@@ -713,6 +748,15 @@ impl OpenAi {
                         native: state,
                     },
                 ),
+            }
+        } else if self.compat.replay == ReasoningReplay::AsReceived
+            && let Some(field) = field
+        {
+            // The block has the text already: its state is only where the text goes back.
+            for b in &mut acc.blocks {
+                if let Block::Thinking { native, .. } = b {
+                    *native = Some(json!({ "reasoning_field": field }));
+                }
             }
         }
         // Some local servers report `stop` even when they emitted tool calls.

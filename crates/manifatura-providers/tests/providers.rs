@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
 use manifatura_core::*;
+use manifatura_providers::compat::{Compat, ReasoningReplay};
 use manifatura_providers::{Api, ModelOverride, Models, OpenAi, ProviderConfig};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -945,6 +946,85 @@ fn json_body(v: Value) -> Canned {
         headers: vec![("content-type", "application/json".into())],
         chunks: vec![v.to_string()],
     }
+}
+
+/// The assistant message a server gets back after streaming `deltas`, with `compat`.
+async fn sent_back(deltas: &[Value], compat: Compat) -> (Message, Value) {
+    let d = |v: Value| format!("data: {v}\n\n");
+    let mut reply: Vec<String> = deltas
+        .iter()
+        .map(|delta| d(json!({ "choices": [{ "delta": delta }] })))
+        .collect();
+    reply.push(d(
+        json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+    ));
+    reply.push("data: [DONE]\n\n".into());
+    let (mock, url) = Mock::start(vec![sse(reply.clone()), sse(reply)]).await;
+    let server = OpenAi::compatible(url).compat(compat);
+    let first = ModelRequest::new("m", vec![Message::user("hi")]);
+    let (_, reply) = collect(&server, first).await;
+    let message = reply.message;
+    let next = vec![Message::user("hi"), message.clone(), Message::user("more")];
+    collect(&server, ModelRequest::new("m", next)).await;
+    let body = mock.requests()[1].1.clone();
+    (message, body["messages"][1].clone())
+}
+
+#[tokio::test]
+async fn reasoning_goes_back_as_it_was_received() {
+    let as_received = || Compat::default().replay(ReasoningReplay::AsReceived);
+    let call = json!({ "tool_calls": [{ "index": 0, "id": "c", "type": "function",
+        "function": { "name": "ls", "arguments": "{}" } }] });
+    for field in ["reasoning_content", "reasoning"] {
+        let deltas = [
+            json!({ field: "Let " }),
+            json!({ field: "me look" }),
+            call.clone(),
+        ];
+        let (_, sent) = sent_back(&deltas, as_received()).await;
+        assert_eq!(sent[field], "Let me look");
+        assert_eq!(sent["tool_calls"][0]["id"], "c");
+        assert_eq!(sent.as_object().unwrap().len(), 4, "{sent}");
+
+        let (_, sent) = sent_back(&deltas, Compat::default()).await;
+        assert!(sent.get(field).is_none(), "{sent}");
+    }
+
+    // Structured details go back in place of the text.
+    let details = json!([{ "type": "reasoning.text", "text": "hm", "index": 0 }]);
+    let deltas = [
+        json!({ "reasoning": "hm", "reasoning_details": details }),
+        call.clone(),
+    ];
+    let (_, sent) = sent_back(&deltas, as_received()).await;
+    assert_eq!(sent["reasoning_details"], details);
+    assert!(sent.get("reasoning").is_none(), "{sent}");
+
+    // An empty field beside the one with the text doesn't hide it.
+    let deltas = [
+        json!({ "reasoning_content": "", "reasoning": "hm" }),
+        call.clone(),
+    ];
+    let (message, sent) = sent_back(&deltas, as_received()).await;
+    assert!(matches!(&message.content[0], Content::Thinking { text, .. } if text == "hm"));
+    assert_eq!(sent["reasoning"], "hm");
+
+    // Reasoning around text is one field on one message.
+    let deltas = [
+        json!({ "reasoning": "one" }),
+        json!({ "content": "text" }),
+        json!({ "reasoning": "two" }),
+        call,
+    ];
+    let (_, sent) = sent_back(&deltas, as_received()).await;
+    assert_eq!(
+        (&sent["reasoning"], &sent["content"]),
+        (&json!("one\ntwo"), &json!("text"))
+    );
+
+    // No reasoning, nothing extra.
+    let (_, sent) = sent_back(&[json!({ "content": "hello" })], as_received()).await;
+    assert_eq!(sent, json!({ "role": "assistant", "content": "hello" }));
 }
 
 #[tokio::test]
