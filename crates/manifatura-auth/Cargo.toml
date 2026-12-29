@@ -22,6 +22,7 @@ manifatura-providers = { workspace = true, features = ["responses"] }
 reqwest.workspace = true
 ring = "0.17.14"
 rustls.workspace = true
+webpki-root-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "net", "io-util"] }

@@ -55,6 +55,7 @@ pub use rmcp;
 #[cfg(feature = "oauth")]
 #[cfg_attr(docsrs, doc(cfg(feature = "oauth")))]
 pub mod oauth;
+mod tls;
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const STDERR_LINES: usize = 20;
@@ -242,7 +243,8 @@ fn client_config() -> ClientConfig {
     )
 }
 
-/// Installs rustls' crypto provider, which every HTTP client here needs, rmcp's own included.
+/// Installs rustls' crypto provider, which the HTTP client rmcp signs in with needs.
+#[cfg(feature = "oauth")]
 pub(crate) fn install_tls() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -251,10 +253,7 @@ fn http_client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            install_tls();
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                .build()
+            tls::build(|| reqwest::Client::builder().connect_timeout(Duration::from_secs(15)))
                 .expect("HTTP client")
         })
         .clone()

@@ -18,7 +18,7 @@ local = ["dep:libc", "tokio/fs", "tokio/process", "tokio/io-util"]
 # `pty`: commands in a terminal for `Local` (`ExecSpec::tty`).
 pty = ["local", "dep:portable-pty", "tokio/rt"]
 # `fetch`: `web_fetch`, a web page as Markdown (`fetch::WebFetch`).
-fetch = ["dep:manifatura-actions", "dep:reqwest", "dep:rustls", "dep:htmd", "dep:url", "tokio/net"]
+fetch = ["dep:manifatura-actions", "dep:reqwest", "dep:rustls", "dep:webpki-root-certs", "dep:htmd", "dep:url", "tokio/net"]
 
 [dependencies]
 async-trait.workspace = true
@@ -38,6 +38,7 @@ serde_json.workspace = true
 strip-ansi-escapes = "0.2.1"
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 url = { version = "2", optional = true }
+webpki-root-certs = { workspace = true, optional = true }
 
 [dev-dependencies]
 manifatura-testing.workspace = true

@@ -31,6 +31,7 @@ pub mod responses;
 #[cfg(any(feature = "openai", feature = "responses", feature = "anthropic"))]
 mod schema;
 mod sse;
+mod tls;
 #[cfg(feature = "vertex")]
 pub mod vertex;
 #[cfg(feature = "gemini")]
