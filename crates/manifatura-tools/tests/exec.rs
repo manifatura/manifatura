@@ -111,6 +111,66 @@ async fn a_background_child_stays_tracked_after_its_launcher_exits() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_call_returns_once_only_background_children_are_left() {
+    let ws = Ws::new();
+    let began = std::time::Instant::now();
+    let r = ws
+        .exec(json!({
+            "cmd": "sleep 30 & echo started; exit 3",
+            "yield_time_ms": 20000,
+        }))
+        .await;
+    assert!(began.elapsed() < Duration::from_secs(10), "{r}");
+    assert!(r.contains("Process running with session ID 1\n"), "{r}");
+    assert!(r.contains("The shell exited with code 3;"), "{r}");
+    assert_eq!(output(&r), "started\n");
+    assert_eq!(ws.exec.processes(&ws.session)[0].exit, None);
+    let r = ws.stdin(json!({"session_id": 1, "chars": "\u{3}"})).await;
+    assert!(!r.is_error, "{}", r.output);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_children_that_end_at_once_end_the_command() {
+    let ws = Ws::new();
+    let r = ws
+        .exec(json!({"cmd": "(sleep 0.1; echo late) & exit 3"}))
+        .await;
+    assert!(r.contains("Process exited with code 3\n"), "{r}");
+    assert_eq!(output(&r), "late\n");
+    assert!(ws.exec.processes(&ws.session).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_poll_returns_when_the_shell_exits_then_waits_for_the_rest() {
+    let ws = Ws::new();
+    let r = ws
+        .exec(json!({
+            "cmd": "(sleep 4; echo late) & sleep 1; echo ready",
+            "yield_time_ms": 250,
+        }))
+        .await;
+    assert!(!r.contains("The shell exited"), "{r}");
+    let r = ws
+        .stdin(json!({"session_id": 1, "yield_time_ms": 20000}))
+        .await;
+    assert!(
+        r.output.contains("The shell exited with code 0;"),
+        "{}",
+        r.output
+    );
+    assert_eq!(output(&r.output), "ready\n");
+    let r = ws
+        .stdin(json!({"session_id": 1, "yield_time_ms": 20000}))
+        .await;
+    assert!(
+        r.output.contains("Process exited with code 0\n"),
+        "{}",
+        r.output
+    );
+    assert_eq!(output(&r.output), "late\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_slow_command_keeps_running_and_is_polled_to_its_end() {
     let ws = Ws::new();
     let mut events = ws.exec.subscribe();
