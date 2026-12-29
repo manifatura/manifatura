@@ -4,7 +4,7 @@ Changes to `manifatura-tools`. It follows [Semantic Versioning](https://semver.o
 
 Releases up to 0.13.0, when every crate was released together at one version, are in the repository's [CHANGELOG.md](https://github.com/manifatura/manifatura/blob/main/CHANGELOG.md).
 
-## Unreleased
+## 0.14.4
 
 - Added `edit` and `write`: exact replacements in a file, and a whole file at once, for models that were not trained on `apply_patch`'s format. `by_name` accepts them; `file_tools()` is unchanged.
 - `apply_patch`'s description no longer says not to wrap the patch in JSON, which was wrong with every provider but OpenAI's Responses API.
