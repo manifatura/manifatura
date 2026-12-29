@@ -154,7 +154,7 @@ docker exec --interactive --env TMPDIR=… --env NAME=value <id> sh -c '<wrapper
 
 Dropping a `Process` stops the command and everything it started, as `kill` does, so a tool whose work is abandoned (an abort past `abort_grace`, a runtime shutting down) leaves nothing running.
 
-`exec_command` waits with `Process::wait_job`, which defaults to `Process::wait`. When the last command handle is removed, it calls `kill` and waits for the launcher with `Process::wait`. Both waits must be safe to cancel and restart. `kill` and `interrupt` are not `async`: they start the stop and return.
+`exec_command` waits for the launcher with `Process::wait`, then for the job with `Process::wait_job`, which defaults to `Process::wait`: once `wait` has returned, waiting again must give the same exit code. When the last command handle is removed, it calls `kill` and waits for the launcher with `Process::wait`. Both waits must be safe to cancel and restart. `kill` and `interrupt` are not `async`: they start the stop and return.
 
 "Everything it started" matters. `bash -c 'npm run dev'` starts a shell, npm and a node server; killing only the shell leaves the server running. `Local` starts each command as a process group and signals the group.
 

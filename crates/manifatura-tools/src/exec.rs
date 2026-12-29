@@ -48,6 +48,9 @@ const DEFAULT_WRITE_YIELD_MS: u64 = 250;
 const MIN_POLL_MS: u64 = 5_000;
 const MAX_POLL_MS: u64 = 300_000;
 const DEFAULT_MAX_TOKENS: usize = 10_000;
+/// How long a call stays once a command's shell has exited, for what the shell started to end
+/// too or to say how its start went.
+const SETTLE: Duration = Duration::from_millis(250);
 /// Bytes per token, for output budgets.
 const BYTES_PER_TOKEN: usize = 4;
 /// The most recently used commands are never dropped to make room.
@@ -161,6 +164,8 @@ struct Proc {
     started: SystemTime,
     env: Arc<dyn Env>,
     output: PathBuf,
+    /// The exit code of its shell, which can exit before what it started in the background.
+    shell_exit: watch::Receiver<Option<i32>>,
     exit: watch::Receiver<Option<i32>>,
     control: mpsc::UnboundedSender<Control>,
     last_used: Mutex<Instant>,
@@ -171,6 +176,8 @@ struct ProcState {
     /// How much of the output the model has seen.
     offset: u64,
     input: Option<Box<dyn ProcessInput>>,
+    /// The model has been told the command's shell exited, leaving something running.
+    shell_exit_reported: bool,
     /// The model has been told the command exited.
     exit_reported: bool,
 }
@@ -198,19 +205,29 @@ impl Proc {
         *self.last_used.lock().unwrap() = Instant::now();
     }
 
-    /// Waits up to `wait` for the command to exit, or for `stop`.
+    /// Waits up to `wait` for the command to exit, or for `stop`. It also returns soon after the
+    /// command's shell exits, unless the model already knows that it did: what is left then
+    /// runs in the background, and may never end.
     async fn wait_exit(
         &self,
         wait: Duration,
         stop: impl std::future::Future<Output = ()>,
     ) -> Option<i32> {
-        let mut rx = self.exit.clone();
-        tokio::select! {
-            r = tokio::time::timeout(wait, rx.wait_for(Option::is_some)) => {
-                r.ok().and_then(|r| r.ok().and_then(|c| *c))
+        let told = self.state.lock().await.shell_exit_reported;
+        let (mut shell_exit, mut exit) = (self.shell_exit.clone(), self.exit.clone());
+        let ended = async {
+            if told {
+                let _ = exit.wait_for(Option::is_some).await;
+            } else {
+                let _ = shell_exit.wait_for(Option::is_some).await;
+                let _ = tokio::time::timeout(SETTLE, exit.wait_for(Option::is_some)).await;
             }
-            _ = stop => self.exit_code(),
+        };
+        tokio::select! {
+            _ = tokio::time::timeout(wait, ended) => {}
+            _ = stop => {}
         }
+        self.exit_code()
     }
 }
 
@@ -488,15 +505,29 @@ impl Exec {
         let input = process.take_input();
 
         let id = self.reserve(&session);
+        let (shell_exit_tx, shell_exit_rx) = watch::channel(None);
         let (exit_tx, exit_rx) = watch::channel(None);
         let (control, mut control_rx) = mpsc::unbounded_channel();
         let inner = Arc::downgrade(&self.0);
         let events = self.0.events.clone();
         let (exit_env, exit_file, exit_session) = (env.clone(), job.join("exit"), session.clone());
         tokio::spawn(async move {
+            let mut shell_exited = false;
             let code = loop {
                 tokio::select! {
-                    r = process.wait_job() => break r.unwrap_or(-1),
+                    r = async {
+                        if shell_exited {
+                            process.wait_job().await
+                        } else {
+                            process.wait().await
+                        }
+                    } => match r {
+                        Ok(code) if !shell_exited => {
+                            shell_exited = true;
+                            let _ = shell_exit_tx.send(Some(code));
+                        }
+                        r => break r.unwrap_or(-1),
+                    },
                     c = control_rx.recv() => match c {
                         Some(Control::Interrupt) => process.interrupt(),
                         // Every handle is gone: the command is no longer wanted.
@@ -534,12 +565,14 @@ impl Exec {
             started: SystemTime::now(),
             env,
             output,
+            shell_exit: shell_exit_rx,
             exit: exit_rx,
             control,
             last_used: Mutex::new(Instant::now()),
             state: tokio::sync::Mutex::new(ProcState {
                 offset: 0,
                 input,
+                shell_exit_reported: false,
                 exit_reported: false,
             }),
         });
@@ -639,12 +672,15 @@ impl Exec {
         max_tokens: Option<usize>,
     ) -> Result<String, ToolError> {
         let budget = max_tokens.unwrap_or(DEFAULT_MAX_TOKENS).max(100) * BYTES_PER_TOKEN;
+        let shell_exit = *proc.shell_exit.borrow();
         let (text, original) = {
             let mut st = proc.state.lock().await;
             if exit.is_some() {
                 st.exit_reported = true;
             }
-            read_new(&*proc.env, &proc.output, &mut st.offset, budget, proc.tty).await?
+            let new = read_new(&*proc.env, &proc.output, &mut st.offset, budget, proc.tty).await?;
+            st.shell_exit_reported |= shell_exit.is_some();
+            new
         };
         let mut out = format!(
             "Chunk ID: {}\nWall time: {:.4} seconds\n",
@@ -659,6 +695,12 @@ impl Exec {
             None => {
                 self.backgrounded(proc);
                 out.push_str(&format!("Process running with session ID {}\n", proc.id));
+                if let Some(code) = shell_exit {
+                    out.push_str(&format!(
+                        "The shell exited with code {code}; what it started in the background \
+                         is still running\n"
+                    ));
+                }
             }
         }
         if let Some(tokens) = original {

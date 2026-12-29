@@ -220,7 +220,7 @@ let agent = Agent::new("You are a coding agent.")
 
 | Tool | What it does |
 | --- | --- |
-| `exec_command` | Runs `cmd` (with `workdir`, and `tty: true` for a terminal) and returns its output when it exits, or after `yield_time_ms` (10 s by default) with a session ID, leaving it running. |
+| `exec_command` | Runs `cmd` (with `workdir`, and `tty: true` for a terminal) and returns its output when it exits, or after `yield_time_ms` (10 s by default) with a session ID, leaving it running. When its shell exits and only what it started in the background is left (`server &`), it returns then, with the shell's exit code and a session ID. |
 | `write_stdin` | Types `chars` into a session's terminal, or with empty `chars` waits for more output (at least 5 s, until it exits); `"\u0003"` interrupts it. Returns only the output the model has not seen. |
 
 Each result says how long the call took, whether the command exited (with its code) or still runs (with its session ID), and the output, stdout and stderr together. Output past `max_output_tokens` (10,000 by default) keeps its beginning and end. Commands get `NO_COLOR=1`, `PAGER=cat` and `GIT_PAGER=cat` (and `TERM=dumb` outside a terminal), so nothing waits for a pager.
