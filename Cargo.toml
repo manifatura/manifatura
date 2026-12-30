@@ -37,7 +37,7 @@ manifatura-auth = { version = "0.14.1", path = "crates/manifatura-auth" }
 manifatura-kit = { version = "0.14.0", path = "crates/manifatura-kit" }
 manifatura-mcp = { version = "0.14.1", path = "crates/manifatura-mcp" }
 manifatura-policy = { version = "0.14.0", path = "crates/manifatura-policy" }
-manifatura-providers = { version = "0.14.1", path = "crates/manifatura-providers", default-features = false }
+manifatura-providers = { version = "0.14.2", path = "crates/manifatura-providers", default-features = false }
 manifatura-sandbox = { version = "0.14.0", path = "crates/manifatura-sandbox" }
 manifatura-skills = { version = "0.14.0", path = "crates/manifatura-skills" }
 manifatura-snapshots = { version = "0.14.0", path = "crates/manifatura-snapshots" }

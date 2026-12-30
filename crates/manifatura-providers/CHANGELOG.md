@@ -4,7 +4,7 @@ Changes to `manifatura-providers`. It follows [Semantic Versioning](https://semv
 
 Releases up to 0.13.0, when every crate was released together at one version, are in the repository's [CHANGELOG.md](https://github.com/manifatura/manifatura/blob/main/CHANGELOG.md).
 
-## Unreleased
+## 0.14.2
 
 - `ReasoningReplay::AsReceived` (`replay = "as_received"` in a config): sends a model's reasoning back to an OpenAI-compatible server the way it came, as `reasoning_details` or in `reasoning_content` or `reasoning`, so the model keeps it across tool calls. The default is still to send none.
 - Reasoning a server streams in `reasoning` is no longer lost when it also sends an empty `reasoning_content`.
