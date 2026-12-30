@@ -148,4 +148,8 @@ pub enum ReasoningReplay {
     /// message that came with them, as OpenRouter needs to keep a model's reasoning across tool
     /// calls.
     Details,
+    /// Whatever the server streamed, the way it came: its `reasoning_details` if it sent any,
+    /// otherwise the reasoning text in the field that carried it, `reasoning_content` or
+    /// `reasoning`. A server that sends no reasoning gets none back.
+    AsReceived,
 }
