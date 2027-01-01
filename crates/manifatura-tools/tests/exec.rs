@@ -405,6 +405,82 @@ async fn the_caller_can_keep_jobs_alive_through_verification() {
     assert!(exec.processes(&id).is_empty());
 }
 
+/// Whether `pid` runs: a zombie doesn't.
+fn runs(pid: u32) -> bool {
+    let state = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&state.stdout);
+    !state.trim().is_empty() && !state.trim_start().starts_with('Z')
+}
+
+async fn stops(pid: u32) -> bool {
+    for _ in 0..200 {
+        if !runs(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
+
+/// The pid `cmd` writes to `name` in the scratch directory.
+fn pid_in(ws: &Ws, name: &str) -> u32 {
+    let text = std::fs::read_to_string(ws.env.temp_dir().join(name)).unwrap();
+    text.trim().parse().unwrap()
+}
+
+#[test]
+fn a_released_job_outlives_its_exec_and_the_async_runtime() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (released, kept, group) = rt.block_on(async {
+        let ws = Ws::new();
+        let dir = ws.env.temp_dir().to_owned();
+        for name in ["released", "kept"] {
+            let cmd = format!("sleep 30 & echo $! > {name}");
+            ws.exec(json!({"cmd": cmd, "workdir": dir})).await;
+        }
+        let group = ws.exec.processes(&ws.session)[0].pid.unwrap();
+        let mut events = ws.exec.subscribe();
+        assert!(ws.exec.release(&ws.session, 1).await);
+        let event = events.recv().await.unwrap();
+        assert!(matches!(event, ExecEvent::Released { id: 1, .. }));
+
+        let left = ws.exec.processes(&ws.session);
+        assert_eq!((left.len(), left[0].id), (1, 2), "no longer tracked");
+        assert!(!ws.exec.release(&ws.session, 1).await, "released once");
+        (pid_in(&ws, "released"), pid_in(&ws, "kept"), group)
+    });
+    drop(rt);
+
+    let wait = tokio::runtime::Runtime::new().unwrap();
+    assert!(wait.block_on(stops(kept)), "one not released still stops");
+    assert!(runs(released));
+    let killed = std::process::Command::new("kill")
+        .args(["--", &format!("-{group}")])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    assert!(wait.block_on(stops(released)), "its pid names its group");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_whose_shell_still_runs_is_not_released() {
+    let ws = Ws::new();
+    ws.exec(json!({
+        "cmd": "echo $$ > shell; sleep 30; echo done",
+        "workdir": ws.env.temp_dir(),
+        "yield_time_ms": 500,
+    }))
+    .await;
+    assert!(!ws.exec.release(&ws.session, 1).await);
+    assert_eq!(ws.exec.processes(&ws.session).len(), 1, "still tracked");
+    let pid = pid_in(&ws, "shell");
+    drop(ws);
+    assert!(stops(pid).await);
+}
+
 #[test]
 fn escalation_adds_its_fields_only_when_on() {
     let props = |exec: &Exec| exec.tools()[0].spec().input_schema["properties"].clone();

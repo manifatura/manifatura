@@ -150,7 +150,7 @@ docker exec --interactive --env TMPDIR=… --env NAME=value <id> sh -c '<wrapper
 
 - When a turn is aborted (`turn.abort()`, or the turn's `Abort` from elsewhere) while `exec_command` waits on a command, the command is killed and the tool returns "aborted; the command was killed".
 - `write_stdin` with `"\u0003"` interrupts a command running in the background.
-- Dropping the last handle to an `Exec` kills every command it started.
+- Dropping the last handle to an `Exec` kills every command it started, but for the jobs it let go of with `Exec::release`.
 
 Dropping a `Process` stops the command and everything it started, as `kill` does, so a tool whose work is abandoned (an abort past `abort_grace`, a runtime shutting down) leaves nothing running.
 
@@ -158,13 +158,14 @@ Dropping a `Process` stops the command and everything it started, as `kill` does
 
 "Everything it started" matters. `bash -c 'npm run dev'` starts a shell, npm and a node server; killing only the shell leaves the server running. `Local` starts each command as a process group and signals the group.
 
-For a non-terminal `Local` command, `wait_job` keeps the command tracked while children remain in the process group, even after the launcher exits. The job reports the launcher's exit code when the group is gone. A background child does not outlive the owning `Exec`. Programs that leave the process group are not tracked by this mechanism.
+For a non-terminal `Local` command, `wait_job` keeps the command tracked while children remain in the process group, even after the launcher exits. The job reports the launcher's exit code when the group is gone. A background child does not outlive the owning `Exec` unless the app releases it. Programs that leave the process group are not tracked by this mechanism.
 
 An app that needs to check a running service after an agent turn can retain a clone of `Exec`.
 Wait for the turn, perform the check in the same environment, then call `Exec::kill_all` for
 the session while the async runtime is still running. The app must keep the service's
-environment alive through the check. This does not hand jobs off to another process when the
-app exits.
+environment alive through the check.
+
+An app that exits after a turn, and should leave behind the server the turn was asked to start, calls `Exec::release` for it while the async runtime is still running. That works for what a command put in the background (`server &`), once its shell has exited; a command whose shell still runs is not released, and stops with the `Exec`. A released job is no longer tracked, so take its `ProcessInfo` first: with `Local`, `kill -- -<pid>` stops it. The environment has to let a job run on without the app: bubblewrap's sandbox stops everything as soon as the shell exits, so nothing is left there to release.
 
 The container cannot use the `docker exec` client for this. Killing the client stops the client: the command in the container keeps running. Docker gives no way to signal a process started by `docker exec`. So the wrapper records the process group's id, and `kill` signals the group from a second `docker exec`:
 
