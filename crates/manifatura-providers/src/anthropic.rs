@@ -440,7 +440,7 @@ fn push_message(
     }
     let (role, blocks) = match m.role {
         Role::Assistant => ("assistant", assistant_blocks(m)),
-        Role::Tool => ("user", tool_result_blocks(m)),
+        Role::Tool => ("user", tool_result_blocks(m)?),
         Role::User | Role::System => ("user", user_blocks(m)?),
     };
     if blocks.is_empty() {
@@ -489,27 +489,43 @@ fn assistant_blocks(m: &Message) -> Vec<Value> {
         .collect()
 }
 
-fn tool_result_blocks(m: &Message) -> Vec<Value> {
-    m.content
-        .iter()
-        .filter_map(|c| match c {
-            Content::ToolResult {
-                call_id,
-                output,
-                is_error,
-            } => {
-                let mut b = json!({ "type": "tool_result", "tool_use_id": call_id });
-                if !output.is_empty() {
-                    b["content"] = json!(output);
-                }
-                if *is_error {
-                    b["is_error"] = json!(true);
-                }
-                Some(b)
+fn tool_result_blocks(m: &Message) -> Result<Vec<Value>, ProviderError> {
+    let mut out = Vec::new();
+    // A failed result takes text only: what else it returned follows the results.
+    let mut after = Vec::new();
+    for c in &m.content {
+        let Content::ToolResult {
+            call_id,
+            output,
+            is_error,
+            media,
+        } = c
+        else {
+            continue;
+        };
+        let media = media
+            .iter()
+            .map(|m| anthropic_media_block(&m.media_type, &m.source))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut b = json!({ "type": "tool_result", "tool_use_id": call_id });
+        if !output.is_empty() {
+            b["content"] = json!(output);
+        }
+        if *is_error {
+            b["is_error"] = json!(true);
+            after.extend(media);
+        } else if !media.is_empty() {
+            let mut blocks = Vec::new();
+            if !output.is_empty() {
+                blocks.push(json!({ "type": "text", "text": output }));
             }
-            _ => None,
-        })
-        .collect()
+            blocks.extend(media);
+            b["content"] = json!(blocks);
+        }
+        out.push(b);
+    }
+    out.extend(after);
+    Ok(out)
 }
 
 fn user_blocks(m: &Message) -> Result<Vec<Value>, ProviderError> {
@@ -851,6 +867,7 @@ mod tests {
                         call_id: "c1".into(),
                         output: "x".into(),
                         is_error: true,
+                        media: vec![],
                     }],
                 ),
                 Message::system_note("note"),
@@ -1116,5 +1133,59 @@ mod tests {
             ),
             ErrorKind::ContextOverflow
         );
+    }
+
+    /// A batch of two calls, whose first result holds an image.
+    fn with_tool_image(model: &str, is_error: bool) -> ModelRequest {
+        let call = |id: &str| Content::ToolCall {
+            id: id.into(),
+            name: "read".into(),
+            input: json!({}),
+        };
+        let result =
+            |id: &str, output: &str, media: Vec<manifatura_core::Media>| Content::ToolResult {
+                call_id: id.into(),
+                output: output.into(),
+                is_error: is_error && !media.is_empty(),
+                media,
+            };
+        let image = manifatura_core::Media::base64("image/png", "iVBO");
+        ModelRequest::new(
+            model,
+            vec![
+                Message::user("look"),
+                Message::new(Role::Assistant, vec![call("c1"), call("c2")]),
+                Message::new(
+                    Role::Tool,
+                    vec![
+                        result("c1", "a.png: PNG image.", vec![image]),
+                        result("c2", "text", vec![]),
+                    ],
+                ),
+            ],
+        )
+    }
+
+    #[test]
+    fn an_image_a_tool_returned_goes_in_its_result_unless_it_failed() {
+        let image = json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBO" } });
+        let blocks = |is_error| {
+            let mut out = Vec::new();
+            for m in &with_tool_image("m", is_error).messages {
+                push_message(&mut out, m, false).unwrap();
+            }
+            out[2]["content"].as_array().unwrap().clone()
+        };
+        let ok = blocks(false);
+        assert_eq!(
+            ok[0]["content"],
+            json!([{ "type": "text", "text": "a.png: PNG image." }, image])
+        );
+        assert_eq!(ok.len(), 2);
+        // The API takes only text in a failed result.
+        let failed = blocks(true);
+        assert_eq!(failed[0]["content"], "a.png: PNG image.");
+        assert_eq!(failed[1]["tool_use_id"], "c2");
+        assert_eq!(failed[2], image);
     }
 }

@@ -1,5 +1,6 @@
 //! File tools (`read`, `grep`, `glob`, `apply_patch`; `edit` and `write`), managed commands ([`exec`]) and, with
-//! the `fetch` feature, web pages (`fetch`).
+//! the `fetch` feature, web pages (`fetch`). With the `images` feature, `read` shows the model an
+//! image file.
 //! Each acts through the session's [`Env`], so
 //! the same tools run wherever the env points: locally, in a sandbox, or on a host that
 //! implements it. [`Local`] (`local` feature, on by default) is the env on this machine.
@@ -21,6 +22,8 @@ pub mod exec;
 #[cfg_attr(docsrs, doc(cfg(feature = "fetch")))]
 pub mod fetch;
 mod files;
+#[cfg(feature = "images")]
+mod image;
 #[cfg(feature = "local")]
 mod local;
 mod patch;

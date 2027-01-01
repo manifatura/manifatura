@@ -89,7 +89,8 @@ pub struct ModelOverride {
     pub max_output: Option<u32>,
     /// The reasoning levels it takes.
     pub reasoning: Option<Reasoning>,
-    /// Whether it reads images.
+    /// Whether it reads images. Set it with any other field for a model its provider says
+    /// nothing of, such as OpenAI's: unset, such a model is taken to read none.
     pub images: Option<bool>,
     /// Whether it supports structured JSON Schema outputs.
     pub structured_output: Option<bool>,

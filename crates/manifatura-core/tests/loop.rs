@@ -3000,3 +3000,53 @@ async fn a_tool_sees_the_steps_tools_as_the_step_hooks_left_them() {
     assert_eq!(*seen.lock().unwrap(), [vec!["look", "hidden", "added"]]);
     assert!(ToolCx::detached("c").tools().is_empty());
 }
+
+#[tokio::test]
+async fn an_image_a_tool_returned_is_kept_and_goes_to_models_that_read_images() {
+    let image = Media::base64("image/png", "iVBO");
+    let returned = image.clone();
+    let agent = Agent::new("x").tool(Tool::new("shot", "Takes a screenshot.").run(
+        move |_: Empty, _| {
+            let image = returned.clone();
+            async move { Ok::<_, ToolError>(ToolResult::ok("shot.png").with_media(image)) }
+        },
+    ));
+    // Nobody said of "unknown" whether it reads images.
+    for (model, seen) in [("eyes", true), ("blind", false), ("unknown", true)] {
+        let p = ScriptedProvider::new()
+            .call("shot", json!({}))
+            .text("done")
+            .model(ModelInfo::new("eyes").images(true))
+            .model(ModelInfo::new("blind"));
+        let store = mem();
+        let rt = Runtime::builder()
+            .provider(p.clone())
+            .store(store)
+            .model(model)
+            .build();
+        let s = rt.session(&agent, SessionId::new());
+        s.prompt("look").await.unwrap().wait().await.unwrap();
+        let requests = p.requests();
+        let sent = &requests[1].messages.last().unwrap().content[0];
+        let Content::ToolResult { output, media, .. } = sent else {
+            panic!("{sent:?}")
+        };
+        assert_eq!(media.as_slice() == [image.clone()], seen, "{model}");
+        assert_eq!(
+            output.contains("image left out"),
+            !seen,
+            "{model}: {output}"
+        );
+        let kept = s.history().await.unwrap();
+        assert!(
+            kept.iter().flat_map(|m| &m.content).any(|c| matches!(
+                c,
+                Content::ToolResult { output, media, .. } if output == "shot.png" && *media == [image.clone()]
+            )),
+            "{model}: the session keeps it"
+        );
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct Empty {}

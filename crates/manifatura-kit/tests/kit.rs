@@ -275,6 +275,40 @@ async fn drop_old_results_keeps_the_current_turn_and_the_one_before() {
 }
 
 #[tokio::test]
+async fn an_old_result_with_an_image_is_dropped_however_short_its_text() {
+    let p = ScriptedProvider::new()
+        .call("shot", json!({}))
+        .text("one")
+        .text("two");
+    let shot = Tool::new("shot", "Takes a screenshot.").run_json(
+        json!({"type": "object"}),
+        |_, _| async {
+            let image = manifatura_core::Media::base64("image/png", "iVBO");
+            Ok::<_, ToolError>(ToolResult::ok("shot.png").with_media(image))
+        },
+    );
+    let agent = Agent::new("x")
+        .tool(shot)
+        .hooks(compaction::DropResults::default().keep_turns(0).hooks());
+    let s = runtime(&p).session(&agent, SessionId::new());
+    for prompt in ["a", "b"] {
+        s.prompt(prompt).await.unwrap().wait().await.unwrap();
+    }
+    let images = |r: &ModelRequest| -> usize {
+        let blocks = r.messages.iter().flat_map(|m| &m.content);
+        blocks
+            .map(|c| match c {
+                Content::ToolResult { media, .. } => media.len(),
+                _ => 0,
+            })
+            .sum()
+    };
+    let requests = p.requests();
+    assert_eq!(images(&requests[1]), 1, "the turn it was returned in");
+    assert_eq!(images(&requests[2]), 0, "a later one");
+}
+
+#[tokio::test]
 async fn drop_old_results_keeps_short_results_errors_and_tools_that_keep_theirs() {
     let p = ScriptedProvider::new()
         .calls(&[

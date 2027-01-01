@@ -383,15 +383,32 @@ fn push_message(
 ) -> Result<(), ProviderError> {
     match m.role {
         Role::Tool => {
+            // A tool message takes text only, and the tool messages of a batch stay together:
+            // what they returned besides text follows them, as the user's.
+            let mut after = Vec::new();
             for c in &m.content {
                 // The API has no error mark on a tool result: the output goes as it is, and an
                 // app that wants the model to read a failure as one words it in a hook.
                 if let Content::ToolResult {
-                    call_id, output, ..
+                    call_id,
+                    output,
+                    media,
+                    ..
                 } = c
                 {
                     out.push(json!({ "role": "tool", "tool_call_id": call_id, "content": output }));
+                    if !media.is_empty() {
+                        let of = output.lines().next().unwrap_or_default();
+                        let of = format!("Returned by tool call {call_id}: {of}");
+                        after.push(json!({ "type": "text", "text": of }));
+                    }
+                    for m in media {
+                        after.push(openai_media_part(&m.media_type, &m.source)?);
+                    }
                 }
+            }
+            if !after.is_empty() {
+                out.push(json!({ "role": "user", "content": after }));
             }
         }
         Role::Assistant => {
@@ -985,5 +1002,53 @@ mod tests {
         let bare = listed(&json!({ "id": "z" }), None).unwrap();
         assert_eq!((bare.context_window, bare.max_output), (None, None));
         assert!(listed(&json!({ "name": "no id" }), None).is_none());
+    }
+
+    /// A batch of two calls, whose first result holds an image.
+    fn with_tool_image(model: &str, is_error: bool) -> ModelRequest {
+        let call = |id: &str| Content::ToolCall {
+            id: id.into(),
+            name: "read".into(),
+            input: json!({}),
+        };
+        let result =
+            |id: &str, output: &str, media: Vec<manifatura_core::Media>| Content::ToolResult {
+                call_id: id.into(),
+                output: output.into(),
+                is_error: is_error && !media.is_empty(),
+                media,
+            };
+        let image = manifatura_core::Media::base64("image/png", "iVBO");
+        ModelRequest::new(
+            model,
+            vec![
+                Message::user("look"),
+                Message::new(Role::Assistant, vec![call("c1"), call("c2")]),
+                Message::new(
+                    Role::Tool,
+                    vec![
+                        result("c1", "a.png: PNG image.", vec![image]),
+                        result("c2", "text", vec![]),
+                    ],
+                ),
+            ],
+        )
+    }
+
+    #[test]
+    fn an_image_a_tool_returned_follows_the_batch_as_the_users() {
+        let body = body(&with_tool_image("m", false), &Compat::default()).unwrap();
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs[2]["content"], "a.png: PNG image.");
+        assert_eq!(msgs[3]["tool_call_id"], "c2");
+        assert_eq!(msgs[4]["role"], "user");
+        assert_eq!(
+            msgs[4]["content"],
+            json!([
+                { "type": "text", "text": "Returned by tool call c1: a.png: PNG image." },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBO" } },
+            ])
+        );
+        assert_eq!(msgs.len(), 5);
     }
 }

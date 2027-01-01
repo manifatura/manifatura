@@ -57,6 +57,17 @@ pub fn info(id: &str) -> Option<ModelInfo> {
     )
 }
 
+fn media_part(media_type: &str, source: &MediaSource) -> Result<Value, ProviderError> {
+    match source {
+        MediaSource::Base64(data) => Ok(json!({"inlineData":{"mimeType":media_type,"data":data}})),
+        MediaSource::Url(url) => Ok(json!({"fileData":{"mimeType":media_type,"fileUri":url}})),
+        _ => Err(ProviderError::new(
+            ErrorKind::InvalidRequest,
+            "unsupported MediaSource variant",
+        )),
+    }
+}
+
 pub fn body(req: &ModelRequest) -> Result<Value, ProviderError> {
     let mut contents = Vec::new();
     let mut names = HashMap::new();
@@ -67,6 +78,8 @@ pub fn body(req: &ModelRequest) -> Result<Value, ProviderError> {
             "user"
         };
         let mut parts: Vec<Value> = Vec::new();
+        // What tools returned besides text, for models that take only text in a response.
+        let mut after: Vec<Value> = Vec::new();
         let mut first_call = true;
         for block in &msg.content {
             let part = match block {
@@ -74,20 +87,7 @@ pub fn body(req: &ModelRequest) -> Result<Value, ProviderError> {
                     json!({"text":system_note_text(text)})
                 }
                 Content::Text { text, .. } => json!({"text":text}),
-                Content::Media { media_type, source } => match source {
-                    MediaSource::Base64(data) => {
-                        json!({"inlineData":{"mimeType":media_type,"data":data}})
-                    }
-                    MediaSource::Url(url) => {
-                        json!({"fileData":{"mimeType":media_type,"fileUri":url}})
-                    }
-                    _ => {
-                        return Err(ProviderError::new(
-                            ErrorKind::InvalidRequest,
-                            "unsupported MediaSource variant",
-                        ));
-                    }
-                },
+                Content::Media { media_type, source } => media_part(media_type, source)?,
                 Content::Thinking {
                     text,
                     native: Some(n),
@@ -117,9 +117,15 @@ pub fn body(req: &ModelRequest) -> Result<Value, ProviderError> {
                     call_id,
                     output,
                     is_error,
+                    media,
                 } => {
+                    let mut media = media
+                        .iter()
+                        .map(|m| media_part(&m.media_type, &m.source))
+                        .collect::<Result<Vec<_>, _>>()?;
                     let Some(name) = names.get(call_id) else {
                         parts.push(json!({"text":output}));
+                        parts.append(&mut media);
                         continue;
                     };
                     let response = if *is_error {
@@ -127,12 +133,21 @@ pub fn body(req: &ModelRequest) -> Result<Value, ProviderError> {
                     } else {
                         json!({"output":output})
                     };
-                    json!({"functionResponse":{"name":name,"response":response}})
+                    let mut part = json!({"functionResponse":{"name":name,"response":response}});
+                    if uses_levels(&req.model) && !media.is_empty() {
+                        part["functionResponse"]["parts"] = json!(media);
+                    } else if !media.is_empty() {
+                        let of = output.lines().next().unwrap_or_default();
+                        after.push(json!({"text":format!("Returned by {name}: {of}")}));
+                        after.append(&mut media);
+                    }
+                    part
                 }
                 _ => continue,
             };
             parts.push(part);
         }
+        parts.append(&mut after);
         if !parts.is_empty() {
             contents.push(json!({"role":role,"parts":parts}));
         }
@@ -329,5 +344,52 @@ mod tests {
         assert_eq!(parts[0]["inlineData"]["mimeType"], "image/png");
         assert_eq!(parts[1]["fileData"]["fileUri"], "gs://bucket/spec.pdf");
         assert_eq!(parts[2]["inlineData"]["mimeType"], "audio/mp3");
+    }
+
+    /// A batch of two calls, whose first result holds an image.
+    fn with_tool_image(model: &str, is_error: bool) -> ModelRequest {
+        let call = |id: &str| Content::ToolCall {
+            id: id.into(),
+            name: "read".into(),
+            input: json!({}),
+        };
+        let result =
+            |id: &str, output: &str, media: Vec<manifatura_core::Media>| Content::ToolResult {
+                call_id: id.into(),
+                output: output.into(),
+                is_error: is_error && !media.is_empty(),
+                media,
+            };
+        let image = manifatura_core::Media::base64("image/png", "iVBO");
+        ModelRequest::new(
+            model,
+            vec![
+                Message::user("look"),
+                Message::new(Role::Assistant, vec![call("c1"), call("c2")]),
+                Message::new(
+                    Role::Tool,
+                    vec![
+                        result("c1", "a.png: PNG image.", vec![image]),
+                        result("c2", "text", vec![]),
+                    ],
+                ),
+            ],
+        )
+    }
+
+    #[test]
+    fn an_image_a_tool_returned_goes_where_the_model_takes_it() {
+        let image = json!({"inlineData":{"mimeType":"image/png","data":"iVBO"}});
+        let new = body(&with_tool_image("gemini-3-pro", false)).unwrap();
+        let parts = new["contents"][2]["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["functionResponse"]["parts"], json!([image]));
+        assert_eq!(parts.len(), 2);
+
+        let old = body(&with_tool_image("gemini-2.5-pro", false)).unwrap();
+        let parts = old["contents"][2]["parts"].as_array().unwrap();
+        assert!(parts[0]["functionResponse"].get("parts").is_none());
+        assert_eq!(parts[1]["functionResponse"]["response"]["output"], "text");
+        assert_eq!(parts[2]["text"], "Returned by read: a.png: PNG image.");
+        assert_eq!(parts[3], image);
     }
 }

@@ -49,7 +49,8 @@ pub struct ModelInfo {
     /// The reasoning levels it accepts.
     #[serde(default)]
     pub reasoning: Reasoning,
-    /// Whether it reads images.
+    /// Whether it reads images. Where this is `false`, a note goes in place of an image a tool
+    /// returned ([`ToolResult::with_media`](crate::ToolResult::with_media)).
     #[serde(default)]
     pub images: bool,
     /// Whether it supports structured JSON Schema outputs ([`OutputFormat`](crate::OutputFormat)).

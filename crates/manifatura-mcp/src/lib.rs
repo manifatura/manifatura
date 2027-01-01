@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use manifatura_core::{
-    Env, Process, SpawnSpec, Tool, ToolCx, ToolHandler, ToolOutcome, ToolResult, ToolSpec,
+    Env, Media, Process, SpawnSpec, Tool, ToolCx, ToolHandler, ToolOutcome, ToolResult, ToolSpec,
     async_trait,
 };
 use rmcp::ServiceExt;
@@ -535,11 +535,12 @@ impl McpServer {
         match r.and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())) {
             Ok(result) => {
                 let text = content_text(&result);
-                if result["isError"].as_bool() == Some(true) {
+                let out = if result["isError"].as_bool() == Some(true) {
                     ToolResult::error(text)
                 } else {
                     ToolResult::ok(text)
-                }
+                };
+                images(&result).fold(out, ToolResult::with_media)
             }
             Err(e) => ToolResult::error(self.fail(&format!("{tool}: {e}"))),
         }
@@ -677,6 +678,20 @@ fn tool_name(server: &str, tool: &str) -> String {
     name
 }
 
+/// The most base64 of one image passed on, which every provider takes. The session sends it with
+/// each later request, so one too large would make them all fail.
+const MAX_IMAGE: usize = 4_500_000;
+
+/// The images of a `tools/call` result that providers read. Its text marks every image.
+fn images(result: &Value) -> impl Iterator<Item = Media> {
+    let parts = result["content"].as_array().into_iter().flatten();
+    parts.filter_map(|c| {
+        let (kind, data) = (c["mimeType"].as_str()?, c["data"].as_str()?);
+        let read = ["image/png", "image/jpeg", "image/webp", "image/gif"].contains(&kind);
+        (c["type"] == "image" && read && data.len() <= MAX_IMAGE).then(|| Media::base64(kind, data))
+    })
+}
+
 /// The text of a `tools/call` result: text parts, structured content, and markers for the rest.
 fn content_text(result: &Value) -> String {
     let mut parts = Vec::new();
@@ -740,6 +755,17 @@ mod tests {
             { "type": "resource", "resource": { "uri": "file:///a", "text": "two" } },
         ]});
         assert_eq!(content_text(&r), "one\n[image image/png]\ntwo");
+        let large = "A".repeat(MAX_IMAGE + 1);
+        let r = json!({ "content": [
+            { "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=" },
+            { "type": "image", "mimeType": "image/tiff", "data": "TU0AKg==" },
+            { "type": "image", "mimeType": "image/png", "data": large },
+            { "type": "audio", "mimeType": "audio/wav", "data": "UklGRg==" },
+        ]});
+        assert_eq!(
+            images(&r).collect::<Vec<_>>(),
+            [Media::base64("image/png", "iVBORw0KGgo=")]
+        );
         assert_eq!(
             content_text(&json!({ "content": [], "structuredContent": { "n": 1 } })),
             "{\"n\":1}"

@@ -18,10 +18,11 @@ use crate::provider::Abort;
 use crate::record::{Lineage, Origin, SessionId};
 use crate::runner::{Runner, ToolRunner};
 use crate::runtime::{Inherit, Runtime, Session, open_child};
-use crate::types::{Grammar, TEXT_INPUT, ToolSpec};
+use crate::types::{Grammar, Media, TEXT_INPUT, ToolSpec};
 
 /// What a tool hands back to the model (flue's `{output, terminate}` envelope).
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct ToolResult {
     /// What the model reads.
     pub output: String,
@@ -29,6 +30,10 @@ pub struct ToolResult {
     pub is_error: bool,
     /// End the turn after this tool batch instead of asking the model again.
     pub terminate: bool,
+    /// What the model sees besides the output, such as an image; see
+    /// [`with_media`](Self::with_media).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<Media>,
 }
 
 impl ToolResult {
@@ -38,6 +43,7 @@ impl ToolResult {
             output: output.into(),
             is_error: false,
             terminate: false,
+            media: Vec::new(),
         }
     }
 
@@ -47,7 +53,20 @@ impl ToolResult {
             output: output.into(),
             is_error: true,
             terminate: false,
+            media: Vec::new(),
         }
+    }
+
+    /// The result with `media` the model sees after the output. Name it in the output: the
+    /// model gets no other name for it, and tells several apart by that.
+    ///
+    /// The session keeps it, and sends it on every later request, so keep an image within what
+    /// providers take: at most 2000 pixels a side and 4.5 MB of base64 fits all built-in ones.
+    /// A model whose [`ModelInfo`](crate::ModelInfo) says it reads no images gets a note in
+    /// an image's place.
+    pub fn with_media(mut self, media: Media) -> Self {
+        self.media.push(media);
+        self
     }
 
     /// The result, ending the turn after this tool batch.

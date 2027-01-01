@@ -4,6 +4,11 @@ Changes to `manifatura-durable`. It follows [Semantic Versioning](https://semver
 
 Releases up to 0.13.0, when every crate was released together at one version, are in the repository's [CHANGELOG.md](https://github.com/manifatura/manifatura/blob/main/CHANGELOG.md).
 
+## Unreleased
+
+- A journaled result keeps the media a tool returned. Data kept by earlier versions still reads.
+- Requires the next `manifatura-core`.
+
 ## 0.14.2
 
 - Fixed: allowing a call a crash interrupted no longer covers rules added since it started. It covers what the call was approved for then, live approvals included; anything else is asked about.

@@ -279,6 +279,14 @@ async fn body(
             .await
             .request;
         for_model(&mut request.messages, &request.model);
+        if shared
+            .rt
+            .provider
+            .model_info(&request.model)
+            .is_some_and(|info| !info.images)
+        {
+            without_images(&mut request.messages);
+        }
         let model = request.model.clone();
         let window = shared.window(&request.model);
         // Measured once: the estimate after the response needs it only if the provider
@@ -595,6 +603,27 @@ fn for_model(messages: &mut [Message], model: &str) {
     }
 }
 
+/// What a model that reads no images gets in place of one a tool returned.
+const NO_IMAGE: &str = "[image left out: this model is not known to read images]";
+
+/// Puts a note in place of each image a tool returned. The session keeps them, for another
+/// model to see.
+fn without_images(messages: &mut [Message]) {
+    for c in messages.iter_mut().flat_map(|m| &mut m.content) {
+        if let Content::ToolResult { output, media, .. } = c {
+            media.retain(|m| {
+                if m.is_image() {
+                    if !output.is_empty() {
+                        output.push('\n');
+                    }
+                    output.push_str(NO_IMAGE);
+                }
+                !m.is_image()
+            });
+        }
+    }
+}
+
 /// Records `model` as the origin of the provider state in a reply.
 fn stamp_origin(message: &mut Message, model: &str) {
     for c in &mut message.content {
@@ -807,6 +836,7 @@ async fn run_tools(
             call_id: call.id.clone(),
             output: r.output,
             is_error: r.is_error,
+            media: r.media,
         });
     }
     BatchOutcome::Done(batch)
@@ -1026,6 +1056,7 @@ async fn handle_unfinished(
                     call_id: call.id.clone(),
                     output: r.output,
                     is_error: r.is_error,
+                    media: r.media,
                 });
             }
             let batch = Batch {

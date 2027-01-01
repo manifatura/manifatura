@@ -11,7 +11,7 @@ use crate::tokens::Chars;
 use futures_util::StreamExt;
 use manifatura_core::{
     CompactCx, CompactPlan, CompactionError, Compactor, Content, ErrorKind, Estimator, Hooks,
-    Message, ModelRequest, Role, StopReason, StreamEvent, hook,
+    Media, Message, ModelRequest, Role, StopReason, StreamEvent, hook,
 };
 
 /// Window assumed when neither the agent nor the provider knows one.
@@ -297,7 +297,7 @@ pub fn trim_results(keep_recent: u64, max_chars: usize) -> Hooks {
 ///
 /// Results of the current turn and the `keep_turns` before it go whole; older ones become a
 /// one-line stub, so the model knows the call ran and can run it again. A turn starts at each
-/// user message. Short results, errors, and the results of tools that
+/// user message. Short results without an image, errors, and the results of tools that
 /// [keep them](manifatura_core::ToolBuilder::keep_results) always go whole.
 ///
 /// A turn that grows past `ceiling` of the window drops its own oldest results too, down to
@@ -331,7 +331,8 @@ impl DropResults {
         self
     }
 
-    /// Results shorter than this many characters always go whole (default 1,000).
+    /// Results shorter than this many characters always go whole (default 1,000), unless they
+    /// came with an image.
     pub fn keep_under(mut self, chars: usize) -> Self {
         self.keep_under = chars;
         self
@@ -346,8 +347,10 @@ impl DropResults {
         self
     }
 
-    fn droppable(&self, output: &str, is_error: bool) -> bool {
-        !is_error && output.len() >= self.keep_under && !output.starts_with(DROP_MARK)
+    fn droppable(&self, output: &str, is_error: bool, media: &[Media]) -> bool {
+        // An image outweighs any text kept for being short.
+        let large = output.len() >= self.keep_under || !media.is_empty();
+        !is_error && large && !output.starts_with(DROP_MARK)
     }
 
     /// In the prefix being summarised, the cut already separates out recent messages.
@@ -359,13 +362,15 @@ impl DropResults {
                 call_id,
                 output,
                 is_error,
+                media,
             } = c
-                && self.droppable(output, *is_error)
+                && self.droppable(output, *is_error, media)
                 && let Some(name) = names.get(call_id)
                 // Step hooks may have supplied a tool whose flags are unavailable here.
                 && tools.iter().find(|t| t.name() == name).is_some_and(|t| !t.keeps_results())
             {
                 *output = "[output omitted]".into();
+                media.clear();
             }
         }
     }
@@ -382,8 +387,8 @@ impl DropResults {
             async move {
                 let messages = &mut e.messages;
                 let names = call_names(messages);
-                let droppable = |call_id: &str, output: &str, is_error: bool| {
-                    policy.droppable(output, is_error)
+                let droppable = |call_id: &str, output: &str, is_error: bool, media: &[Media]| {
+                    policy.droppable(output, is_error, media)
                         && !names
                             .get(call_id)
                             .and_then(|name| cx.tool(name))
@@ -417,11 +422,13 @@ impl DropResults {
                             call_id,
                             output,
                             is_error,
+                            media,
                         } = c
-                            && droppable(call_id, output, *is_error)
+                            && droppable(call_id, output, *is_error, media)
                         {
                             let name = names.get(call_id).map_or("the tool", String::as_str);
                             *output = dropped(name, output.len());
+                            media.clear();
                         }
                     }
                     before.saturating_sub(Chars.message(&messages[i]))
@@ -565,6 +572,7 @@ pub fn transcript(messages: &[Message], max_chars: usize) -> String {
                             call_id,
                             output,
                             is_error,
+                            ..
                         },
                     ) => {
                         let name = names.get(call_id).map(String::as_str).unwrap_or("tool");
@@ -625,6 +633,7 @@ mod tests {
                     call_id: i.to_string(),
                     output: "large log".repeat(300),
                     is_error: false,
+                    media: vec![],
                 }],
             ));
         }
@@ -660,6 +669,7 @@ mod tests {
                     call_id: "1".into(),
                     output: "y".repeat(10_000),
                     is_error: false,
+                    media: vec![],
                 }],
             ),
         ];

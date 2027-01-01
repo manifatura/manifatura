@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use manifatura_core::{Env, FileKind, Stat, Tool, ToolCx, ToolError};
+use manifatura_core::{Env, FileKind, Stat, Tool, ToolCx, ToolError, ToolResult};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -75,58 +75,80 @@ struct ReadInput {
 
 /// `read`: a text file, line-numbered, a page at a time.
 pub fn read() -> Tool {
-    Tool::new(
-        "read",
-        "Read a text file. Output is line-numbered and capped at 2000 lines or 50 KB; use offset \
-         and limit to page through larger files. Read a file before editing it.",
-    )
-    .guideline("Read files with `read` (not cat); page through large files with offset and limit.")
-    .run(|i: ReadInput, cx: ToolCx| async move {
-        let env = cx.env().as_ref();
-        let path = crate::resolve(env, &i.path);
-        let shown = display(env, &path);
-        if stat_file(env, &path, &shown).await?.is_none() {
-            return Err(not_found(env, &shown, ""));
-        }
-        let bytes = env.read(&path).await?;
-        if is_binary(&bytes) {
-            return Ok(format!(
-                "{shown} is a binary file ({} bytes); not shown.",
-                bytes.len()
-            ));
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        if text.is_empty() {
-            return Ok(format!("{shown} is empty."));
-        }
-        let lines: Vec<&str> = text.lines().collect();
-        let start = i.offset.unwrap_or(1).max(1) - 1;
-        if start >= lines.len() {
-            return Err(ToolError::msg(format!(
-                "offset {} is past the end of {shown} ({} lines)",
-                start + 1,
-                lines.len()
-            )));
-        }
-        let limit = i.limit.unwrap_or(MAX_LINES).clamp(1, MAX_LINES);
-        let mut out = String::new();
-        let mut end = start;
-        for (n, line) in lines.iter().enumerate().skip(start).take(limit) {
-            let row = format!("{:>6}\t{}\n", n + 1, clip_line(line));
-            if out.len() + row.len() > MAX_BYTES && end > start {
-                break;
+    let text = "Read a text file. Output is line-numbered and capped at 2000 lines or 50 KB; use \
+                offset and limit to page through larger files. Read a file before editing it.";
+    let images = if cfg!(feature = "images") {
+        " An image file (PNG, JPEG, GIF or WebP) is shown to you as an image."
+    } else {
+        ""
+    };
+    Tool::new("read", format!("{text}{images}"))
+        .guideline(
+            "Read files with `read` (not cat); page through large files with offset and limit.",
+        )
+        .run(|i: ReadInput, cx: ToolCx| async move {
+            let env = cx.env().as_ref();
+            let path = crate::resolve(env, &i.path);
+            let shown = display(env, &path);
+            if stat_file(env, &path, &shown).await?.is_none() {
+                return Err(not_found(env, &shown, ""));
             }
-            out.push_str(&row);
-            end = n + 1;
-        }
-        if end < lines.len() {
-            out.push_str(&format!(
-                "\n[Showing lines {}-{end} of {}. Use offset={} to continue.]",
-                start + 1,
-                lines.len(),
-                end + 1
-            ));
-        }
-        Ok(out)
-    })
+            let bytes = env.read(&path).await?;
+            if is_binary(&bytes) {
+                #[cfg(feature = "images")]
+                if let Some(kind) = crate::image::kind(&bytes) {
+                    return Ok(show(shown, bytes, kind).await);
+                }
+                return Ok(ToolResult::ok(format!(
+                    "{shown} is a binary file ({} bytes); not shown.",
+                    bytes.len()
+                )));
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            if text.is_empty() {
+                return Ok(ToolResult::ok(format!("{shown} is empty.")));
+            }
+            let lines: Vec<&str> = text.lines().collect();
+            let start = i.offset.unwrap_or(1).max(1) - 1;
+            if start >= lines.len() {
+                return Err(ToolError::msg(format!(
+                    "offset {} is past the end of {shown} ({} lines)",
+                    start + 1,
+                    lines.len()
+                )));
+            }
+            let limit = i.limit.unwrap_or(MAX_LINES).clamp(1, MAX_LINES);
+            let mut out = String::new();
+            let mut end = start;
+            for (n, line) in lines.iter().enumerate().skip(start).take(limit) {
+                let row = format!("{:>6}\t{}\n", n + 1, clip_line(line));
+                if out.len() + row.len() > MAX_BYTES && end > start {
+                    break;
+                }
+                out.push_str(&row);
+                end = n + 1;
+            }
+            if end < lines.len() {
+                out.push_str(&format!(
+                    "\n[Showing lines {}-{end} of {}. Use offset={} to continue.]",
+                    start + 1,
+                    lines.len(),
+                    end + 1
+                ));
+            }
+            Ok(ToolResult::ok(out))
+        })
+}
+
+/// The image with its file's name, which tells it from others read at the same time.
+#[cfg(feature = "images")]
+async fn show(shown: String, bytes: Vec<u8>, kind: ::image::ImageFormat) -> ToolResult {
+    let opened = tokio::task::spawn_blocking(move || crate::image::open(&bytes, kind)).await;
+    match opened.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(image) => ToolResult::ok(format!("{shown}: {}.", image.about)).with_media(image.media),
+        Err(why) => ToolResult::error(format!(
+            "{shown} is a {} image that can't be opened: {why}",
+            crate::image::name(kind)
+        )),
+    }
 }

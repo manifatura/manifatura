@@ -99,6 +99,8 @@ A tool that panics, or gets input that doesn't fit, ends with a `ToolFailure` (`
 | `.keep_results()` | Its results stay relevant for the rest of the task, so `kit::compaction::drop_old_results` and `trim_results` leave them whole (the `skill` tool of [skills](skills.md) does this). |
 | `.guideline(text)` | A line for the system prompt on when and how to use the tool (see [system prompts](system-prompts.md)). |
 
+A tool returning `ToolResult::ok(text).with_media(Media::base64("image/png", data))` shows the model an image with its text. Name the image in the text, since that is how the model tells several apart. The session keeps it and sends it again on each later request, until `kit::compaction` drops or summarises the result; keep it under 2000 pixels a side and 4.5 MB of base64, which every built-in provider takes. A model whose `ModelInfo` says it reads no images gets a note in its place.
+
 A tool returning `ToolResult::ok(text).terminate()` ends the turn after its batch, without another model call.
 
 ### How calls run
@@ -133,7 +135,7 @@ Use `tools::file_tools()` for the default set or `tools::by_name` to select indi
 
 | Tool | What it does |
 | --- | --- |
-| `read` | A text file, line-numbered, a page at a time. |
+| `read` | A text file, line-numbered, a page at a time. With the `images` feature, also an image file, which the model sees. |
 | `grep` | A regular expression across files, respecting `.gitignore`. |
 | `glob` | Files by pattern, newest first, respecting `.gitignore`. |
 | `apply_patch` | Adds, updates, moves and deletes files with one patch in Codex format. |
@@ -143,6 +145,8 @@ Use `tools::file_tools()` for the default set or `tools::by_name` to select indi
 `apply_patch` matches updates against the current file using the patch's context lines (exactly, then ignoring whitespace and typographic punctuation). It validates every hunk before writing any file. A context mismatch leaves all files unchanged.
 
 OpenAI's models are trained on that format. For others, offer `edit` and `write` instead: `tools::by_name(&["read", "grep", "glob", "edit", "write"])`. `edit` matches each `old_text` exactly, and it must occur once in the file; if one replacement fails, nothing is written. Offer a model one way to change files, not both.
+
+With the `images` feature, `read` of a PNG, JPEG, GIF or WebP file, told by its bytes, returns the image with its path and size in pixels. One over 2000 pixels a side or 4.5 MB of base64 is made smaller, and the text says by how much, so the model can work out positions in the file. A GIF goes as its first frame, a photo taken sideways is turned upright, and a damaged image is an error.
 
 ```rust
 use manifatura::tools;
@@ -322,6 +326,8 @@ let agent = Agent::new("You research.")
     .hooks(kit::catalog());
 let rt = Runtime::builder().provider(kit::CatalogProvider::new(provider)).build();
 ```
+
+Images a server returns (PNG, JPEG, GIF or WebP, up to 4.5 MB of base64) reach a model that reads images; the text marks each one, sent or not, as `[image image/png]`.
 
 `McpServer::start` runs a local server as the user, with the user's environment, outside any sandbox. `McpServer::start_in` runs it through an env instead (`Env::spawn`): with that env's allowlisted environment plus the server's `env`, and in its sandbox when the env is a `Sandbox`, which confines the server as it confines commands. A server that needs the network or a cache directory needs a sandbox that allows them:
 
