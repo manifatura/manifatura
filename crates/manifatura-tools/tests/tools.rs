@@ -106,6 +106,50 @@ async fn grep_and_glob_respect_gitignore() {
 }
 
 #[tokio::test]
+async fn grep_shows_the_match_in_a_long_line() {
+    let ws = Ws::new("long-lines");
+    let pad = "é".repeat(1000);
+    ws.file("start.json", &format!("KEY-1 {pad}\n"));
+    ws.file("middle.json", &format!("{pad} KEY-2 {pad}\n"));
+    ws.file("end.json", &format!("{pad} KEY-3\n"));
+    ws.file("twice.json", &format!("KEY-4 {pad} KEY-5 {pad} KEY-6\n"));
+    ws.file("fits.json", &format!("{} KEY-7\n", "é".repeat(294)));
+    let line = async |file: &str, pattern: &str| {
+        let input = json!({"pattern": pattern, "path": file});
+        let r = ws.call(&grep(), input).await;
+        let shown = r.output.strip_prefix(&format!("{file}:1: ")).unwrap();
+        shown.trim_end().to_string()
+    };
+    let key = "KEY-[0-9]";
+
+    // The start of the line stays when the match is in it.
+    let start = line("start.json", key).await;
+    assert!(start.starts_with("KEY-1 é"), "{start}");
+    assert!(start.ends_with("é… [line truncated]"), "{start}");
+    // Otherwise the match comes with what is around it, and both cuts are marked.
+    let middle = line("middle.json", key).await;
+    assert!(middle.starts_with("…é"), "{middle}");
+    assert!(middle.contains("é KEY-2 é"), "{middle}");
+    assert!(middle.ends_with("é… [line truncated]"), "{middle}");
+    assert!(middle.chars().count() < 330, "{middle}");
+    let end = line("end.json", key).await;
+    assert!(end.starts_with("…é"), "{end}");
+    assert!(end.ends_with("é KEY-3 [line truncated]"), "{end}");
+    // Matches left out are counted.
+    let twice = line("twice.json", key).await;
+    assert!(
+        twice.ends_with("… [line truncated; 2 more matches in it]"),
+        "{twice}"
+    );
+    // A match longer than what is shown is shown from its start.
+    let long = line("middle.json", "KEY-2 .*").await;
+    assert!(long.starts_with("…KEY-2 é"), "{long}");
+    // A line that fits is whole.
+    let fits = line("fits.json", key).await;
+    assert!(fits.starts_with('é') && fits.ends_with("é KEY-7"), "{fits}");
+}
+
+#[tokio::test]
 async fn script_tool_gets_json_on_stdin() {
     let ws = Ws::new("script");
     let t = ScriptTool::new(

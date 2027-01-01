@@ -13,6 +13,8 @@ use serde::Deserialize;
 use crate::truncate::MAX_BYTES;
 
 const MAX_FILE: u64 = 2 * 1024 * 1024;
+/// Characters of a matching line `grep` shows at most.
+const SHOWN_CHARS: usize = 300;
 
 fn walker(root: &Path) -> ignore::Walk {
     ignore::WalkBuilder::new(root)
@@ -205,7 +207,7 @@ impl Matches {
                 self.more = true;
                 return false;
             }
-            let line: String = line.trim_end().chars().take(300).collect();
+            let line = around_match(&self.re, line);
             self.out.push_str(&format!("{shown}:{}: {line}\n", n + 1));
             self.count += 1;
         }
@@ -228,6 +230,47 @@ impl Matches {
         }
         self.out
     }
+}
+
+/// A matching line, or when it is long the part of it around its first match, with the
+/// cuts marked and the matches left out counted.
+fn around_match(re: &regex::Regex, line: &str) -> String {
+    let text = line.trim_end();
+    let total = text.chars().count();
+    if total <= SHOWN_CHARS {
+        return text.to_string();
+    }
+    // A match may reach into the whitespace trimmed from the end.
+    let (from, to) = re.find(line).map_or((0, 0), |m| {
+        (m.start().min(text.len()), m.end().min(text.len()))
+    });
+    let before = text[..from].chars().count();
+    let matched = text[from..to].chars().count();
+    let start = if before + matched <= SHOWN_CHARS {
+        0
+    } else {
+        before
+            .saturating_sub(SHOWN_CHARS.saturating_sub(matched) / 2)
+            .min(total - SHOWN_CHARS)
+    };
+    let byte = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    let (first, last) = (byte(start), byte(start + SHOWN_CHARS));
+    let more = re
+        .find_iter(text)
+        .skip(1)
+        .filter(|m| !m.is_empty() && m.end() > last)
+        .count();
+    let more = match more {
+        0 => String::new(),
+        1 => "; 1 more match in it".to_string(),
+        n => format!("; {n} more matches in it"),
+    };
+    format!(
+        "{}{}{} [line truncated{more}]",
+        if first > 0 { "…" } else { "" },
+        &text[first..last],
+        if last < text.len() { "…" } else { "" },
+    )
 }
 
 fn compile_glob(g: &str) -> Result<globset::GlobMatcher, ToolError> {
