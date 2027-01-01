@@ -19,7 +19,8 @@
 //! `manifatura-tools`' `pty` feature. Output goes to a file in the env's scratch directory and
 //! is read from there in bounded pieces. [`Exec::subscribe`], [`Exec::processes`] and
 //! [`Exec::kill`] let an app show and stop what is running. Dropping the last handle to an
-//! [`Exec`] kills every command it started.
+//! [`Exec`] kills every command it started, but for the jobs it let go of with
+//! [`Exec::release`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -31,7 +32,7 @@ use manifatura_core::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 /// The tool that starts a command.
 pub const EXEC_TOOL: &str = "exec_command";
@@ -86,6 +87,14 @@ pub enum ExecEvent {
         /// The exit code; a signal `n` is `128 + n`.
         code: i32,
     },
+    /// What a command left running was let go of ([`Exec::release`]): it runs on, and nothing
+    /// more is heard of it.
+    Released {
+        /// The session it ran for.
+        session: SessionId,
+        /// Its session ID.
+        id: u32,
+    },
 }
 
 /// A command an [`Exec`] keeps, running or finished but not yet read to the end.
@@ -97,6 +106,9 @@ pub struct ProcessInfo {
     /// The top-level session it runs for: its own, or the root of the subagent that started
     /// it. A client showing a task filters on it.
     pub root: SessionId,
+    /// The process ID the env gave its shell, if any. With `Local`, it is also the ID of the
+    /// process group that what the shell started is in.
+    pub pid: Option<u32>,
     /// The command line.
     pub command: String,
     /// Whether it runs in a terminal.
@@ -158,6 +170,7 @@ struct Proc {
     root: SessionId,
     /// Set under the tables' lock, with [`ExecEvent::Backgrounded`].
     background: std::sync::atomic::AtomicBool,
+    pid: Option<u32>,
     command: String,
     tty: bool,
     escalated: bool,
@@ -191,6 +204,7 @@ impl Proc {
         ProcessInfo {
             id: self.id,
             root: self.root.clone(),
+            pid: self.pid,
             command: self.command.clone(),
             tty: self.tty,
             escalated: self.escalated,
@@ -233,6 +247,8 @@ impl Proc {
 
 enum Control {
     Interrupt,
+    /// Let go of what the shell left running, and say so.
+    Release(oneshot::Sender<()>),
 }
 
 impl Default for Exec {
@@ -396,6 +412,21 @@ impl Exec {
         drop(removed);
     }
 
+    /// Lets go of what command `id` of `session` left running in the background (`server &`),
+    /// so that it runs on when this [`Exec`] is dropped and the app exits. It is then no longer
+    /// tracked: [`ProcessInfo::pid`] and [`ProcessInfo::output`], read before, are how to find
+    /// it. Whether it was let go of: a command whose shell still runs is not, nor one that has
+    /// ended.
+    ///
+    /// The env has to let a job run without the app, as `Local` does.
+    pub async fn release(&self, session: &SessionId, id: u32) -> bool {
+        let Some(proc) = self.get(session, id) else {
+            return false;
+        };
+        let (done, released) = oneshot::channel();
+        proc.control.send(Control::Release(done)).is_ok() && released.await.is_ok()
+    }
+
     fn get(&self, session: &SessionId, id: u32) -> Option<Arc<Proc>> {
         self.0
             .tables
@@ -503,6 +534,7 @@ impl Exec {
             })
             .await?;
         let input = process.take_input();
+        let pid = process.id();
 
         let id = self.reserve(&session);
         let (shell_exit_tx, shell_exit_rx) = watch::channel(None);
@@ -530,6 +562,24 @@ impl Exec {
                     },
                     c = control_rx.recv() => match c {
                         Some(Control::Interrupt) => process.interrupt(),
+                        // Not answering says no.
+                        Some(Control::Release(_)) if !shell_exited => {}
+                        Some(Control::Release(done)) => {
+                            // Dropping it would stop the job.
+                            std::mem::forget(process);
+                            let inner = inner.upgrade();
+                            let mut tables = inner.as_ref().map(|i| i.tables.lock().unwrap());
+                            let table = tables.as_mut().and_then(|t| t.get_mut(&exit_session));
+                            let proc = table.and_then(|t| t.procs.remove(&id));
+                            let _ = events.send(ExecEvent::Released {
+                                session: exit_session,
+                                id,
+                            });
+                            drop(tables);
+                            drop(proc);
+                            let _ = done.send(());
+                            return;
+                        }
                         // Every handle is gone: the command is no longer wanted.
                         None => {
                             process.kill();
@@ -559,6 +609,7 @@ impl Exec {
                 .lineage()
                 .map_or_else(|| session.clone(), |l| l.root.clone()),
             background: Default::default(),
+            pid,
             command: i.cmd.clone(),
             tty,
             escalated,
