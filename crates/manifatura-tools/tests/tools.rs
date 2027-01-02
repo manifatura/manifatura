@@ -47,6 +47,33 @@ impl Drop for Ws {
     }
 }
 
+#[cfg(feature = "images")]
+#[tokio::test]
+async fn read_shows_an_image_by_its_bytes_and_says_which_file_it_is() {
+    // One pixel, which can be seen through.
+    const PNG: &[u8] =
+        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\
+        \0\0\0\rIDATx\xdac\xfc\xcf\xc0P\x0f\0\x04\x85\x01\x80\x84\xa9\x8c!\0\0\0\0IEND\xaeB`\x82";
+    let ws = Ws::new("image");
+    std::fs::write(ws.dir.join("shot.dat"), PNG).unwrap();
+    std::fs::write(ws.dir.join("cut.png"), &PNG[..40]).unwrap();
+    std::fs::write(ws.dir.join("a.bin"), b"a\0b").unwrap();
+    let r = ws.call(&read(), json!({"path": "shot.dat"})).await;
+    assert_eq!(
+        r.output,
+        "shot.dat: PNG image, 1x1 pixels, transparent parts shown white."
+    );
+    assert_eq!(r.media[0].media_type, "image/png");
+    let r = ws.call(&read(), json!({"path": "cut.png"})).await;
+    assert!(r.is_error && r.media.is_empty(), "{r:?}");
+    assert!(
+        r.output
+            .starts_with("cut.png is a PNG image that can't be opened")
+    );
+    let r = ws.call(&read(), json!({"path": "a.bin"})).await;
+    assert_eq!(r.output, "a.bin is a binary file (3 bytes); not shown.");
+}
+
 #[tokio::test]
 async fn read_numbers_lines_and_pages() {
     let ws = Ws::new("read");

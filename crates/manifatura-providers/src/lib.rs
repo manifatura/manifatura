@@ -21,6 +21,16 @@ pub mod cache;
 pub mod compat;
 #[cfg(any(feature = "responses", feature = "vertex"))]
 mod credentials;
+#[cfg(all(
+    test,
+    any(
+        feature = "openai",
+        feature = "responses",
+        feature = "anthropic",
+        feature = "vertex"
+    )
+))]
+mod fixtures;
 #[cfg(feature = "vertex")]
 mod gemini;
 mod http;
@@ -157,14 +167,27 @@ impl ModelOverride {
         if let Some(r) = &self.reasoning {
             info.reasoning = r.clone();
         }
-        if let Some(images) = self.images {
-            info.images = images;
+        if self.images.is_some() {
+            info.images = self.images;
         }
         if let Some(structured) = self.structured_output {
             info.structured_output = structured;
         }
         info
     }
+}
+
+/// Says which call returned the media that follows a batch's results, where an API doesn't take it
+/// in the result itself. This goes as the user's, so nothing the tool wrote is in it.
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "vertex"))]
+fn returned_by(batch: &manifatura_core::Message, index: usize) -> String {
+    use manifatura_core::Content;
+    let results = |blocks: &[Content]| {
+        let is_result = |c: &&Content| matches!(c, Content::ToolResult { .. });
+        blocks.iter().filter(is_result).count()
+    };
+    let (nth, of) = (results(&batch.content[..=index]), results(&batch.content));
+    format!("Returned by tool call {nth} of {of} above:")
 }
 
 /// Routes `provider/model-id` specifiers to registered providers.

@@ -394,9 +394,21 @@ impl Replay<'_> {
                     // The API has no error mark on a tool result: the output goes as it is, and
                     // an app that wants the model to read a failure as one words it in a hook.
                     if let Content::ToolResult {
-                        call_id, output, ..
+                        call_id,
+                        output,
+                        media,
+                        ..
                     } = c
                     {
+                        let output = if media.is_empty() {
+                            json!(output)
+                        } else {
+                            let mut parts = vec![json!({ "type": "input_text", "text": output })];
+                            for m in media {
+                                parts.push(responses_media_part(&m.media_type, &m.source)?);
+                            }
+                            json!(parts)
+                        };
                         let kind = if self.custom_calls.contains(call_id) {
                             "custom_tool_call_output"
                         } else {
@@ -772,6 +784,7 @@ impl Responses {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::with_tool_images;
     use manifatura_core::{Native, ToolChoice};
 
     fn req() -> ModelRequest {
@@ -800,6 +813,7 @@ mod tests {
                         call_id: "c1".into(),
                         output: "x".into(),
                         is_error: false,
+                        media: vec![],
                     }],
                 ),
             ],
@@ -990,11 +1004,13 @@ mod tests {
                             call_id: "c1".into(),
                             output: "done".into(),
                             is_error: false,
+                            media: vec![],
                         },
                         Content::ToolResult {
                             call_id: "c2".into(),
                             output: "x".into(),
                             is_error: false,
+                            media: vec![],
                         },
                     ],
                 ),
@@ -1079,5 +1095,26 @@ mod tests {
             ErrorKind::Auth
         );
         assert_eq!(kind_of("server_is_overloaded"), ErrorKind::Server);
+    }
+
+    #[test]
+    fn an_image_a_tool_returned_goes_in_its_output() {
+        let body = Responses::new("http://localhost")
+            .body(&with_tool_images("m", false))
+            .unwrap();
+        let outputs: Vec<&Value> = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["type"] == "function_call_output")
+            .map(|i| &i["output"])
+            .collect();
+        assert_eq!(
+            outputs[0][0],
+            json!({ "type": "input_text", "text": "a.png" })
+        );
+        assert_eq!(outputs[0][1]["type"], "input_image");
+        assert_eq!(outputs[0][1]["image_url"], "data:image/png;base64,AAAA");
+        assert_eq!(outputs[1][1]["image_url"], "data:image/png;base64,BBBB");
     }
 }

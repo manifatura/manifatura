@@ -57,6 +57,17 @@ pub fn info(id: &str) -> Option<ModelInfo> {
     )
 }
 
+fn media_part(media_type: &str, source: &MediaSource) -> Result<Value, ProviderError> {
+    match source {
+        MediaSource::Base64(data) => Ok(json!({"inlineData":{"mimeType":media_type,"data":data}})),
+        MediaSource::Url(url) => Ok(json!({"fileData":{"mimeType":media_type,"fileUri":url}})),
+        _ => Err(ProviderError::new(
+            ErrorKind::InvalidRequest,
+            "unsupported MediaSource variant",
+        )),
+    }
+}
+
 pub fn body(req: &ModelRequest) -> Result<Value, ProviderError> {
     let mut contents = Vec::new();
     let mut names = HashMap::new();
@@ -67,27 +78,16 @@ pub fn body(req: &ModelRequest) -> Result<Value, ProviderError> {
             "user"
         };
         let mut parts: Vec<Value> = Vec::new();
+        // What tools returned besides text, for models that take only text in a response.
+        let mut after: Vec<Value> = Vec::new();
         let mut first_call = true;
-        for block in &msg.content {
+        for (i, block) in msg.content.iter().enumerate() {
             let part = match block {
                 Content::Text { text, .. } if msg.role == Role::System => {
                     json!({"text":system_note_text(text)})
                 }
                 Content::Text { text, .. } => json!({"text":text}),
-                Content::Media { media_type, source } => match source {
-                    MediaSource::Base64(data) => {
-                        json!({"inlineData":{"mimeType":media_type,"data":data}})
-                    }
-                    MediaSource::Url(url) => {
-                        json!({"fileData":{"mimeType":media_type,"fileUri":url}})
-                    }
-                    _ => {
-                        return Err(ProviderError::new(
-                            ErrorKind::InvalidRequest,
-                            "unsupported MediaSource variant",
-                        ));
-                    }
-                },
+                Content::Media { media_type, source } => media_part(media_type, source)?,
                 Content::Thinking {
                     text,
                     native: Some(n),
@@ -117,9 +117,15 @@ pub fn body(req: &ModelRequest) -> Result<Value, ProviderError> {
                     call_id,
                     output,
                     is_error,
+                    media,
                 } => {
+                    let mut media = media
+                        .iter()
+                        .map(|m| media_part(&m.media_type, &m.source))
+                        .collect::<Result<Vec<_>, _>>()?;
                     let Some(name) = names.get(call_id) else {
                         parts.push(json!({"text":output}));
+                        parts.append(&mut media);
                         continue;
                     };
                     let response = if *is_error {
@@ -127,12 +133,20 @@ pub fn body(req: &ModelRequest) -> Result<Value, ProviderError> {
                     } else {
                         json!({"output":output})
                     };
-                    json!({"functionResponse":{"name":name,"response":response}})
+                    let mut part = json!({"functionResponse":{"name":name,"response":response}});
+                    if uses_levels(&req.model) && !media.is_empty() {
+                        part["functionResponse"]["parts"] = json!(media);
+                    } else if !media.is_empty() {
+                        after.push(json!({"text":crate::returned_by(msg, i)}));
+                        after.append(&mut media);
+                    }
+                    part
                 }
                 _ => continue,
             };
             parts.push(part);
         }
+        parts.append(&mut after);
         if !parts.is_empty() {
             contents.push(json!({"role":role,"parts":parts}));
         }
@@ -302,6 +316,7 @@ pub fn chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::with_tool_images;
     use manifatura_core::Message;
 
     #[test]
@@ -329,5 +344,33 @@ mod tests {
         assert_eq!(parts[0]["inlineData"]["mimeType"], "image/png");
         assert_eq!(parts[1]["fileData"]["fileUri"], "gs://bucket/spec.pdf");
         assert_eq!(parts[2]["inlineData"]["mimeType"], "audio/mp3");
+    }
+
+    #[test]
+    fn an_image_a_tool_returned_goes_where_the_model_takes_it() {
+        let image = |data: &str| json!({"inlineData":{"mimeType":"image/png","data":data}});
+        let new = body(&with_tool_images("gemini-3-pro", false)).unwrap();
+        let parts = new["contents"][2]["parts"].as_array().unwrap();
+        assert_eq!(
+            parts[0]["functionResponse"]["parts"],
+            json!([image("AAAA")])
+        );
+        assert_eq!(
+            parts[1]["functionResponse"]["parts"],
+            json!([image("BBBB")])
+        );
+        assert_eq!(parts.len(), 2);
+
+        let old = body(&with_tool_images("gemini-2.5-pro", false)).unwrap();
+        let parts = old["contents"][2]["parts"].as_array().unwrap();
+        assert!(parts[0]["functionResponse"].get("parts").is_none());
+        assert_eq!(parts[1]["functionResponse"]["response"]["output"], "b.png");
+        let after = [
+            json!({"text":"Returned by tool call 1 of 2 above:"}),
+            image("AAAA"),
+            json!({"text":"Returned by tool call 2 of 2 above:"}),
+            image("BBBB"),
+        ];
+        assert_eq!(parts[2..], after);
     }
 }

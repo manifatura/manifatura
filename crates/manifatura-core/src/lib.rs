@@ -63,7 +63,7 @@ pub use tool::{
     ToolOutcome, ToolResult, schema_for,
 };
 pub use types::{
-    Content, Effort, EffortChoice, ErrorKind, Grammar, GrammarSyntax, MediaSource, Message,
+    Content, Effort, EffortChoice, ErrorKind, Grammar, GrammarSyntax, Media, MediaSource, Message,
     ModelCall, ModelRequest, Native, OutputFormat, Phase, ProviderError, Response, Role,
     StopReason, StreamEvent, TEXT_INPUT, Timing, ToolCall, ToolChoice, ToolFormat, ToolSpec, Usage,
     system_note_text, text_input_schema,

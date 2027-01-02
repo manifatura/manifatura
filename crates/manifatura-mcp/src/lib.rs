@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use manifatura_core::{
-    Env, Process, SpawnSpec, Tool, ToolCx, ToolHandler, ToolOutcome, ToolResult, ToolSpec,
+    Env, Media, Process, SpawnSpec, Tool, ToolCx, ToolHandler, ToolOutcome, ToolResult, ToolSpec,
     async_trait,
 };
 use rmcp::ServiceExt;
@@ -534,12 +534,19 @@ impl McpServer {
         };
         match r.and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())) {
             Ok(result) => {
-                let text = content_text(&result);
-                if result["isError"].as_bool() == Some(true) {
+                let failed = result["isError"].as_bool() == Some(true);
+                // Opening images takes a while.
+                let read = tokio::task::spawn_blocking(move || content(&result)).await;
+                let (text, media) = match read {
+                    Ok(read) => read,
+                    Err(e) => return ToolResult::error(self.fail(&format!("{tool}: {e}"))),
+                };
+                let out = if failed {
                     ToolResult::error(text)
                 } else {
                     ToolResult::ok(text)
-                }
+                };
+                media.into_iter().fold(out, ToolResult::with_media)
             }
             Err(e) => ToolResult::error(self.fail(&format!("{tool}: {e}"))),
         }
@@ -677,9 +684,41 @@ fn tool_name(server: &str, tool: &str) -> String {
     name
 }
 
-/// The text of a `tools/call` result: text parts, structured content, and markers for the rest.
-fn content_text(result: &Value) -> String {
-    let mut parts = Vec::new();
+/// An image of a `tools/call` result: what the text says of it, and the image when it can be
+/// shown. The session sends it with each later request, so one that providers refuse would make
+/// them all fail.
+#[cfg(feature = "images")]
+fn image(part: &Value) -> (String, Option<Media>) {
+    use base64::Engine as _;
+    let data = part["data"].as_str().unwrap_or_default();
+    let opened = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| format!("its base64 is damaged: {e}"))
+        .and_then(|bytes| manifatura_tools::image::open(&bytes));
+    match opened {
+        Ok(image) => (format!("[{}]", image.about), Some(image.media)),
+        Err(why) => (format!("[{} left out: {why}]", marker(part)), None),
+    }
+}
+
+#[cfg(not(feature = "images"))]
+fn image(part: &Value) -> (String, Option<Media>) {
+    (format!("[{}]", marker(part)), None)
+}
+
+/// A part that isn't text, by its type: `image image/png`.
+fn marker(part: &Value) -> String {
+    let kind = part["type"].as_str().unwrap_or_default();
+    match part["mimeType"].as_str() {
+        Some(mime) => format!("{kind} {mime}"),
+        None => kind.into(),
+    }
+}
+
+/// The text of a `tools/call` result, which is text parts, structured content and markers for the
+/// rest, and its images.
+fn content(result: &Value) -> (String, Vec<Media>) {
+    let (mut parts, mut media) = (Vec::new(), Vec::new());
     for c in result["content"].as_array().into_iter().flatten() {
         match c["type"].as_str() {
             Some("text") => parts.push(c["text"].as_str().unwrap_or_default().to_string()),
@@ -693,25 +732,24 @@ fn content_text(result: &Value) -> String {
             Some("resource_link") => {
                 parts.push(format!("[resource {}]", c["uri"].as_str().unwrap_or("?")))
             }
-            Some(other) => parts.push(format!(
-                "[{other}{}]",
-                c["mimeType"]
-                    .as_str()
-                    .map(|m| format!(" {m}"))
-                    .unwrap_or_default()
-            )),
+            Some("image") => {
+                let (text, image) = image(c);
+                parts.push(text);
+                media.extend(image);
+            }
+            Some(_) => parts.push(format!("[{}]", marker(c))),
             None => {}
         }
     }
     if parts.is_empty()
         && let Some(s) = result.get("structuredContent")
     {
-        return s.to_string();
+        return (s.to_string(), media);
     }
     if parts.is_empty() {
-        return "ok".into();
+        return ("ok".into(), media);
     }
-    parts.join("\n")
+    (parts.join("\n"), media)
 }
 
 struct Remote {
@@ -736,14 +774,83 @@ mod tests {
         assert_eq!(tool_name("git hub", "list.repos"), "git_hub__list_repos");
         let r = json!({ "content": [
             { "type": "text", "text": "one" },
-            { "type": "image", "mimeType": "image/png", "data": "…" },
+            { "type": "audio", "mimeType": "audio/wav", "data": "UklGRg==" },
             { "type": "resource", "resource": { "uri": "file:///a", "text": "two" } },
         ]});
-        assert_eq!(content_text(&r), "one\n[image image/png]\ntwo");
+        assert_eq!(content(&r).0, "one\n[audio audio/wav]\ntwo");
         assert_eq!(
-            content_text(&json!({ "content": [], "structuredContent": { "n": 1 } })),
+            content(&json!({ "content": [], "structuredContent": { "n": 1 } })).0,
             "{\"n\":1}"
         );
+    }
+
+    #[cfg(feature = "images")]
+    #[test]
+    fn only_images_every_provider_takes_reach_the_model() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use image::{ImageFormat, RgbImage};
+        use manifatura_core::MediaSource;
+
+        let file = |w, h, kind| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            RgbImage::new(w, h).write_to(&mut out, kind).unwrap();
+            out.into_inner()
+        };
+        let part = |bytes: &[u8]| json!({ "type": "image", "mimeType": "image/png", "data": STANDARD.encode(bytes) });
+        let good = file(8, 4, ImageFormat::Png);
+        let (text, media) = content(&json!({ "content": [
+            { "type": "text", "text": "six" },
+            part(&good),
+            part(&good[..good.len() / 2]),
+            { "type": "image", "mimeType": "image/png", "data": "not base64!" },
+            part(&file(10_000, 100, ImageFormat::Png)),
+            // Says it is a PNG.
+            part(&file(8, 8, ImageFormat::Gif)),
+            { "type": "image", "mimeType": "image/tiff", "data": "TU0AKg==" },
+        ]}));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[..2], ["six", "[PNG image, 8x4 pixels]"]);
+        assert!(
+            lines[2].starts_with("[image image/png left out: "),
+            "{text}"
+        );
+        assert!(
+            lines[3].starts_with("[image image/png left out: its base64 is damaged"),
+            "{text}"
+        );
+        assert!(
+            lines[4].contains("10000x100 pixels, shown at 2000x20"),
+            "{text}"
+        );
+        assert_eq!(lines[5], "[GIF image, 8x8 pixels]");
+        assert_eq!(
+            lines[6],
+            "[image image/tiff left out: not a PNG, JPEG, GIF or WebP image]"
+        );
+        assert_eq!(lines.len(), 7);
+
+        let sizes: Vec<_> = media
+            .iter()
+            .map(|m| {
+                assert_eq!(m.media_type, "image/png");
+                let MediaSource::Base64(data) = &m.source else {
+                    panic!("inline")
+                };
+                let bytes = STANDARD.decode(data).unwrap();
+                let image = image::load_from_memory_with_format(&bytes, ImageFormat::Png).unwrap();
+                (image.width(), image.height())
+            })
+            .collect();
+        assert_eq!(sizes, [(8, 4), (2_000, 20), (8, 8)]);
+    }
+
+    #[cfg(not(feature = "images"))]
+    #[test]
+    fn without_the_feature_an_image_is_only_marked() {
+        let r =
+            json!({ "content": [{ "type": "image", "mimeType": "image/png", "data": "AAAA" }] });
+        assert_eq!(content(&r), ("[image image/png]".into(), vec![]));
     }
 
     #[test]

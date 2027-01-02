@@ -22,6 +22,7 @@
 //! | `mcp` | [`mcp`]: MCP servers' tools, over stdio or HTTP |
 //! | `pty` | Terminal support for [`tools::Local`]. [`tools::exec`] runs commands without a terminal with just `tools`. |
 //! | `fetch` | `web_fetch` in [`tools::fetch`]: a web page as Markdown, asking before it follows a redirect to another host. |
+//! | `images` | `read` in [`tools`] shows the model an image file (PNG, JPEG, GIF or WebP), and [`mcp`] the images servers return |
 //! | `mcp-oauth` | `mcp::oauth`: signing in to MCP servers that ask for OAuth |
 //! | `policy` | [`policy`]: allow, ask and deny rules for actions and the resources they act on (commands, paths, hosts), asking through [`actions::Approvals`] |
 //! | `snapshots` | [`snapshots`]: the files as each turn found them, in a git repository of their own, to restore later |

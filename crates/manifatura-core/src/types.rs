@@ -40,6 +40,36 @@ pub enum MediaSource {
     Url(String),
 }
 
+/// Media a tool returned with its text, such as the image a file holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Media {
+    /// The MIME type, e.g. `image/png`.
+    pub media_type: String,
+    /// Where the bytes come from.
+    pub source: MediaSource,
+}
+
+impl Media {
+    /// Media of a type, from a source.
+    pub fn new(media_type: impl Into<String>, source: MediaSource) -> Self {
+        Self {
+            media_type: media_type.into(),
+            source,
+        }
+    }
+
+    /// Inline base64-encoded media.
+    pub fn base64(media_type: impl Into<String>, base64: impl Into<String>) -> Self {
+        Self::new(media_type, MediaSource::Base64(base64.into()))
+    }
+
+    /// Whether it is an image.
+    pub fn is_image(&self) -> bool {
+        self.media_type.starts_with("image/")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 /// One block of a message.
@@ -82,6 +112,9 @@ pub enum Content {
         /// Whether the call failed (or was denied).
         #[serde(default, skip_serializing_if = "is_false")]
         is_error: bool,
+        /// What the tool returned besides text, which the model sees after the output.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<Media>,
     },
     /// Non-text media content (images, PDFs, audio clips).
     Media {

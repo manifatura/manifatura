@@ -131,7 +131,7 @@ impl OpenAi {
         r
     }
 
-    /// The server's `/models`, and llama.cpp's context size when it lists none.
+    /// The server's `/models`, and what llama.cpp says of its model when that lists no context size.
     async fn list(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         let client = self.http.client();
         let get = |url: String| {
@@ -159,20 +159,16 @@ impl OpenAi {
             .or(listing["models"].as_array())
             .cloned()
             .unwrap_or_default();
-        // llama.cpp says the context it was started with at `/props`, next to `/v1`.
-        let mut served_context = None;
+        // llama.cpp says the context it was started with, and whether its model reads images, at
+        // `/props`, next to `/v1`.
+        let mut served = Value::Null;
         if entries.iter().any(|m| context_of(m).is_none())
             && let Some(root) = self.base.strip_suffix("/v1")
             && let Ok(props) = get(format!("{root}/props")).await
         {
-            served_context = props["default_generation_settings"]["n_ctx"]
-                .as_u64()
-                .map(|n| n as u32);
+            served = props;
         }
-        Ok(entries
-            .iter()
-            .filter_map(|m| listed(m, served_context))
-            .collect())
+        Ok(entries.iter().filter_map(|m| listed(m, &served)).collect())
     }
 }
 
@@ -185,19 +181,19 @@ fn context_of(m: &Value) -> Option<u32> {
         .map(|n| n as u32)
 }
 
-/// A model from a `/models` listing, with what it says of the model.
-fn listed(m: &Value, served_context: Option<u32>) -> Option<ModelInfo> {
+/// A model from a `/models` listing, with what it says of the model, and what `served`,
+/// llama.cpp's `/props`, adds.
+fn listed(m: &Value, served: &Value) -> Option<ModelInfo> {
     let id = m["id"].as_str().filter(|id| !id.is_empty())?;
     let name = m["name"].as_str().unwrap_or_else(|| file_name(id));
-    let images = m["architecture"]["input_modalities"]
-        .as_array()
-        .is_some_and(|ms| ms.iter().any(|x| x == "image"));
-    let mut info = ModelInfo::new(id)
-        .name(name)
-        .reasoning(reasoning_of(m))
-        .images(images);
+    let mut info = ModelInfo::new(id).name(name).reasoning(reasoning_of(m));
     // What the server doesn't say stays unknown.
-    info.context_window = context_of(m).or(served_context);
+    info.images = m["architecture"]["input_modalities"]
+        .as_array()
+        .map(|ms| ms.iter().any(|x| x == "image"))
+        .or(served["modalities"]["vision"].as_bool());
+    let served_context = served["default_generation_settings"]["n_ctx"].as_u64();
+    info.context_window = context_of(m).or(served_context.map(|n| n as u32));
     info.max_output = m["top_provider"]["max_completion_tokens"]
         .as_u64()
         .map(|n| n as u32);
@@ -383,15 +379,30 @@ fn push_message(
 ) -> Result<(), ProviderError> {
     match m.role {
         Role::Tool => {
-            for c in &m.content {
+            // A tool message takes text only, and the tool messages of a batch stay together:
+            // what they returned besides text follows them, as the user's.
+            let mut after = Vec::new();
+            for (i, c) in m.content.iter().enumerate() {
                 // The API has no error mark on a tool result: the output goes as it is, and an
                 // app that wants the model to read a failure as one words it in a hook.
                 if let Content::ToolResult {
-                    call_id, output, ..
+                    call_id,
+                    output,
+                    media,
+                    ..
                 } = c
                 {
                     out.push(json!({ "role": "tool", "tool_call_id": call_id, "content": output }));
+                    if !media.is_empty() {
+                        after.push(json!({ "type": "text", "text": crate::returned_by(m, i) }));
+                    }
+                    for m in media {
+                        after.push(openai_media_part(&m.media_type, &m.source)?);
+                    }
                 }
+            }
+            if !after.is_empty() {
+                out.push(json!({ "role": "user", "content": after }));
             }
         }
         Role::Assistant => {
@@ -786,6 +797,7 @@ impl OpenAi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::with_tool_images;
     use manifatura_core::{Native, ToolChoice, ToolSpec};
 
     #[test]
@@ -954,10 +966,11 @@ mod tests {
             "supported_parameters": ["tools", "reasoning"],
             "reasoning": { "supported_efforts": ["high", "low", "none", "medium"], "mandatory": true }
         });
-        let m = listed(&openrouter, None).unwrap();
+        let none = Value::Null;
+        let m = listed(&openrouter, &none).unwrap();
         assert_eq!(
             (m.context_window, m.max_output, m.images),
-            (Some(1_000_000), Some(128_000), true)
+            (Some(1_000_000), Some(128_000), Some(true))
         );
         assert_eq!(m.name, "Claude X");
         assert_eq!(
@@ -967,23 +980,49 @@ mod tests {
 
         let optional = json!({ "id": "x", "reasoning": { "supported_efforts": ["none", "low"] } });
         assert_eq!(
-            listed(&optional, None).unwrap().reasoning.levels(),
+            listed(&optional, &none).unwrap().reasoning.levels(),
             [Effort::Off, Effort::Low]
         );
         let plain = json!({ "id": "y", "supported_parameters": ["tools"] });
-        assert_eq!(listed(&plain, None).unwrap().reasoning, Reasoning::None);
+        assert_eq!(listed(&plain, &none).unwrap().reasoning, Reasoning::None);
 
         let llama = json!({ "id": "/models/Qwen3.5-9B-Q4_K_M.gguf" });
-        let m = listed(&llama, Some(16_384)).unwrap();
+        let props = json!({
+            "default_generation_settings": { "n_ctx": 16_384 }, "modalities": { "vision": false }
+        });
+        let m = listed(&llama, &props).unwrap();
+        assert_eq!(m.images, Some(false));
         assert_eq!(
             (m.name.as_str(), m.context_window, m.max_output),
             ("Qwen3.5-9B-Q4_K_M", Some(16_384), None)
         );
         assert_eq!(m.reasoning, Reasoning::Unknown);
         let vllm = json!({ "id": "qwen", "max_model_len": 32_768 });
-        assert_eq!(listed(&vllm, None).unwrap().context_window, Some(32_768));
-        let bare = listed(&json!({ "id": "z" }), None).unwrap();
+        assert_eq!(listed(&vllm, &none).unwrap().context_window, Some(32_768));
+        let bare = listed(&json!({ "id": "z" }), &none).unwrap();
         assert_eq!((bare.context_window, bare.max_output), (None, None));
-        assert!(listed(&json!({ "name": "no id" }), None).is_none());
+        assert_eq!(bare.images, None);
+        let text = json!({ "id": "t", "architecture": { "input_modalities": ["text"] } });
+        assert_eq!(listed(&text, &none).unwrap().images, Some(false));
+        assert!(listed(&json!({ "name": "no id" }), &none).is_none());
+    }
+
+    #[test]
+    fn an_image_a_tool_returned_follows_the_batch_as_the_users() {
+        let body = body(&with_tool_images("m", false), &Compat::default()).unwrap();
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs[2]["content"], "a.png");
+        assert_eq!(msgs[3]["tool_call_id"], "c2");
+        assert_eq!(msgs[4]["role"], "user");
+        assert_eq!(
+            msgs[4]["content"],
+            json!([
+                { "type": "text", "text": "Returned by tool call 1 of 2 above:" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } },
+                { "type": "text", "text": "Returned by tool call 2 of 2 above:" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,BBBB" } },
+            ])
+        );
+        assert_eq!(msgs.len(), 5);
     }
 }

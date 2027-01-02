@@ -132,6 +132,7 @@ fn request() -> ModelRequest {
                 call_id: "t0".into(),
                 output: "nothing".into(),
                 is_error: true,
+                media: vec![],
             }],
         ),
         Message::system_note("Tools now available: refund."),
@@ -213,6 +214,7 @@ async fn google_round_trip<P: Provider>(prefix: &str, provider: impl FnOnce(Stri
                 call_id: c.id,
                 output: "ok".into(),
                 is_error: false,
+                media: vec![],
             })
             .collect(),
     ));
@@ -1338,6 +1340,7 @@ mod anthropic {
                 call_id: "toolu_2".into(),
                 output: "ok".into(),
                 is_error: false,
+                media: vec![],
             }],
         ));
         let (_, r) = collect(&p, req).await;

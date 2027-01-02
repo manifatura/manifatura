@@ -357,6 +357,7 @@ mod tests {
                 call_id: id.into(),
                 output: "ok".into(),
                 is_error: false,
+                media: vec![],
             }],
         )
     }
@@ -424,6 +425,7 @@ mod tests {
                     call_id: id.into(),
                     output: big.clone(),
                     is_error: false,
+                    media: vec![],
                 }],
             )
         };

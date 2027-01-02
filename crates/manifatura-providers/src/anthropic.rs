@@ -440,7 +440,7 @@ fn push_message(
     }
     let (role, blocks) = match m.role {
         Role::Assistant => ("assistant", assistant_blocks(m)),
-        Role::Tool => ("user", tool_result_blocks(m)),
+        Role::Tool => ("user", tool_result_blocks(m)?),
         Role::User | Role::System => ("user", user_blocks(m)?),
     };
     if blocks.is_empty() {
@@ -489,27 +489,46 @@ fn assistant_blocks(m: &Message) -> Vec<Value> {
         .collect()
 }
 
-fn tool_result_blocks(m: &Message) -> Vec<Value> {
-    m.content
-        .iter()
-        .filter_map(|c| match c {
-            Content::ToolResult {
-                call_id,
-                output,
-                is_error,
-            } => {
-                let mut b = json!({ "type": "tool_result", "tool_use_id": call_id });
-                if !output.is_empty() {
-                    b["content"] = json!(output);
-                }
-                if *is_error {
-                    b["is_error"] = json!(true);
-                }
-                Some(b)
+fn tool_result_blocks(m: &Message) -> Result<Vec<Value>, ProviderError> {
+    let mut out = Vec::new();
+    // A failed result takes text only: what else it returned follows the results.
+    let mut after = Vec::new();
+    for (i, c) in m.content.iter().enumerate() {
+        let Content::ToolResult {
+            call_id,
+            output,
+            is_error,
+            media,
+        } = c
+        else {
+            continue;
+        };
+        let media = media
+            .iter()
+            .map(|m| anthropic_media_block(&m.media_type, &m.source))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut b = json!({ "type": "tool_result", "tool_use_id": call_id });
+        if !output.is_empty() {
+            b["content"] = json!(output);
+        }
+        if *is_error {
+            b["is_error"] = json!(true);
+            if !media.is_empty() {
+                after.push(json!({ "type": "text", "text": crate::returned_by(m, i) }));
             }
-            _ => None,
-        })
-        .collect()
+            after.extend(media);
+        } else if !media.is_empty() {
+            let mut blocks = Vec::new();
+            if !output.is_empty() {
+                blocks.push(json!({ "type": "text", "text": output }));
+            }
+            blocks.extend(media);
+            b["content"] = json!(blocks);
+        }
+        out.push(b);
+    }
+    out.extend(after);
+    Ok(out)
 }
 
 fn user_blocks(m: &Message) -> Result<Vec<Value>, ProviderError> {
@@ -816,6 +835,7 @@ impl Anthropic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::with_tool_images;
     use manifatura_core::{Native, ToolSpec};
 
     fn req() -> ModelRequest {
@@ -851,6 +871,7 @@ mod tests {
                         call_id: "c1".into(),
                         output: "x".into(),
                         is_error: true,
+                        media: vec![],
                     }],
                 ),
                 Message::system_note("note"),
@@ -1116,5 +1137,34 @@ mod tests {
             ),
             ErrorKind::ContextOverflow
         );
+    }
+
+    #[test]
+    fn an_image_a_tool_returned_goes_in_its_result_unless_it_failed() {
+        let image = |data: &str| json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": data } });
+        let blocks = |is_error| {
+            let mut out = Vec::new();
+            for m in &with_tool_images("m", is_error).messages {
+                push_message(&mut out, m, false).unwrap();
+            }
+            out[2]["content"].as_array().unwrap().clone()
+        };
+        let ok = blocks(false);
+        assert_eq!(
+            ok[0]["content"],
+            json!([{ "type": "text", "text": "a.png" }, image("AAAA")])
+        );
+        assert_eq!(ok.len(), 2);
+        // The API takes only text in a failed result.
+        let failed = blocks(true);
+        assert_eq!(failed[0]["content"], "a.png");
+        assert_eq!(failed[1]["tool_use_id"], "c2");
+        let after = [
+            json!({ "type": "text", "text": "Returned by tool call 1 of 2 above:" }),
+            image("AAAA"),
+            json!({ "type": "text", "text": "Returned by tool call 2 of 2 above:" }),
+            image("BBBB"),
+        ];
+        assert_eq!(failed[2..], after);
     }
 }

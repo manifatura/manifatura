@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use manifatura_actions::{Answer, Question};
-use manifatura_core::{SessionId, ToolCall, ToolFailure, ToolResult, new_id};
+use manifatura_core::{Media, SessionId, ToolCall, ToolFailure, ToolResult, new_id};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
@@ -21,6 +21,8 @@ mod tool_result_serde {
         is_error: bool,
         #[serde(default)]
         terminate: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<Media>,
     }
 
     pub fn serialize<S: Serializer>(r: &ToolResult, s: S) -> Result<S::Ok, S::Error> {
@@ -28,17 +30,18 @@ mod tool_result_serde {
             output: r.output.clone(),
             is_error: r.is_error,
             terminate: r.terminate,
+            media: r.media.clone(),
         }
         .serialize(s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ToolResult, D::Error> {
         let w = Wire::deserialize(d)?;
-        Ok(ToolResult {
-            output: w.output,
-            is_error: w.is_error,
-            terminate: w.terminate,
-        })
+        let mut r = ToolResult::ok(w.output);
+        r.is_error = w.is_error;
+        r.terminate = w.terminate;
+        r.media = w.media;
+        Ok(r)
     }
 }
 
@@ -808,5 +811,22 @@ impl Storage for FileStorage {
         })
         .await
         .map_err(|e| StorageError::Io(e.to_string()))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    struct Kept(#[serde(with = "tool_result_serde")] ToolResult);
+
+    #[test]
+    fn a_kept_result_has_its_media_and_an_older_one_reads() {
+        let result = ToolResult::ok("a.png").with_media(Media::base64("image/png", "iVBO"));
+        let kept = serde_json::to_string(&Kept(result.clone())).unwrap();
+        assert_eq!(serde_json::from_str::<Kept>(&kept).unwrap().0, result);
+        let old: Kept = serde_json::from_str(r#"{"output":"a","is_error":true}"#).unwrap();
+        assert_eq!(old.0, ToolResult::error("a"));
     }
 }
