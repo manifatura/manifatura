@@ -143,7 +143,7 @@ pub fn read() -> Tool {
 /// The image with its file's name, which tells it from others read at the same time.
 #[cfg(feature = "images")]
 async fn show(shown: String, bytes: Vec<u8>, kind: ::image::ImageFormat) -> ToolResult {
-    let opened = tokio::task::spawn_blocking(move || crate::image::open(&bytes, kind)).await;
+    let opened = tokio::task::spawn_blocking(move || crate::image::open_as(&bytes, kind)).await;
     match opened.unwrap_or_else(|e| Err(e.to_string())) {
         Ok(image) => ToolResult::ok(format!("{shown}: {}.", image.about)).with_media(image.media),
         Err(why) => ToolResult::error(format!(

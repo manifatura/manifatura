@@ -6,7 +6,7 @@ Releases up to 0.13.0, when every crate was released together at one version, ar
 
 ## Unreleased
 
-- `images` feature: `read` shows the model a PNG, JPEG, GIF or WebP file, made smaller where providers need it. Without the feature it is a binary file, as before.
+- `images` feature: `read` shows the model a PNG, JPEG, GIF or WebP file, made smaller where providers need it. Without the feature it is a binary file, as before. `image::open` does the same for a tool of your own.
 - Requires the next `manifatura-core`.
 
 ## 0.14.6

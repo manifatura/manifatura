@@ -3011,13 +3011,20 @@ async fn an_image_a_tool_returned_is_kept_and_goes_to_models_that_read_images() 
             async move { Ok::<_, ToolError>(ToolResult::ok("shot.png").with_media(image)) }
         },
     ));
-    // Nobody said of "unknown" whether it reads images.
-    for (model, seen) in [("eyes", true), ("blind", false), ("unknown", true)] {
+    // Nobody said of "listed" or "unknown" whether they read images.
+    let models = [
+        ("eyes", true),
+        ("blind", false),
+        ("listed", true),
+        ("unknown", true),
+    ];
+    for (model, seen) in models {
         let p = ScriptedProvider::new()
             .call("shot", json!({}))
             .text("done")
             .model(ModelInfo::new("eyes").images(true))
-            .model(ModelInfo::new("blind"));
+            .model(ModelInfo::new("blind").images(false))
+            .model(ModelInfo::new("listed"));
         let store = mem();
         let rt = Runtime::builder()
             .provider(p.clone())
@@ -3046,6 +3053,46 @@ async fn an_image_a_tool_returned_is_kept_and_goes_to_models_that_read_images() 
             "{model}: the session keeps it"
         );
     }
+}
+
+#[tokio::test]
+async fn an_image_comes_back_when_the_session_returns_to_a_model_that_reads_images() {
+    let image = Media::base64("image/png", "iVBO");
+    let returned = image.clone();
+    let agent = Agent::new("x").tool(Tool::new("shot", "Takes a screenshot.").run(
+        move |_: Empty, _| {
+            let image = returned.clone();
+            async move { Ok::<_, ToolError>(ToolResult::ok("shot.png").with_media(image)) }
+        },
+    ));
+    let p = ScriptedProvider::new()
+        .call("shot", json!({}))
+        .text("one")
+        .text("two")
+        .text("three")
+        .model(ModelInfo::new("eyes").images(true))
+        .model(ModelInfo::new("blind").images(false));
+    let rt = Runtime::builder()
+        .provider(p.clone())
+        .store(mem())
+        .model("eyes")
+        .build();
+    let s = rt.session(&agent, SessionId::new());
+    s.prompt("look").await.unwrap().wait().await.unwrap();
+    for model in ["blind", "eyes"] {
+        s.set_model(model).await.unwrap();
+        s.prompt("again").await.unwrap().wait().await.unwrap();
+    }
+    let seen: Vec<bool> = p.requests()[1..]
+        .iter()
+        .map(|r| {
+            let mut blocks = r.messages.iter().flat_map(|m| &m.content);
+            blocks.any(
+                |c| matches!(c, Content::ToolResult { media, .. } if *media == [image.clone()]),
+            )
+        })
+        .collect();
+    assert_eq!(seen, [true, false, true]);
 }
 
 #[derive(Deserialize, JsonSchema)]

@@ -784,6 +784,7 @@ impl Responses {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::with_tool_images;
     use manifatura_core::{Native, ToolChoice};
 
     fn req() -> ModelRequest {
@@ -1096,41 +1097,10 @@ mod tests {
         assert_eq!(kind_of("server_is_overloaded"), ErrorKind::Server);
     }
 
-    /// A batch of two calls, whose first result holds an image.
-    fn with_tool_image(model: &str, is_error: bool) -> ModelRequest {
-        let call = |id: &str| Content::ToolCall {
-            id: id.into(),
-            name: "read".into(),
-            input: json!({}),
-        };
-        let result =
-            |id: &str, output: &str, media: Vec<manifatura_core::Media>| Content::ToolResult {
-                call_id: id.into(),
-                output: output.into(),
-                is_error: is_error && !media.is_empty(),
-                media,
-            };
-        let image = manifatura_core::Media::base64("image/png", "iVBO");
-        ModelRequest::new(
-            model,
-            vec![
-                Message::user("look"),
-                Message::new(Role::Assistant, vec![call("c1"), call("c2")]),
-                Message::new(
-                    Role::Tool,
-                    vec![
-                        result("c1", "a.png: PNG image.", vec![image]),
-                        result("c2", "text", vec![]),
-                    ],
-                ),
-            ],
-        )
-    }
-
     #[test]
     fn an_image_a_tool_returned_goes_in_its_output() {
         let body = Responses::new("http://localhost")
-            .body(&with_tool_image("m", false))
+            .body(&with_tool_images("m", false))
             .unwrap();
         let outputs: Vec<&Value> = body["input"]
             .as_array()
@@ -1141,10 +1111,10 @@ mod tests {
             .collect();
         assert_eq!(
             outputs[0][0],
-            json!({ "type": "input_text", "text": "a.png: PNG image." })
+            json!({ "type": "input_text", "text": "a.png" })
         );
         assert_eq!(outputs[0][1]["type"], "input_image");
-        assert_eq!(outputs[0][1]["image_url"], "data:image/png;base64,iVBO");
-        assert_eq!(outputs[1], "text");
+        assert_eq!(outputs[0][1]["image_url"], "data:image/png;base64,AAAA");
+        assert_eq!(outputs[1][1]["image_url"], "data:image/png;base64,BBBB");
     }
 }

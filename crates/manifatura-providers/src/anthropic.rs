@@ -493,7 +493,7 @@ fn tool_result_blocks(m: &Message) -> Result<Vec<Value>, ProviderError> {
     let mut out = Vec::new();
     // A failed result takes text only: what else it returned follows the results.
     let mut after = Vec::new();
-    for c in &m.content {
+    for (i, c) in m.content.iter().enumerate() {
         let Content::ToolResult {
             call_id,
             output,
@@ -513,6 +513,9 @@ fn tool_result_blocks(m: &Message) -> Result<Vec<Value>, ProviderError> {
         }
         if *is_error {
             b["is_error"] = json!(true);
+            if !media.is_empty() {
+                after.push(json!({ "type": "text", "text": crate::returned_by(m, i) }));
+            }
             after.extend(media);
         } else if !media.is_empty() {
             let mut blocks = Vec::new();
@@ -832,6 +835,7 @@ impl Anthropic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::with_tool_images;
     use manifatura_core::{Native, ToolSpec};
 
     fn req() -> ModelRequest {
@@ -1135,43 +1139,12 @@ mod tests {
         );
     }
 
-    /// A batch of two calls, whose first result holds an image.
-    fn with_tool_image(model: &str, is_error: bool) -> ModelRequest {
-        let call = |id: &str| Content::ToolCall {
-            id: id.into(),
-            name: "read".into(),
-            input: json!({}),
-        };
-        let result =
-            |id: &str, output: &str, media: Vec<manifatura_core::Media>| Content::ToolResult {
-                call_id: id.into(),
-                output: output.into(),
-                is_error: is_error && !media.is_empty(),
-                media,
-            };
-        let image = manifatura_core::Media::base64("image/png", "iVBO");
-        ModelRequest::new(
-            model,
-            vec![
-                Message::user("look"),
-                Message::new(Role::Assistant, vec![call("c1"), call("c2")]),
-                Message::new(
-                    Role::Tool,
-                    vec![
-                        result("c1", "a.png: PNG image.", vec![image]),
-                        result("c2", "text", vec![]),
-                    ],
-                ),
-            ],
-        )
-    }
-
     #[test]
     fn an_image_a_tool_returned_goes_in_its_result_unless_it_failed() {
-        let image = json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBO" } });
+        let image = |data: &str| json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": data } });
         let blocks = |is_error| {
             let mut out = Vec::new();
-            for m in &with_tool_image("m", is_error).messages {
+            for m in &with_tool_images("m", is_error).messages {
                 push_message(&mut out, m, false).unwrap();
             }
             out[2]["content"].as_array().unwrap().clone()
@@ -1179,13 +1152,19 @@ mod tests {
         let ok = blocks(false);
         assert_eq!(
             ok[0]["content"],
-            json!([{ "type": "text", "text": "a.png: PNG image." }, image])
+            json!([{ "type": "text", "text": "a.png" }, image("AAAA")])
         );
         assert_eq!(ok.len(), 2);
         // The API takes only text in a failed result.
         let failed = blocks(true);
-        assert_eq!(failed[0]["content"], "a.png: PNG image.");
+        assert_eq!(failed[0]["content"], "a.png");
         assert_eq!(failed[1]["tool_use_id"], "c2");
-        assert_eq!(failed[2], image);
+        let after = [
+            json!({ "type": "text", "text": "Returned by tool call 1 of 2 above:" }),
+            image("AAAA"),
+            json!({ "type": "text", "text": "Returned by tool call 2 of 2 above:" }),
+            image("BBBB"),
+        ];
+        assert_eq!(failed[2..], after);
     }
 }

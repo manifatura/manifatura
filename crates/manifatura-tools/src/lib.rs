@@ -23,7 +23,8 @@ pub mod exec;
 pub mod fetch;
 mod files;
 #[cfg(feature = "images")]
-mod image;
+#[cfg_attr(docsrs, doc(cfg(feature = "images")))]
+pub mod image;
 #[cfg(feature = "local")]
 mod local;
 mod patch;

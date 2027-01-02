@@ -49,18 +49,19 @@ pub struct ModelInfo {
     /// The reasoning levels it accepts.
     #[serde(default)]
     pub reasoning: Reasoning,
-    /// Whether it reads images. Where this is `false`, a note goes in place of an image a tool
-    /// returned ([`ToolResult::with_media`](crate::ToolResult::with_media)).
-    #[serde(default)]
-    pub images: bool,
+    /// Whether it reads images; `None` when nobody said. Only where this is `Some(false)` does a
+    /// note go in place of an image a tool returned
+    /// ([`ToolResult::with_media`](crate::ToolResult::with_media)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<bool>,
     /// Whether it supports structured JSON Schema outputs ([`OutputFormat`](crate::OutputFormat)).
     #[serde(default)]
     pub structured_output: bool,
 }
 
 impl ModelInfo {
-    /// A model named by its id, whose limits and reasoning levels are unknown and which reads
-    /// no images.
+    /// A model named by its id, of which nothing else is known: not its limits, its reasoning
+    /// levels or whether it reads images.
     pub fn new(id: impl Into<String>) -> Self {
         let id = id.into();
         Self {
@@ -69,7 +70,7 @@ impl ModelInfo {
             context_window: None,
             max_output: None,
             reasoning: Reasoning::Unknown,
-            images: false,
+            images: None,
             structured_output: false,
         }
     }
@@ -100,7 +101,7 @@ impl ModelInfo {
 
     /// Whether it reads images.
     pub fn images(mut self, images: bool) -> Self {
-        self.images = images;
+        self.images = Some(images);
         self
     }
 

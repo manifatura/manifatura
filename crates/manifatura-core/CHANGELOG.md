@@ -8,6 +8,7 @@ Releases up to 0.13.0, when every crate was released together at one version, ar
 
 - `ToolResult::with_media` and `Media`: a tool can return an image, or other media, with its text. The session keeps it. A model whose `ModelInfo` says it reads no images gets a note in its place.
 - Breaking: `ToolResult` has a `media` field and is `#[non_exhaustive]`: build one with `ToolResult::ok` or `ToolResult::error`. `Content::ToolResult` has a `media` field, left out of stored JSON when empty, so sessions kept by earlier versions still read.
+- Breaking: `ModelInfo::images` is an `Option<bool>`, `None` when nobody said whether the model reads images. `ModelInfo::images(true)` still builds it.
 
 ## 0.14.2
 

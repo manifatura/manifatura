@@ -283,7 +283,7 @@ async fn body(
             .rt
             .provider
             .model_info(&request.model)
-            .is_some_and(|info| !info.images)
+            .is_some_and(|info| info.images == Some(false))
         {
             without_images(&mut request.messages);
         }
@@ -604,7 +604,7 @@ fn for_model(messages: &mut [Message], model: &str) {
 }
 
 /// What a model that reads no images gets in place of one a tool returned.
-const NO_IMAGE: &str = "[image left out: this model is not known to read images]";
+const NO_IMAGE: &str = "[image left out: this model reads no images]";
 
 /// Puts a note in place of each image a tool returned. The session keeps them, for another
 /// model to see.

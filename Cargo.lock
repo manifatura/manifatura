@@ -1394,7 +1394,10 @@ dependencies = [
 name = "manifatura-mcp"
 version = "0.14.1"
 dependencies = [
+ "base64 0.23.1",
+ "image",
  "manifatura-core",
+ "manifatura-tools",
  "reqwest",
  "rmcp",
  "rustls",

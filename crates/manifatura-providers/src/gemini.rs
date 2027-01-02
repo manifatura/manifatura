@@ -81,7 +81,7 @@ pub fn body(req: &ModelRequest) -> Result<Value, ProviderError> {
         // What tools returned besides text, for models that take only text in a response.
         let mut after: Vec<Value> = Vec::new();
         let mut first_call = true;
-        for block in &msg.content {
+        for (i, block) in msg.content.iter().enumerate() {
             let part = match block {
                 Content::Text { text, .. } if msg.role == Role::System => {
                     json!({"text":system_note_text(text)})
@@ -137,8 +137,7 @@ pub fn body(req: &ModelRequest) -> Result<Value, ProviderError> {
                     if uses_levels(&req.model) && !media.is_empty() {
                         part["functionResponse"]["parts"] = json!(media);
                     } else if !media.is_empty() {
-                        let of = output.lines().next().unwrap_or_default();
-                        after.push(json!({"text":format!("Returned by {name}: {of}")}));
+                        after.push(json!({"text":crate::returned_by(msg, i)}));
                         after.append(&mut media);
                     }
                     part
@@ -317,6 +316,7 @@ pub fn chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::with_tool_images;
     use manifatura_core::Message;
 
     #[test]
@@ -346,50 +346,31 @@ mod tests {
         assert_eq!(parts[2]["inlineData"]["mimeType"], "audio/mp3");
     }
 
-    /// A batch of two calls, whose first result holds an image.
-    fn with_tool_image(model: &str, is_error: bool) -> ModelRequest {
-        let call = |id: &str| Content::ToolCall {
-            id: id.into(),
-            name: "read".into(),
-            input: json!({}),
-        };
-        let result =
-            |id: &str, output: &str, media: Vec<manifatura_core::Media>| Content::ToolResult {
-                call_id: id.into(),
-                output: output.into(),
-                is_error: is_error && !media.is_empty(),
-                media,
-            };
-        let image = manifatura_core::Media::base64("image/png", "iVBO");
-        ModelRequest::new(
-            model,
-            vec![
-                Message::user("look"),
-                Message::new(Role::Assistant, vec![call("c1"), call("c2")]),
-                Message::new(
-                    Role::Tool,
-                    vec![
-                        result("c1", "a.png: PNG image.", vec![image]),
-                        result("c2", "text", vec![]),
-                    ],
-                ),
-            ],
-        )
-    }
-
     #[test]
     fn an_image_a_tool_returned_goes_where_the_model_takes_it() {
-        let image = json!({"inlineData":{"mimeType":"image/png","data":"iVBO"}});
-        let new = body(&with_tool_image("gemini-3-pro", false)).unwrap();
+        let image = |data: &str| json!({"inlineData":{"mimeType":"image/png","data":data}});
+        let new = body(&with_tool_images("gemini-3-pro", false)).unwrap();
         let parts = new["contents"][2]["parts"].as_array().unwrap();
-        assert_eq!(parts[0]["functionResponse"]["parts"], json!([image]));
+        assert_eq!(
+            parts[0]["functionResponse"]["parts"],
+            json!([image("AAAA")])
+        );
+        assert_eq!(
+            parts[1]["functionResponse"]["parts"],
+            json!([image("BBBB")])
+        );
         assert_eq!(parts.len(), 2);
 
-        let old = body(&with_tool_image("gemini-2.5-pro", false)).unwrap();
+        let old = body(&with_tool_images("gemini-2.5-pro", false)).unwrap();
         let parts = old["contents"][2]["parts"].as_array().unwrap();
         assert!(parts[0]["functionResponse"].get("parts").is_none());
-        assert_eq!(parts[1]["functionResponse"]["response"]["output"], "text");
-        assert_eq!(parts[2]["text"], "Returned by read: a.png: PNG image.");
-        assert_eq!(parts[3], image);
+        assert_eq!(parts[1]["functionResponse"]["response"]["output"], "b.png");
+        let after = [
+            json!({"text":"Returned by tool call 1 of 2 above:"}),
+            image("AAAA"),
+            json!({"text":"Returned by tool call 2 of 2 above:"}),
+            image("BBBB"),
+        ];
+        assert_eq!(parts[2..], after);
     }
 }

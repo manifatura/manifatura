@@ -7,7 +7,7 @@ Releases up to 0.13.0, when every crate was released together at one version, ar
 ## Unreleased
 
 - Every built-in provider sends what a tool returned besides text. Anthropic, OpenAI's Responses API and Gemini 3 and later take it in the tool's result; over Chat Completions and for older Gemini models it follows the results, labelled with the call it came from.
-- `ModelOverride::images`: set it when you override anything of a model its provider doesn't describe; unset, tools' images don't reach that model.
+- A listing that doesn't say whether a model reads images leaves `ModelInfo::images` unknown. llama.cpp's is read from its `/props`.
 - Requires the next `manifatura-core`.
 
 ## 0.14.2

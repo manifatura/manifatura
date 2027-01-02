@@ -6,7 +6,7 @@ Releases up to 0.13.0, when every crate was released together at one version, ar
 
 ## Unreleased
 
-- Images a server returns (PNG, JPEG, GIF or WebP, up to 4.5 MB of base64) reach the model, which until now only read that there was one.
+- `images` feature: images a server returns (PNG, JPEG, GIF or WebP) reach the model, checked and made to fit what providers take. The text says what each one is, or why it was left out. Without the feature the model only reads that there was one, as before.
 - Requires the next `manifatura-core`.
 
 ## 0.14.1

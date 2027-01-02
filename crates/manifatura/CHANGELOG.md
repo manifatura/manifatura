@@ -6,7 +6,7 @@ Releases up to 0.13.0, when every crate was released together at one version, ar
 
 ## Unreleased
 
-- `images` feature: `tools::read` shows the model an image file.
+- `images` feature: `tools::read` shows the model an image file, `mcp` the images servers return, and `tools::image::open` readies one for a tool of your own.
 
 ## 0.14.0
 

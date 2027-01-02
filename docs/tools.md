@@ -99,7 +99,7 @@ A tool that panics, or gets input that doesn't fit, ends with a `ToolFailure` (`
 | `.keep_results()` | Its results stay relevant for the rest of the task, so `kit::compaction::drop_old_results` and `trim_results` leave them whole (the `skill` tool of [skills](skills.md) does this). |
 | `.guideline(text)` | A line for the system prompt on when and how to use the tool (see [system prompts](system-prompts.md)). |
 
-A tool returning `ToolResult::ok(text).with_media(Media::base64("image/png", data))` shows the model an image with its text. Name the image in the text, since that is how the model tells several apart. The session keeps it and sends it again on each later request, until `kit::compaction` drops or summarises the result; keep it under 2000 pixels a side and 4.5 MB of base64, which every built-in provider takes. A model whose `ModelInfo` says it reads no images gets a note in its place.
+A tool returning `ToolResult::ok(text).with_media(Media::base64("image/png", data))` shows the model an image with its text. Name the image in the text, since that is how the model tells several apart. The session keeps it and sends it again on each later request, until `kit::compaction` drops or summarises the result, so one that a provider refuses fails them all. Keep it under 2000 pixels a side and 4.5 MB of base64, which every built-in provider takes; with the `images` feature, `tools::image::open(&bytes)` checks an image and makes it fit. A model whose `ModelInfo` says it reads no images gets a note in its place.
 
 A tool returning `ToolResult::ok(text).terminate()` ends the turn after its batch, without another model call.
 
@@ -327,7 +327,7 @@ let agent = Agent::new("You research.")
 let rt = Runtime::builder().provider(kit::CatalogProvider::new(provider)).build();
 ```
 
-Images a server returns (PNG, JPEG, GIF or WebP, up to 4.5 MB of base64) reach a model that reads images; the text marks each one, sent or not, as `[image image/png]`.
+With the `images` feature, images a server returns (PNG, JPEG, GIF or WebP) are checked and made smaller as `read` does, and reach a model that reads images. The text says what each one is, `[PNG image, 1280x720 pixels]`, or why it was left out, `[image image/tiff left out: not a PNG, JPEG, GIF or WebP image]`. Without the feature the text only marks them, `[image image/png]`.
 
 `McpServer::start` runs a local server as the user, with the user's environment, outside any sandbox. `McpServer::start_in` runs it through an env instead (`Env::spawn`): with that env's allowlisted environment plus the server's `env`, and in its sandbox when the env is a `Sandbox`, which confines the server as it confines commands. A server that needs the network or a cache directory needs a sandbox that allows them:
 
