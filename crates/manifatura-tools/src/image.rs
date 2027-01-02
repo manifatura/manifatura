@@ -20,7 +20,10 @@ use base64::engine::general_purpose::STANDARD;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Rgb, RgbImage};
+use image::{
+    DynamicImage, GenericImageView, ImageDecoder, ImageError, ImageFormat, ImageReader, Rgb,
+    RgbImage,
+};
 use manifatura_core::Media;
 
 /// The longest side sent. Providers shrink larger ones, or refuse them in a request with many.
@@ -61,7 +64,8 @@ pub(crate) fn name(kind: ImageFormat) -> &'static str {
 /// Opens a PNG, JPEG, GIF or WebP image, told by its bytes, or says why it can't be shown. It is
 /// always decoded: a session sends it with every later request, and a damaged one would make each
 /// of them fail. One over 2000 pixels a side or 4.5 MB of base64 is made smaller, a GIF goes as
-/// its first frame, and a photo taken sideways is turned upright.
+/// its first frame, a photo taken sideways is turned upright, and what can be seen through goes
+/// white: some providers make it black, and black text on it is lost.
 ///
 /// Decoding a large image takes a while: call it in `spawn_blocking` from async code.
 pub fn open(bytes: &[u8]) -> Result<Image, String> {
@@ -83,16 +87,24 @@ pub(crate) fn open_as(bytes: &[u8], kind: ImageFormat) -> Result<Image, String> 
     let mut image = DynamicImage::from_decoder(decoder).map_err(why)?;
     image.apply_orientation(turn);
     let (w, h) = (image.width(), image.height());
+    let see_through = image.color().has_alpha() && image.pixels().any(|(_, _, p)| p.0[3] < 255);
+    if see_through {
+        image = on_white(&image).into();
+    }
 
     let fits = w.max(h) <= MAX_SIDE && base64_len(bytes.len()) <= MAX_BASE64;
     // Not every provider takes a GIF, and none shows more than its first frame.
-    let as_is = fits && turn == Orientation::NoTransforms && kind != ImageFormat::Gif;
+    let as_is =
+        fits && !see_through && turn == Orientation::NoTransforms && kind != ImageFormat::Gif;
     let (bytes, sent, side) = if as_is {
         (bytes.to_vec(), kind, (w, h))
     } else {
         encode(image, kind).map_err(why)?
     };
     let mut about = format!("{} image, {w}x{h} pixels", name(kind));
+    if see_through {
+        about.push_str(", transparent parts shown white");
+    }
     if side != (w, h) {
         let scale = f64::from(w.max(h)) / f64::from(side.0.max(side.1));
         about.push_str(&format!(
@@ -131,7 +143,8 @@ fn encode(mut image: DynamicImage, kind: ImageFormat) -> Result<File, ImageError
             }
         }
         let mut jpeg = Vec::new();
-        on_white(&image).write_with_encoder(JpegEncoder::new_with_quality(&mut jpeg, 85))?;
+        let rgb = image.to_rgb8();
+        rgb.write_with_encoder(JpegEncoder::new_with_quality(&mut jpeg, 85))?;
         if base64_len(jpeg.len()) <= MAX_BASE64 {
             return Ok((jpeg, ImageFormat::Jpeg, size));
         }
@@ -139,12 +152,8 @@ fn encode(mut image: DynamicImage, kind: ImageFormat) -> Result<File, ImageError
     }
 }
 
-/// The image without transparency, which JPEG lacks: what is seen through goes white, as on a
-/// page. Dropping the transparency would show whatever colour lies under it, often black.
+/// The image as it looks on a white page.
 fn on_white(image: &DynamicImage) -> RgbImage {
-    if !image.color().has_alpha() {
-        return image.to_rgb8();
-    }
     let image = image.to_rgba8();
     RgbImage::from_fn(image.width(), image.height(), |x, y| {
         let [r, g, b, a] = image.get_pixel(x, y).0;
@@ -219,17 +228,31 @@ mod tests {
     }
 
     #[test]
-    fn what_is_seen_through_goes_white_as_jpeg() {
+    fn what_can_be_seen_through_goes_white() {
+        let png = |image: RgbaImage| {
+            let mut out = Cursor::new(Vec::new());
+            image.write_to(&mut out, ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
         // Transparent black on top, half-transparent black, then opaque red.
-        let image = RgbaImage::from_fn(1, 3, |_, y| match y {
+        let image = open(&png(RgbaImage::from_fn(1, 3, |_, y| match y {
             0 => Rgba([0, 0, 0, 0]),
             1 => Rgba([0, 0, 0, 128]),
             _ => Rgba([200, 0, 0, 255]),
-        });
-        let flat = on_white(&DynamicImage::from(image));
-        assert_eq!(flat.get_pixel(0, 0).0, [255; 3]);
-        assert_eq!(flat.get_pixel(0, 1).0, [127; 3]);
-        assert_eq!(flat.get_pixel(0, 2).0, [200, 0, 0]);
+        })));
+        let image = image.unwrap();
+        assert_eq!(
+            image.about,
+            "PNG image, 1x3 pixels, transparent parts shown white"
+        );
+        let shown = image::load_from_memory(&sent(&image)).unwrap();
+        assert!(!shown.color().has_alpha());
+        let pixels: Vec<_> = shown.to_rgb8().pixels().map(|p| p.0).collect();
+        assert_eq!(pixels, [[255; 3], [127; 3], [200, 0, 0]]);
+
+        // One that only could be seen through goes as it is.
+        let opaque = png(RgbaImage::from_pixel(2, 2, Rgba([0, 0, 0, 255])));
+        assert_eq!(sent(&open(&opaque).unwrap()), opaque);
     }
 
     #[test]

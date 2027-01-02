@@ -146,7 +146,7 @@ Use `tools::file_tools()` for the default set or `tools::by_name` to select indi
 
 OpenAI's models are trained on that format. For others, offer `edit` and `write` instead: `tools::by_name(&["read", "grep", "glob", "edit", "write"])`. `edit` matches each `old_text` exactly, and it must occur once in the file; if one replacement fails, nothing is written. Offer a model one way to change files, not both.
 
-With the `images` feature, `read` of a PNG, JPEG, GIF or WebP file, told by its bytes, returns the image with its path and size in pixels. One over 2000 pixels a side or 4.5 MB of base64 is made smaller, and the text says by how much, so the model can work out positions in the file. A GIF goes as its first frame, a photo taken sideways is turned upright, and a damaged image is an error.
+With the `images` feature, `read` of a PNG, JPEG, GIF or WebP file, told by its bytes, returns the image with its path and size in pixels. One over 2000 pixels a side or 4.5 MB of base64 is made smaller, and the text says by how much, so the model can work out positions in the file. A GIF goes as its first frame, a photo taken sideways is turned upright, and transparent parts go white, since some providers make them black, which hides black text. A damaged image is an error.
 
 ```rust
 use manifatura::tools;
